@@ -1,0 +1,4 @@
+/home/wangzw/agent-workspace/Projects/HPC_matters/CUDA/nccl_intro/build/CMakeFiles/nccl_allreduce_bench.dir
+/home/wangzw/agent-workspace/Projects/HPC_matters/CUDA/nccl_intro/build/CMakeFiles/nccl_p2p_demo.dir
+/home/wangzw/agent-workspace/Projects/HPC_matters/CUDA/nccl_intro/build/CMakeFiles/edit_cache.dir
+/home/wangzw/agent-workspace/Projects/HPC_matters/CUDA/nccl_intro/build/CMakeFiles/rebuild_cache.dir
