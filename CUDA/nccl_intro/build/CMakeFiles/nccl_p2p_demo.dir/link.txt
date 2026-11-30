@@ -1,1 +1,0 @@
-/usr/bin/g++ @CMakeFiles/nccl_p2p_demo.dir/objects1.rsp CMakeFiles/nccl_p2p_demo.dir/cmake_device_link.o -o nccl_p2p_demo @CMakeFiles/nccl_p2p_demo.dir/linkLibs.rsp -L"/usr/local/cuda/targets/x86_64-linux/lib/stubs" -L"/usr/local/cuda/targets/x86_64-linux/lib"

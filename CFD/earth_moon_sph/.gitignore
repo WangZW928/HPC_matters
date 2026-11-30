@@ -1,6 +1,0 @@
-build/
-output/
-.venv/
-__pycache__/
-*.pyc
-*.gif

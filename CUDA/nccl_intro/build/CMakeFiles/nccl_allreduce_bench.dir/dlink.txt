@@ -1,1 +1,0 @@
-/usr/local/cuda/bin/nvcc -forward-unknown-to-host-compiler  "--generate-code=arch=compute_89,code=[compute_89,sm_89]" -Xcompiler=-fPIC -Wno-deprecated-gpu-targets -shared -dlink --options-file CMakeFiles/nccl_allreduce_bench.dir/deviceObjects1.rsp -o CMakeFiles/nccl_allreduce_bench.dir/cmake_device_link.o --options-file CMakeFiles/nccl_allreduce_bench.dir/deviceLinkLibs.rsp
