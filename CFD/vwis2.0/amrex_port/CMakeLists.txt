@@ -1023,7 +1023,10 @@ if (BUILD_TESTING)
 endif()
 
 if (BUILD_TESTING)
-    set(nasa_bump_channel_source tests/curvilinear/NasaBumpChannel.cpp)
+    set(nasa_bump_channel_source
+        tests/curvilinear/NasaBumpChannel.cpp
+        tests/curvilinear/NasaBumpDiagnostics.cpp
+        tests/curvilinear/NasaBumpWork.cpp)
     add_executable(avwis_nasa_bump_channel ${nasa_bump_channel_source})
     target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_advance avwis_legacy_grid)
     if (AMReX_CUDA)
@@ -1035,6 +1038,33 @@ if (BUILD_TESTING)
              COMMAND avwis_nasa_bump_channel analytic_fixture=1 vwis_stencil=1 vwis_incremental=1
                      dt=0.0002 viscosity=0.01 steps=3 box_size=4
                      report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_incremental.json)
+    add_test(NAME avwis_nasa_bump_channel_compact
+             COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 vwis_stencil=1
+                     dt=0.0002 viscosity=0.01 steps=3 box_size=3
+                     report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_compact.json)
+    foreach(incremental IN ITEMS 0 1)
+        add_test(NAME avwis_nasa_bump_channel_work_${incremental}
+                 COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 vwis_stencil=1
+                         audit_discrete_work=1 vwis_incremental=${incremental} snapshot_interval=2
+                         dt=0.0002 viscosity=0.01 steps=5 box_size=3
+                         report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_work_${incremental}.json)
+    endforeach()
+    add_test(NAME avwis_nasa_bump_channel_invalid_faces
+             COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1
+                     dt=0.0002 viscosity=0.01 steps=3 box_size=3
+                     initial_faces=${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_snes/bcs.dat
+                     report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_invalid_faces.json)
+    set_tests_properties(avwis_nasa_bump_channel_invalid_faces PROPERTIES
+                         PASS_REGULAR_EXPRESSION "invalid shared initial face file")
+    if (AMReX_MPI)
+        add_test(NAME avwis_nasa_bump_channel_compact_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_nasa_bump_channel> ${MPIEXEC_POSTFLAGS}
+                         analytic_fixture=1 compact_report=1 vwis_stencil=1 vwis_incremental=1
+                         dt=0.0002 viscosity=0.01 steps=3 box_size=3
+                         report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_compact_mpi.json)
+        set_tests_properties(avwis_nasa_bump_channel_compact_mpi PROPERTIES PROCESSORS 2)
+    endif()
 endif()
 
 if (BUILD_TESTING)

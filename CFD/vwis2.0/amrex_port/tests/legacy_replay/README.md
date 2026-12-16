@@ -69,3 +69,68 @@ The paired audit passes `vwis_stencil=1` to the channel executable. This selects
 The paired driver accepts `vwis_stencil=1 vwis_incremental=1`. For the supplied restart files it reproduces the zero-padded inlet at startup, holds the incoming pressure during the nonlinear predictor and applies the native type-4 outlet before one Neumann correction. The general API uses a physically initialized inlet by default.
 
 Use [the paired replay procedure](../../../_Docs/04_编译与运行.md#配对通道的逐步压力验证) to run `bump_channel_pressure.py` and `native_stage.py`. The former uses native output files for advances 2–21. The latter also checks advance 1 and all pressure increments. The optional `build.py --channel-projection-jacobian-fix --channel-stage-trace` produces `vwis_channel_stage_trace` in its own build directory. Traced and untraced runs must have byte-identical physical field files.
+
+### Full NASA bump meshes
+
+Use [the long-run procedure](../../../_Docs/04_编译与运行.md#完整-nasa-凸起通道的长时验证) for both original meshes. `bump_channel_full.py prepare` rotates the grid with a one-to-one mapping and builds a divergence-free seed. Pass `--outlet type4` for the incremental scheme. Its final two streamwise face profiles agree at startup. The physical startup uses inlet ghost values populated from the boundary condition. The native restart replay separately tests the original padded inlet history.
+
+`run` records the executable hash, input hashes, controls and launcher. `audit` reconstructs volumes, flux balance, no-slip traces, pressure drop, wall forces and kinetic energy. The pressure drop uses adjacent cell pressures weighted by the open face areas. The optional estimated energy balance omits viscous work at the outlet. `compare` interpolates pressure to the velocity time using both neighboring half steps. Use the same inputs and solver options for `temporal` and `backend`, and both full node sets for `spatial`. Backend checks can set explicit `--velocity-relative-limit 1e-9 --flux-relative-limit 1e-9 --pressure-relative-limit 1e-6` and expected backend and rank counts.
+
+Add `--audit-discrete-work` to `run` to sample discrete momentum work on step 1, every snapshot interval, the penultimate step and the final step. The selected CN channel uses the VWiS stencil and zero body force. For type 4, the pressure term uses the sum of the previous pressure and its increment. The outlet term measures the change from the frozen face to the mass-corrected face before projection. For a fixed pressure outlet that term is zero. The accepted face equation defect and reduction roundoff bound the power residual. The checks cover sampled steps only.
+
+The Python audit independently recovers velocity from integrated face fluxes, splits increments into contributions from interior and physical boundary faces, and checks linear momentum and the quadratic energy identity over every pair of successive stored states. It also checks the power split. Where both adjacent time levels were saved, it validates the energy increment and independently evaluates pressure work from the grid face centroids and the stored pressure. See [the discrete work equations](../../../_Docs/03_关键算法.md#开放通道的离散功).
+
+An optional `prepare --derived-coarse` selects every second node of the smaller mesh. It is labeled as a sensitivity test. To compare all three meshes on this common grid, specify the derived inputs and report as reference, the complete 45×21 case as candidate, and the complete 89×41 case with `--refined-inputs` and `--refined-report`. This supplemental result does not replace either full-mesh run.
+
+### Full-mesh PETSc and HYPRE comparison
+
+Prepare the complete meshes with `--outlet type4` as above. From `amrex_port`, retain the object files produced by `build.py`. The following example builds the correction to the J-face Jacobian, then creates a separate diagnostic executable. All source substitutions, hashes and compiler commands stay under the new build directories. The original VWiS checkout is unchanged.
+
+```bash
+source /data/avwis-env/activate.sh cpu
+source /data/avwis-env/p6/petsc/activate.sh
+r=tests/legacy_replay
+work=$(mktemp -d /data/avwis-env/channel-native.XXXXXXXX)
+python3 -B "$r/build.py" --channel-projection-jacobian-fix --build "$work/base"
+python3 -B "$r/full_native_projected_inlet.py" --base "$work/base/vwis_original" \
+  --build "$work/relaxed" --cartesian-inlet --relax-amg-coarse-grid
+python3 -B "$r/full_native.py" --grid "$root/official-45x21/bump3dgrid.p3dfmt" \
+  --inputs "$run/45x21-type4" --work "$work/paired" --outlet-compatible --diagnostic \
+  --native "$work/relaxed/vwis_projected_inlet_diagnostic" \
+  --amrex "$AVWIS_BUILD/avwis_nasa_bump_channel" --advances 21 --timeout 1800
+```
+
+By default the native restart has zero-padded velocity ghosts. The fixture uses the exterior area vector at the inlet. `--cartesian-inlet` reflects the ghost velocity about the prescribed Cartesian velocity. `--relax-amg-coarse-grid` applies hybrid symmetric Gauss–Seidel at the coarsest BoomerAMG level to avoid directly factoring a singular Neumann system. The audit checks every PETSc and HYPRE status, the residual of the original assembled system, post-projection divergence and inlet profile. It matches all 20 saved states at advances 2 through 21. The native convention skips the first physical write. The projection source diagnostic compares norms of integrated right-hand sides. It cannot establish vector equality by itself.
+
+For an independent single-rank solution, substitute `--eigen-include /path/to/eigen3` for `--relax-amg-coarse-grid` and supply fresh build and run directories. The bordered solve reports the constant source correction and computes its acceptance residual against the original right-hand side. To reproduce the unadjusted inlet and coarse-solve controls, select `$work/base/vwis_original` and omit `--diagnostic`. That command is expected to fail the audit. Inspect both native controls in `audit.json`. Omitting `--cartesian-inlet` from the Eigen variant isolates the effect of projecting only the inlet flux.
+
+#### Inlet history and 1001-step replay
+
+For a physically populated old inlet, pass both `--no-zero-padded-restart` and `--native-physical-inlet-restart` to `full_native.py`. A mismatch is rejected before solver launch. For 89×41 use the larger mesh in both arguments and tighten the internal HYPRE stopping targets with `--native-pressure-absolute-target 1e-11 --native-pressure-relative-target 2e-12`. In the 21-step tests the 45×21 internal targets are 5e-11 and 1e-11. The limits on divergence and independently evaluated true residuals are unchanged.
+
+The extended audit below uses the same physical inlet as `bump_channel_full.py` and its compact type-4 reports. Run it after building `$work/relaxed` and preparing both full meshes. Keep every native step during the solve. Native file index `n-1` corresponds to accepted advance `n`. Setting `-tio 100` would shift the sampled pairs by one advance.
+
+```bash
+native="$work/relaxed/vwis_projected_inlet_diagnostic"
+for size in 45x21 89x41
+do
+  if [[ "$size" == 45x21 ]]
+  then
+    abs=2e-11
+    rel=5e-12
+  else
+    abs=7e-12
+    rel=1e-12
+  fi
+  case_dir="$work/native-$size"
+  common=(--grid "$root/official-$size/bump3dgrid.p3dfmt" --inputs "$run/$size-type4"
+          --native "$native" --run "$case_dir" --advances 1001
+          --native-pressure-absolute-target "$abs" --native-pressure-relative-target "$rel")
+  python3 -B "$r/full_native_long.py" prepare "${common[@]}"
+  (cd "$case_dir" && "$native" >original.log 2>&1)
+  python3 -B "$r/full_native_long.py" audit "${common[@]}" \
+    --amrex-report "$run/$size-type4.json" --output "$work/paired-$size.json"
+done
+```
+
+The audit regenerates the native input and verifies hashes before it reads solver diagnostics. It checks native convergence and maximum divergence at all 1001 advances. Compact reports with snapshot interval 100 provide 11 field comparisons at advances 100, 200, …, 1000 and 1001. Each pair uses its original pressure half step. The compact output omits predictor fields, so only the short replay compares projection source norms.

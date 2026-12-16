@@ -1272,3 +1272,7 @@ ctest --test-dir build/c3-20261011-cpu -R '^avwis_m2_pressure_increment$' --outp
 ## 封闭域守恒回归
 
 `avwis_general_flow avwis.local_conservation=1` 使用[相容中点投影](src/AVWiSCompatibleAdvance.H)。它同时检查逐单元动量和动能收支，支持周期边界和静止壁面。初值投影单独报告，可用 `avwis.max_initial_projection_energy_loss` 指定允许损失的比例。见[离散公式](../_Docs/03_关键算法.md#封闭流动的逐单元守恒)和[重跑方法](../_Docs/04_编译与运行.md#逐单元守恒回归)。
+
+## 完整网格通道验证
+
+[完整通道](tests/legacy_replay/bump_channel_full.py)支持 NASA 5×45×21 与 9×89×41 的全部节点，分别验证定压出口与原 VWiS 四号出口。使用 `prepare` 生成初值、`run` 生成逐步标量和选定快照、`audit` 重建几何与守恒量、`compare` 对齐时间和网格。运行步骤、误差与适用范围见[完整网格验证记录](../_Docs/04_编译与运行.md#完整-nasa-凸起通道的长时验证)。[原程序复演](tests/legacy_replay/README.md#full-mesh-petsc-and-hypre-comparison)区分原条件、匹配入口和粗层松弛三项影响。
