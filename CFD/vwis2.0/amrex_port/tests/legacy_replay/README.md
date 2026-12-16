@@ -63,3 +63,9 @@ python3 -B tests/legacy_replay/bump_channel.py \
 ### Pressure agreement on the paired grid
 
 The paired audit passes `vwis_stencil=1` to the channel executable. This selects face-centroid metrics for pressure and viscous stress, a two-point wall gradient and interpolation of integrated cell forces. The executable defaults to the standard scheme for standalone runs. The audit compares every available pressure snapshot with the projection-corrected native build. Relative error must stay within 0.1% for the section pressure drop and 0.5% for the volume-weighted pressure field after removing its constant offset. These limits apply to the paired case above.
+
+### Incremental pressure and native stage audit
+
+The paired driver accepts `vwis_stencil=1 vwis_incremental=1`. For the supplied restart files it reproduces the zero-padded inlet at startup, holds the incoming pressure during the nonlinear predictor and applies the native type-4 outlet before one Neumann correction. The general API uses a physically initialized inlet by default.
+
+Use [the paired replay procedure](../../../_Docs/04_编译与运行.md#配对通道的逐步压力验证) to run `bump_channel_pressure.py` and `native_stage.py`. The former uses native output files for advances 2–21. The latter also checks advance 1 and all pressure increments. The optional `build.py --channel-projection-jacobian-fix --channel-stage-trace` produces `vwis_channel_stage_trace` in its own build directory. Traced and untraced runs must have byte-identical physical field files.

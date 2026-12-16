@@ -634,6 +634,7 @@ void CompatibleStorage::project(MultiFab& velocity, GeneralAdvanceOptions const&
 {
     divergence(velocity,rhs);
     auto pressure_solve = solve(options);
+    ++result.pressure_solves;
     pressure_solve.iterations += result.pressure.iterations;
     result.pressure = pressure_solve;
     result.pressure_preconditioner_builds += result.pressure.preconditioner_builds;

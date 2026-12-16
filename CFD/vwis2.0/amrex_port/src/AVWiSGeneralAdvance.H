@@ -62,6 +62,7 @@ struct GeneralAdvanceResult {
     amrex::Real max_boundary_flux_error = 0;
     amrex::Real pressure_time = 0;
     GeneralPressureSolveResult pressure;
+    int pressure_solves = 0;
     GeneralEnergyBudget energy;
     int pressure_preconditioner_builds = 0;
     int pressure_preconditioner_reuses = 0;
@@ -91,5 +92,61 @@ GeneralAdvanceResult advance_general_flow(
     GeneralAdvanceOptions const& options,
     amrex::Array<amrex::MultiFab const*,3> const& source = {},
     GeneralPressureWorkspace* pressure_workspace = nullptr);
+
+struct VWiSIncrementalAdvanceResult : GeneralAdvanceResult {
+    amrex::Real inlet_flux = 0;
+    amrex::Real outlet_area = 0;
+    amrex::Real outlet_velocity_correction = 0;
+};
+
+// The native inlet uses the previous velocity endpoint when forming the old
+// momentum RHS, then freezes a new ghost value from the incoming endpoint
+// throughout the predictor. Persist only the valid previous_velocity cells
+// in a checkpoint. It is empty before step zero and for runs without inlets.
+struct VWiSIncrementalHistory {
+    amrex::MultiFab previous_velocity;
+    bool zero_padded_restart = false;
+};
+
+// Optional snapshots of an accepted step. Fluxes use the positive logical
+// direction. The outlet arrays are defined only when the high-K outlet is
+// present and only their exterior plane contains data.
+struct VWiSIncrementalDiagnostics {
+    amrex::MultiFab phi;
+    amrex::Array<amrex::MultiFab,3> predictor_flux;
+    amrex::Array<amrex::MultiFab,3> old_momentum_rate;
+    amrex::Array<amrex::MultiFab,3> old_pressure_gradient;
+    amrex::MultiFab outlet_flux_raw;
+    amrex::MultiFab outlet_flux_clipped;
+};
+
+/** Advance body-fitted flow with the native incremental pressure sequence.
+ * The supplied VWiS face metrics are required. Fixed velocity boundaries
+ * may be used on all physical sides, and high K may instead be a type-4
+ * outlet. Boundary values and integrated accelerations are held over the
+ * step. Time and the step counter describe the incoming velocity endpoint.
+ * Step zero holds the incoming outlet flux before area-weighted mass repair,
+ * as the native ti=0 branch does. On later steps the outlet extrapolates
+ * the predictor velocity, clips backflow, then repairs the net flux.
+ *
+ * The predictor solves Crank–Nicolson with the supplied old pressure held
+ * fixed. One homogeneous-Neumann solve produces a volume-zero-mean phi.
+ * The velocity endpoint uses the corrected flux and pressure advances by
+ * P += phi. The new pressure is labeled at time + dt/2. Only valid pressure
+ * cells are updated. A zero-padded native restart can request zero
+ * inlet and corner ghosts for its first old RHS. Otherwise step zero
+ * constructs physical ghosts from the supplied boundary. A continuation
+ * with inlets requires a separate copy of the previous velocity endpoint in
+ * history. State, history, and diagnostics remain intact on failure. A
+ * pressure workspace can retain setup across steps and retries independently
+ * of checkpoint data.
+ */
+VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
+    GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
+    GeneralVelocityBoundaryData const& velocity_boundary,
+    GeneralAdvanceOptions const& options, VWiSIncrementalHistory& history,
+    amrex::Array<amrex::MultiFab const*,3> const& source = {},
+    GeneralPressureWorkspace* pressure_workspace = nullptr,
+    VWiSIncrementalDiagnostics* diagnostics = nullptr);
 
 #endif

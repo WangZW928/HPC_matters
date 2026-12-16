@@ -16,6 +16,16 @@ struct GeneralVelocityBoundaryData {
     amrex::Array<amrex::MultiFab const*,6> velocity{};
 };
 
+// Native momentum uses zero inlet corners and can freeze the inlet
+// reflection about a supplied cell velocity throughout one evaluation.
+// The reference needs as many same-level and periodic halos as the velocity
+// field. In a zero-padded restart, the old RHS also uses zero inlet and
+// physical corner ghost values.
+struct VWiSMomentumBoundaryData {
+    amrex::MultiFab const* inlet_reference_velocity = nullptr;
+    bool zero_padded_restart = false;
+};
+
 /** Fill physical velocity halos and prescribed boundary face volume fluxes.
  *
  * Inputs use a complete single-level cell layout. Cell velocity has three
@@ -41,6 +51,7 @@ void fill_general_velocity_boundary(
     amrex::MultiFab& velocity,
     amrex::Array<amrex::MultiFab const*,3> const& face_area,
     amrex::Geometry const& geometry, GeneralVelocityBoundaryData const& boundary,
-    amrex::Array<amrex::MultiFab*,3> const& target_flux);
+    amrex::Array<amrex::MultiFab*,3> const& target_flux,
+    VWiSMomentumBoundaryData const* vwis_boundary = nullptr);
 
 #endif

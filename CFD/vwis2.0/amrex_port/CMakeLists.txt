@@ -249,7 +249,7 @@ if (BUILD_TESTING)
         add_test(NAME avwis_c3_temporal_mpi_audit
                  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/c3_temporal_audit.py
                          --exe $<TARGET_FILE:avwis> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/c3_temporal.in
-                         --work ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal_mpi
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal_mpi --backend ${AVWIS_C7_BACKEND}
                          --mpi-exec ${MPIEXEC_EXECUTABLE} --ranks 4 --max-grid 16 --tile "4 4 2"
                          --mpi-numproc-flag=${MPIEXEC_NUMPROC_FLAG} ${AVWIS_C7_MPI_FLAGS}
                          --reference ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal/audit.json --observe-peer)
@@ -1005,6 +1005,24 @@ if (BUILD_TESTING AND AVWIS_ENABLE_BOOMERAMG)
 endif()
 
 if (BUILD_TESTING)
+    set(vwis_incremental_advance_test tests/curvilinear/VWiSIncrementalAdvanceContract.cpp)
+    add_executable(avwis_vwis_incremental_advance_contract ${vwis_incremental_advance_test})
+    target_link_libraries(avwis_vwis_incremental_advance_contract PRIVATE avwis_general_advance)
+    if (AMReX_CUDA)
+        set_source_files_properties(${vwis_incremental_advance_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_vwis_incremental_advance_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_vwis_incremental_advance_contract COMMAND avwis_vwis_incremental_advance_contract)
+    if (AMReX_MPI)
+        add_test(NAME avwis_vwis_incremental_advance_contract_mpi
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_vwis_incremental_advance_contract> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(avwis_vwis_incremental_advance_contract_mpi PROPERTIES PROCESSORS 2)
+    endif()
+endif()
+
+if (BUILD_TESTING)
     set(nasa_bump_channel_source tests/curvilinear/NasaBumpChannel.cpp)
     add_executable(avwis_nasa_bump_channel ${nasa_bump_channel_source})
     target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_advance avwis_legacy_grid)
@@ -1013,6 +1031,10 @@ if (BUILD_TESTING)
         set_target_properties(avwis_nasa_bump_channel PROPERTIES
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
     endif()
+    add_test(NAME avwis_nasa_bump_channel_incremental
+             COMMAND avwis_nasa_bump_channel analytic_fixture=1 vwis_stencil=1 vwis_incremental=1
+                     dt=0.0002 viscosity=0.01 steps=3 box_size=4
+                     report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_incremental.json)
 endif()
 
 if (BUILD_TESTING)

@@ -11,6 +11,8 @@ from pathlib import Path
 import shlex
 import subprocess
 
+from native_stage_patches import TRACE_PATCHES
+
 
 UNITS = (
     "functions.c", "ibm_functions.c", "Timer.C", "CurvGrid.C", "UData.C",
@@ -52,6 +54,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--channel-projection-jacobian-fix", action="store_true",
                         help="build a diagnostic native executable with the J-face projection Jacobian corrected")
+    parser.add_argument("--channel-stage-trace", action="store_true",
+                        help="build a separate executable that writes intermediate channel stages")
     args = parser.parse_args()
     build = args.build.resolve()
     build.mkdir(parents=True, exist_ok=True)
@@ -68,10 +72,11 @@ def main():
         data = source.read_bytes()
         originals[name] = hashlib.sha256(data).hexdigest()
         projection_fix = args.channel_projection_jacobian_fix and name == "PoissonSolver.C"
-        if name in PATCHES or projection_fix:
+        trace_patches = TRACE_PATCHES.get(name, ()) if args.channel_stage_trace else ()
+        if name in PATCHES or projection_fix or trace_patches:
             old = data.decode("utf-8")
             new = old
-            for before, after in PATCHES.get(name, ()):
+            for before, after in (*PATCHES.get(name, ()), *trace_patches):
                 if new.count(before) != 1:
                     raise RuntimeError(f"compatibility patch context changed in {name}")
                 new = new.replace(before, after)
@@ -87,16 +92,19 @@ def main():
             source.write_text(new)
         command = compiler + compile_flags + [
             "-std=c++17", "-O0", "-g", "-Wno-return-type", "-Wno-deprecated-declarations",
-            "-x", "c++", "-include", str(fixture / "ReplayCompat.H"), "-I", str(legacy),
-            "-c", str(source), "-o", str(build / f"{name}.o")]
+            "-x", "c++", "-include", str(fixture / "ReplayCompat.H"), "-I", str(legacy)]
+        if trace_patches:
+            command += ["-include", str(fixture / "native_stage.H")]
+        command += ["-c", str(source), "-o", str(build / f"{name}.o")]
         commands.append((command, build / f"{name}.log"))
     (build / "compat.patch").write_text("".join(changes))
     (build / "original_sha256.json").write_text(json.dumps(originals, indent=2) + "\n")
     with ThreadPoolExecutor(args.jobs) as pool:
         for result in pool.map(lambda item: logged(*item), commands):
             pass
+    executable = "vwis_channel_stage_trace" if args.channel_stage_trace else "vwis_original"
     logged(compiler + [str(build / f"{name}.o") for name in UNITS] + dependencies
-           + ["-lHYPRE", "-lhdf5_openmpi", "-o", str(build / "vwis_original")], build / "link.log")
+           + ["-lHYPRE", "-lhdf5_openmpi", "-o", str(build / executable)], build / "link.log")
 
 
 if __name__ == "__main__":

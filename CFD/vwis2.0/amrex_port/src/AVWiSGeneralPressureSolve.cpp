@@ -121,6 +121,7 @@ Real tangent(Values const& p, Index i, int d, Grid const& grid)
 struct BoundaryFaceData {
     amrex::GpuArray<GeneralPressureBoundary,6> type;
     amrex::GpuArray<Values,6> value;
+    GeneralPressureTangentialStencil tangential;
 };
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
@@ -161,7 +162,23 @@ Real flux(Values const& p, Values const& q, Index right, int d, Grid const& grid
 
     Real value = at(q,right,d)*(at(p,right)-at(p,left))*grid.inverse_h[d];
     for (int t = 0; t < 3; ++t) {
-        if (t != d) value += at(q,right,t)*0.5*(tangent(p,right,t,grid)+tangent(p,left,t,grid));
+        if (t == d) continue;
+        Real derivative;
+        bool const low_tangent = !grid.periodic[t] && right[t] == grid.low[t];
+        bool const high_tangent = !grid.periodic[t] && right[t] == grid.high[t];
+        if (boundary.tangential == GeneralPressureTangentialStencil::VWiS &&
+            (low_tangent || high_tangent)) {
+            int const direction = low_tangent ? 1 : -1;
+            auto next_left = left;
+            auto next_right = right;
+            next_left[t] += direction;
+            next_right[t] += direction;
+            derivative = 0.5*direction*grid.inverse_h[t]*
+                ((at(p,next_right)-at(p,right)) + (at(p,next_left)-at(p,left)));
+        } else {
+            derivative = 0.5*(tangent(p,right,t,grid)+tangent(p,left,t,grid));
+        }
+        value += at(q,right,t)*derivative;
     }
     return value;
 }
@@ -170,6 +187,7 @@ BoundaryFaceData face_data(amrex::MFIter const& mfi, Grid const& grid,
                            GeneralPressureBoundaryData const& boundary)
 {
     BoundaryFaceData sides{};
+    sides.tangential = boundary.tangential;
     for (int side = 0; side < 6; ++side) {
         sides.type[side] = boundary.type[side];
         if (!grid.periodic[side/2] && boundary.value[side]) {

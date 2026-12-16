@@ -84,7 +84,8 @@ void validate_faces(amrex::MultiFab const& area, amrex::MultiFab const* wall,
 void fill_general_velocity_boundary(
     amrex::MultiFab& velocity, amrex::Array<amrex::MultiFab const*,3> const& face_area,
     amrex::Geometry const& geometry, GeneralVelocityBoundaryData const& boundary,
-    amrex::Array<amrex::MultiFab*,3> const& target_flux)
+    amrex::Array<amrex::MultiFab*,3> const& target_flux,
+    VWiSMomentumBoundaryData const* vwis_boundary)
 {
     static_assert(AMREX_SPACEDIM == 3, "general curved-wall velocity boundaries require 3D");
     auto const& cells = velocity.boxArray();
@@ -95,6 +96,13 @@ void fill_general_velocity_boundary(
         !cells.isDisjoint() || cells.minimalBox() != box || cells.numPts() != box.numPts()) {
         throw std::invalid_argument("velocity boundaries require a complete cell velocity layout and valid halos");
     }
+    auto const* reference = vwis_boundary ? vwis_boundary->inlet_reference_velocity : nullptr;
+    if (reference && (reference->boxArray() != cells || reference->DistributionMap() != dm ||
+                      reference->nComp() != 3 || !reference->nGrowVect().allGE(ghosts))) {
+        throw std::invalid_argument("VWiS inlet reference requires matching velocity layout and halos");
+    }
+    bool const native_corners = vwis_boundary != nullptr;
+    bool const zero_padded_restart = vwis_boundary && vwis_boundary->zero_padded_restart;
     Domain domain{};
     amrex::Array<bool,3> constrained{};
     for (int d = 0; d < 3; ++d) {
@@ -140,6 +148,7 @@ void fill_general_velocity_boundary(
     for (amrex::MFIter mfi(velocity); mfi.isValid(); ++mfi) {
         auto const values = velocity.array(mfi);
         Field const donors = velocity.const_array(mfi);
+        Field const inlet_reference = reference ? reference->const_array(mfi) : Field{};
         FaceData input{};
         for (int d = 0; d < 3; ++d) {
             if (!constrained[d]) continue;
@@ -156,23 +165,33 @@ void fill_general_velocity_boundary(
             Index const index{i,j,k};
             Index donor = index;
             Index physical_side{-1,-1,-1};
-            bool physical = false;
+            int physical_sides = 0;
+            bool inlet = false;
             for (int d = 0; d < 3; ++d) {
                 if (domain.periodic[d] || (index[d] >= domain.low[d] && index[d] <= domain.high[d])) continue;
-                physical = true;
+                ++physical_sides;
                 bool const high = index[d] > domain.high[d];
                 physical_side[d] = 2*d+high;
+                inlet = inlet || input.type[physical_side[d]] == GeneralVelocityBoundary::Inlet;
                 int const edge = high ? domain.high[d] : domain.low[d];
                 donor[d] = input.type[physical_side[d]] == GeneralVelocityBoundary::Outflow ?
                     edge : edge+(edge-index[d])+(high ? 1 : -1);
             }
-            if (!physical) return;
+            if (physical_sides == 0) return;
+            bool const corner = physical_sides > 1;
+            if ((zero_padded_restart && (inlet || corner)) || (native_corners && inlet && corner)) {
+                for (int c = 0; c < 3; ++c) values(i,j,k,c) = 0;
+                return;
+            }
             auto v = load(donors,donor);
             for (int d = 0; d < 3; ++d) {
                 int const side = physical_side[d];
                 if (side < 0 || input.type[side] == GeneralVelocityBoundary::Outflow) continue;
                 auto const face = boundary_face(index,d,(side%2) != 0,domain);
                 auto const imposed = load(input.velocity[side],face);
+                if (input.type[side] == GeneralVelocityBoundary::Inlet && inlet_reference) {
+                    v = load(inlet_reference,donor);
+                }
                 if (input.type[side] == GeneralVelocityBoundary::SlipWall) {
                     auto const s = load(input.area[d],face);
                     Vector const relative{v[0]-imposed[0],v[1]-imposed[1],v[2]-imposed[2]};

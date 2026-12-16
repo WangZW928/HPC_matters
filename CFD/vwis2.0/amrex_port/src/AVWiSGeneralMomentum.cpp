@@ -260,7 +260,8 @@ void compute_general_momentum(
     GeneralVelocityBoundaryData const& boundary, amrex::Real viscosity,
     amrex::MultiFab& velocity, amrex::Array<amrex::MultiFab*,3> const& target_flux,
     amrex::Array<amrex::MultiFab*,3> const& rate, GeneralMomentumWorkspace* workspace,
-    VWiSFaceMetrics const* vwis_face_metrics)
+    VWiSFaceMetrics const* vwis_face_metrics,
+    VWiSMomentumBoundaryData const* vwis_boundary)
 {
     using namespace amrex;
     auto const& cells = velocity.boxArray();
@@ -304,7 +305,7 @@ void compute_general_momentum(
     auto const& period = geometry.periodicity();
     constexpr Real invalid = std::numeric_limits<Real>::quiet_NaN();
     reconstruct_general_cell_velocity(flux,face_area,velocity);
-    fill_general_velocity_boundary(velocity,face_area,geometry,boundary,target_flux);
+    fill_general_velocity_boundary(velocity,face_area,geometry,boundary,target_flux,vwis_boundary);
 
     for (int d = 0; d < 3; ++d) {
         for (MFIter mfi(work.momentum_flux[d]); mfi.isValid(); ++mfi) {

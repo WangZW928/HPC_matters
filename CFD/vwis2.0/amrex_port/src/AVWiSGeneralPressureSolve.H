@@ -6,6 +6,7 @@
 #include <memory>
 
 enum class GeneralPressureBoundary { Neumann, Dirichlet };
+enum class GeneralPressureTangentialStencil { SecondOrder, VWiS };
 
 struct GeneralPressureBoundaryData {
     // Sides are ordered x-low, x-high, y-low, y-high, z-low, z-high.
@@ -16,6 +17,9 @@ struct GeneralPressureBoundaryData {
     // tangential ghost layers across boxes and periodic seams. Neumann data are
     // outward integrated pressure-gradient flux, including all cross terms.
     amrex::Array<amrex::MultiFab const*,6> value{};
+    // At the first and last tangential cell along a physical side, native
+    // VWiS takes a one-cell difference of the two face-adjacent pressures.
+    GeneralPressureTangentialStencil tangential = GeneralPressureTangentialStencil::SecondOrder;
 };
 
 enum class GeneralPressurePreconditioner { Diagonal, NormalLDLT, BoomerAMG };

@@ -36,7 +36,8 @@ amrex::Real general_viscous_dissipation(
 // face accelerations. Prescribed faces have zero rate. Outflow uses the
 // adjacent interior acceleration. Caller-supplied scratch can be reused.
 // VWiS metrics select the original two-point traction and the transfer of
-// integrated cell forces with the face dual-volume Jacobian.
+// integrated cell forces with the face dual-volume Jacobian. Optional native
+// boundary data hold the inlet Cartesian ghost value across the predictor.
 void compute_general_momentum(
     amrex::Array<amrex::MultiFab const*,3> const& flux,
     amrex::Array<amrex::MultiFab const*,3> const& face_area,
@@ -46,6 +47,7 @@ void compute_general_momentum(
     amrex::MultiFab& velocity, amrex::Array<amrex::MultiFab*,3> const& target_flux,
     amrex::Array<amrex::MultiFab*,3> const& rate,
     GeneralMomentumWorkspace* workspace = nullptr,
-    VWiSFaceMetrics const* vwis_face_metrics = nullptr);
+    VWiSFaceMetrics const* vwis_face_metrics = nullptr,
+    VWiSMomentumBoundaryData const* vwis_boundary = nullptr);
 
 #endif
