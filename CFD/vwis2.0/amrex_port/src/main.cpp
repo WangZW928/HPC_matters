@@ -79,8 +79,10 @@ int main(int argc, char* argv[])
         auto mapping_operator = read_mapping_operator_config(pp);
         if (mapping_operator.state_contract == "face_authoritative" &&
             run.mode != RunMode::Solve && run.mode != RunMode::ContractC3Temporal &&
-            run.mode != RunMode::CaseMappedPressureWave)
-            throw std::runtime_error("M2 face_authoritative supports solve or contract_c3_temporal, or case_mapped_pressure_wave");
+            run.mode != RunMode::ContractImplicitProjection &&
+            run.mode != RunMode::CaseMappedPressureWave &&
+            run.mode != RunMode::CaseNonlinearTaylorGreen)
+            throw std::runtime_error("M2 face_authoritative supports solve or contract_c3_temporal, case_mapped_pressure_wave, or case_nonlinear_taylor_green");
         AVWiSSolver solver(n_cell, max_grid_size, nghost,
                            physical_domain, is_periodic, boundary, mapping_operator);
         if (run.restart_file.empty()) solver.initialize();

@@ -87,6 +87,7 @@ P3Diagnostics AVWiSSolver::p3_diagnostics(char const* stage, bool require_fresh)
 
 void AVWiSSolver::diagnostics() const
 {
+    const amrex::Real max_abs_pressure = m_p.norm0(0, 0);
     amrex::Print() << "AVWiS P5 "
                    << coordinate_system_mode_name(m_mapping_operator.coordinates)
                    << " sub-contract: boxes=" << m_ba.size()
@@ -94,7 +95,7 @@ void AVWiSSolver::diagnostics() const
                    << ", ghosts=" << m_nghost
                    << ", dx=" << m_dx[0] << "," << m_dx[1] << "," << m_dx[2]
                    << ", cell_volume=" << m_cell_volume
-                   << ", max(|P|)=" << m_p.norm0(0, 0, true)
+                   << ", max(|P|)=" << max_abs_pressure
                    << ", time=" << m_time << ", step=" << m_step
                    << ", history_depth=" << m_history_depth
                    << ", init_s=" << m_initialize_seconds
@@ -162,8 +163,20 @@ void AVWiSSolver::write_metadata_manifest(std::string const& path) const
     output << "  ],\n"
            << "  \"time_state\": {\"time\": " << m_time << ", \"step\": " << m_step
            << ", \"history_depth\": " << m_history_depth << "},\n"
-           << "  \"advance_one_step\": \"explicit Euler conservative RHS plus coordinate-matched projection; not legacy SNES\",\n"
-           << "  \"projection\": \"single-level "
+           << "  \"advance_one_step\": \""
+           << (m_implicit_momentum
+               ? "implicit trapezoidal Picard momentum and incremental pressure projection"
+               : "explicit Euler conservative RHS plus coordinate-matched projection; not legacy SNES")
+           << "\",\n";
+    if (m_implicit_momentum) {
+        output << "  \"implicit_momentum\": {\"ranks\": " << amrex::ParallelDescriptor::NProcs()
+               << ", \"viscous_operator\": \"symmetric_stress\""
+               << ", \"iterations\": " << m_last_step_projection.momentum_iterations
+               << ", \"residual\": " << m_last_step_projection.momentum_residual
+               << ", \"divergence_before\": " << m_last_step_projection.max_divergence_before
+               << ", \"divergence_after\": " << m_last_step_projection.max_divergence_after << "},\n";
+    }
+    output << "  \"projection\": \"single-level "
            << projection_operator_mode_name(m_mapping_operator.projection) << "\"\n}\n";
 }
 

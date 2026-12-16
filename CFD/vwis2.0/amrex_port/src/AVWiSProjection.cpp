@@ -15,8 +15,17 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
+void configure_projection_iterations(amrex::MLMG& mlmg, int max_iterations)
+{
+    mlmg.setMaxIter(max_iterations);
+    mlmg.setMaxFmgIter(0);
+    mlmg.setVerbose(0);
+    mlmg.setBottomVerbose(0);
+}
+
 amrex::Long global_cell_count(amrex::Box const& domain)
 {
     amrex::Long result = 1;
@@ -24,6 +33,22 @@ amrex::Long global_cell_count(amrex::Box const& domain)
     return result;
 }
 } // namespace
+
+void AVWiSSolver::validate_projection_time_scale(
+    amrex::Real dt, amrex::Real time_coefficient, char const* projection)
+{
+    if (std::isfinite(dt) && std::isfinite(time_coefficient) &&
+        dt > 0.0 && time_coefficient > 0.0) {
+        const amrex::Real rhs_scale = time_coefficient / dt;
+        const amrex::Real correction_scale = dt / time_coefficient;
+        if (std::isfinite(rhs_scale) && std::isfinite(correction_scale) &&
+            rhs_scale > 0.0 && correction_scale > 0.0) {
+            return;
+        }
+    }
+    throw std::runtime_error(std::string(projection) +
+        " requires finite positive dt, time_coefficient, and reciprocal time scales");
+}
 
 void AVWiSSolver::validate_projection_boundary_policy() const
 {
@@ -93,9 +118,7 @@ AVWiSSolver::project_cartesian(amrex::Real dt, amrex::Real time_coefficient)
         throw std::runtime_error(
             "P4 Cartesian projection rejected a non-Cartesian mapping/operator configuration");
     }
-    if (!(dt > 0.0) || !(time_coefficient > 0.0)) {
-        throw std::runtime_error("P4 projection requires positive dt and time_coefficient");
-    }
+    validate_projection_time_scale(dt, time_coefficient, "P4 projection");
     validate_projection_boundary_policy();
 
     if (m_boundary.enabled) apply_boundary_pipeline("pre-p4-projection");
@@ -149,10 +172,7 @@ AVWiSSolver::project_cartesian(amrex::Real dt, amrex::Real time_coefficient)
     poisson.setLevelBC(0, &m_projection_bc);
 
     amrex::MLMG mlmg(poisson);
-    mlmg.setMaxIter(200);
-    mlmg.setMaxFmgIter(0);
-    mlmg.setVerbose(0);
-    mlmg.setBottomVerbose(0);
+    configure_projection_iterations(mlmg, 200);
     report.final_residual = mlmg.solve({&m_phi}, {&m_projection_rhs}, 1.0e-11, 0.0);
 
     if (report.singular) {
@@ -224,9 +244,7 @@ AVWiSSolver::project_orthogonal(amrex::Real dt, amrex::Real time_coefficient)
 {
     if (m_mapping_operator.pressure_contract == "incremental_pressure")
         throw std::runtime_error("M2 incremental_pressure requires advance_one_step; standalone projection cannot commit a pressure increment");
-    if (!(dt > 0.0) || !(time_coefficient > 0.0)) {
-        throw std::runtime_error("C2.2 orthogonal projection requires positive dt and time_coefficient");
-    }
+    validate_projection_time_scale(dt, time_coefficient, "C2.2 orthogonal projection");
     validate_mapping_operator_config(m_mapping_operator, m_metric_data, m_metric_epoch);
     if (m_mapping_operator.coordinates != CoordinateSystemMode::Mapped ||
         (m_mapping_operator.projection != ProjectionOperatorMode::OrthogonalMLMG &&
@@ -362,10 +380,7 @@ AVWiSSolver::project_orthogonal(amrex::Real dt, amrex::Real time_coefficient)
     operator_.setLevelBC(0, &m_projection_bc);
 
     amrex::MLMG mlmg(operator_);
-    mlmg.setMaxIter(200);
-    mlmg.setMaxFmgIter(0);
-    mlmg.setVerbose(0);
-    mlmg.setBottomVerbose(0);
+    configure_projection_iterations(mlmg, 200);
     report.final_residual = mlmg.solve({&m_phi}, {&m_projection_rhs}, 1.0e-11, 0.0);
 
     if (report.singular) {
@@ -493,10 +508,7 @@ DeferredProjectionResult AVWiSSolver::solve_incremental_pressure(
     op->setEnforceSingularSolvable(false);
     op->setLevelBC(0, &work.bc);
     amrex::MLMG mlmg(*op);
-    mlmg.setMaxIter(m_mapping_operator.diagonal_max_iterations);
-    mlmg.setMaxFmgIter(0);
-    mlmg.setVerbose(0);
-    mlmg.setBottomVerbose(0);
+    configure_projection_iterations(mlmg, m_mapping_operator.diagonal_max_iterations);
     mlmg.setThrowException(true);
     // A singular bottom Krylov solve can amplify roundoff in later steps.
     // Use the same robust smoothing policy as the shear solve. Thin diagonal
@@ -528,141 +540,159 @@ DeferredProjectionResult AVWiSSolver::solve_incremental_pressure(
 
 ProjectionDiagnostics AVWiSSolver::project_mapped(amrex::Real dt, amrex::Real alpha)
 {
-    if (m_mapping_operator.pressure_contract == "incremental_pressure")
-        throw std::runtime_error("M2 incremental_pressure requires advance_one_step; standalone projection cannot commit a pressure increment");
+    return project_mapped_with_accuracy(dt, alpha, DeferredProjectionAccuracy::Standard);
+}
+
+ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
+    amrex::Real dt, amrex::Real alpha, DeferredProjectionAccuracy accuracy)
+{
+    if (m_mapping_operator.pressure_contract == "incremental_pressure") {
+        throw std::runtime_error(
+            "M2 incremental_pressure requires advance_one_step; standalone projection cannot commit a pressure increment");
+    }
     if (m_mapping_operator.projection == ProjectionOperatorMode::OrthogonalMLMG ||
-        (m_mapping_operator.mapping_type=="analytic_shear" && m_mapping_operator.shear_epsilon==0.0))
-        return project_orthogonal(dt,alpha);
-    validate_mapping_operator_config(m_mapping_operator,m_metric_data,m_metric_epoch);
-    if (!std::isfinite(dt) || !std::isfinite(alpha) || dt<=0.0 || alpha<=0.0)
-        throw std::runtime_error("AVWiS mapped projection requires finite positive dt/alpha");
-    if (!m_deferred_workspace)
+        (m_mapping_operator.mapping_type == "analytic_shear" &&
+         m_mapping_operator.shear_epsilon == 0.0)) {
+        return project_orthogonal(dt, alpha);
+    }
+    validate_mapping_operator_config(m_mapping_operator, m_metric_data, m_metric_epoch);
+    validate_projection_time_scale(dt, alpha, "AVWiS mapped projection");
+    if (!m_deferred_workspace) {
         throw std::runtime_error("AVWiS deferred projection requires solver-owned workspace");
+    }
+    auto& workspace = *m_deferred_workspace;
     fill_ghost_cells();
-    amrex::Array<amrex::MultiFab const*,3> fv{&m_ucont[0],&m_ucont[1],&m_ucont[2]};
-    compute_metric_divergence(fv,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs);
+    amrex::Array<amrex::MultiFab const*, 3> face_fluxes{&m_ucont[0], &m_ucont[1], &m_ucont[2]};
+    compute_metric_divergence(
+        face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, m_projection_rhs);
     ProjectionDiagnostics report;
-    report.singular=true;
-    report.max_divergence_before=m_projection_rhs.norm0(0,0,true);
+    report.singular = true;
+    report.max_divergence_before = m_projection_rhs.norm0(0, 0, true);
     amrex::ParallelDescriptor::ReduceRealMax(report.max_divergence_before);
-    amrex::Real divergence_scale=1.0;
-    auto const h=m_metric_data.logical_grid().spacing;
-    bool const reuse_velocity_norms = m_mapping_operator.state_contract == "face_authoritative";
-    amrex::Array<amrex::Real,3> velocity_norms{};
-    if (reuse_velocity_norms) {
-        // Ucat is unchanged throughout this scale calculation. Its three
-        // component maxima are independent of logical direction: compute
-        // each once, saving six local scans and six global max reductions.
-        // Keep this cache local to the call, including retries after failure.
-        for (int c=0;c<3;++c) {
-            velocity_norms[c]=m_ucat.norm0(c,0,true);
+    amrex::Real divergence_scale = 1.0;
+    auto const h = m_metric_data.logical_grid().spacing;
+    const bool face_authority = m_mapping_operator.state_contract == "face_authoritative";
+    amrex::Array<amrex::Real, AMREX_SPACEDIM> velocity_norms{};
+    if (face_authority) {
+        // The velocity maxima depend on component only. Keep the reuse local
+        // to this call because a subsequent predictor can change Ucat.
+        for (int c = 0; c < AMREX_SPACEDIM; ++c) {
+            velocity_norms[c] = m_ucat.norm0(c, 0, true);
             amrex::ParallelDescriptor::ReduceRealMax(velocity_norms[c]);
         }
     }
-    for (int d=0;d<3;++d) for (int c=0;c<3;++c) {
-        amrex::Real u=reuse_velocity_norms ? velocity_norms[c] : m_ucat.norm0(c,0,true);
-        amrex::Real g=m_metric_data.grad_xi_cc().norm0(3*d+c,0,true);
-        if (!reuse_velocity_norms) amrex::ParallelDescriptor::ReduceRealMax(u);
-        amrex::ParallelDescriptor::ReduceRealMax(g);
-        divergence_scale+=u*g/h[d];
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        for (int c = 0; c < AMREX_SPACEDIM; ++c) {
+            amrex::Real velocity_norm = face_authority ? velocity_norms[c] : m_ucat.norm0(c, 0, true);
+            amrex::Real metric_norm = m_metric_data.grad_xi_cc().norm0(3 * d + c, 0, true);
+            if (!face_authority) {
+                amrex::ParallelDescriptor::ReduceRealMax(velocity_norm);
+            }
+            amrex::ParallelDescriptor::ReduceRealMax(metric_norm);
+            divergence_scale += velocity_norm * metric_norm / h[d];
+        }
     }
-    if (report.max_divergence_before <= 64.0*std::numeric_limits<amrex::Real>::epsilon()*divergence_scale) {
-        if (m_mapping_operator.state_contract == "face_authoritative") {
+    // A divergence at the roundoff scale needs no pressure solve.
+    const amrex::Real divergence_floor =
+        64.0 * std::numeric_limits<amrex::Real>::epsilon() * divergence_scale;
+    if (report.max_divergence_before <= divergence_floor) {
+        if (face_authority) {
             // A zero multiplier replaces the previous instantaneous value.
             // Reconstruction is prepared before publishing pressure/cell state.
-            auto& reconstructed=m_deferred_workspace->reconstructed_cell;
-            sync_metric_ucat_from_ucont(fv,m_metric_data,m_metric_epoch,m_mapping_operator,reconstructed);
-            if (!reconstructed.is_finite(0,3,0))
+            auto& reconstructed = workspace.reconstructed_cell;
+            sync_metric_ucat_from_ucont(
+                face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, reconstructed);
+            if (!reconstructed.is_finite(0, 3, 0))
                 throw std::runtime_error("M2 face-authoritative zero-multiplier reconstruction is nonfinite");
-            amrex::MultiFab::Copy(m_ucat,reconstructed,0,0,3,0);
+            amrex::MultiFab::Copy(m_ucat, reconstructed, 0, 0, 3, 0);
             m_p.setVal(0.0);
             mark_valid_modified();
         }
         m_phi.setVal(0.0);
-        if (m_mapping_operator.state_contract == "face_authoritative") fill_ghost_cells();
-        report.max_divergence_after=report.max_divergence_before;
+        if (face_authority) fill_ghost_cells();
+        report.max_divergence_after = report.max_divergence_before;
         return report;
     }
-    if (m_mapping_operator.state_contract == "face_authoritative") {
+    if (face_authority) {
         // MLMG consumes -alpha/dt times the authoritative net face flux.
         // Form it directly, without rounding net/V and multiplying V back.
-        compute_metric_net_flux(fv,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs);
+        compute_metric_net_flux(
+            face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, m_projection_rhs);
     } else {
-        amrex::MultiFab::Multiply(m_projection_rhs,m_metric_data.cell_volume_cc(),0,0,1,0);
+        amrex::MultiFab::Multiply(m_projection_rhs, m_metric_data.cell_volume_cc(), 0, 0, 1, 0);
     }
-    m_projection_rhs.mult(-alpha/dt,0,1,0);
-    auto const result=solve_deferred_metric_poisson(m_phi,m_projection_rhs,m_metric_data,
-        m_metric_epoch,m_mapping_operator,m_geom,*m_deferred_workspace);
-    report.outer_iterations=result.iterations;
-    report.inner_iterations=result.inner_iterations;
-    report.full_relative_residual=result.full_relative_residual;
-    report.final_residual=result.full_max_residual;
-    if (m_mapping_operator.state_contract == "face_authoritative") {
-        // U* = U^n + dt I(RHS); DG Phi = D(U*)/dt. Phi is the
-        // instantaneous discrete face-constraint multiplier for this step.
-        // P=Phi is a semantic choice, not evidence of physical pressure MMS.
-        // Prepare projected faces and reconstructed cells before flow commit.
-        amrex::Array<amrex::MultiFab const*,3> candidates{};
-        for (int d=0;d<3;++d) {
-            compute_metric_face_gradient_flux(m_phi,d,m_metric_data,m_metric_epoch,
-                m_mapping_operator,m_phi_operator_flux[d]);
-            auto& candidate=m_deferred_workspace->face_candidate[d];
-            amrex::MultiFab::Copy(candidate,m_ucont[d],0,0,1,0);
-            amrex::MultiFab::Saxpy(candidate,-dt/alpha,m_phi_operator_flux[d],0,0,1,0);
+    m_projection_rhs.mult(-alpha / dt, 0, 1, 0);
+    auto const result = solve_deferred_metric_poisson(m_phi, m_projection_rhs, m_metric_data,
+        m_metric_epoch, m_mapping_operator, m_geom, workspace, nullptr, accuracy);
+    report.outer_iterations = result.iterations;
+    report.inner_iterations = result.inner_iterations;
+    report.full_relative_residual = result.full_relative_residual;
+    report.final_residual = result.full_max_residual;
+    if (face_authority) {
+        // Apply F = F* - (dt/alpha) G_f(Phi) in scratch before publishing
+        // the reconstructed velocity and the instantaneous multiplier P=Phi.
+        amrex::Array<amrex::MultiFab const*, 3> candidates{};
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            compute_metric_face_gradient_flux(m_phi, d, m_metric_data, m_metric_epoch,
+                m_mapping_operator, m_phi_operator_flux[d]);
+            auto& candidate = workspace.face_candidate[d];
+            amrex::MultiFab::Copy(candidate, m_ucont[d], 0, 0, 1, 0);
+            amrex::MultiFab::Saxpy(candidate, -dt / alpha, m_phi_operator_flux[d], 0, 0, 1, 0);
             candidate.OverrideSync(m_geom.periodicity());
             candidate.FillBoundary(m_geom.periodicity());
-            candidates[d]=&candidate;
+            candidates[d] = &candidate;
         }
-        auto& reconstructed=m_deferred_workspace->reconstructed_cell;
-        sync_metric_ucat_from_ucont(candidates,m_metric_data,m_metric_epoch,
-            m_mapping_operator,reconstructed);
-        if (!reconstructed.is_finite(0,3,0) || !m_phi.is_finite(0,1,0))
+        auto& reconstructed = workspace.reconstructed_cell;
+        sync_metric_ucat_from_ucont(candidates, m_metric_data, m_metric_epoch,
+            m_mapping_operator, reconstructed);
+        if (!reconstructed.is_finite(0, 3, 0) || !m_phi.is_finite(0, 1, 0))
             throw std::runtime_error("M2 face-authoritative projection candidate is nonfinite");
-        compute_metric_divergence(candidates,m_metric_data,m_metric_epoch,
-            m_mapping_operator,m_projection_rhs);
-        report.max_divergence_after=m_projection_rhs.norm0(0,0,true);
+        compute_metric_divergence(candidates, m_metric_data, m_metric_epoch,
+            m_mapping_operator, m_projection_rhs);
+        report.max_divergence_after = m_projection_rhs.norm0(0, 0, true);
         amrex::ParallelDescriptor::ReduceRealMax(report.max_divergence_after);
         if (!std::isfinite(report.max_divergence_after))
             throw std::runtime_error("M2 face-authoritative projection candidate divergence is nonfinite");
         // Runtime/MPI/device faults during copies are fatal. There is no
         // whole-advance rollback: predictor faces/history already changed.
-        for (int d=0;d<3;++d)
-            amrex::MultiFab::Copy(m_ucont[d],*candidates[d],0,0,1,0);
-        amrex::MultiFab::Copy(m_ucat,reconstructed,0,0,3,0);
-        amrex::MultiFab::Copy(m_p,m_phi,0,0,1,0);
-        mark_valid_modified();fill_ghost_cells();
-        amrex::Print()<<"M2 face-authoritative projection: pressure=instantaneous_pressure iterations="
-            <<report.outer_iterations<<" full_relative_residual="<<report.full_relative_residual
-            <<" max_div_after="<<report.max_divergence_after<<"\n";
+        for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            amrex::MultiFab::Copy(m_ucont[d], *candidates[d], 0, 0, 1, 0);
+        amrex::MultiFab::Copy(m_ucat, reconstructed, 0, 0, 3, 0);
+        amrex::MultiFab::Copy(m_p, m_phi, 0, 0, 1, 0);
+        mark_valid_modified();
+        fill_ghost_cells();
+        amrex::Print() << "M2 face-authoritative projection: pressure=instantaneous_pressure iterations="
+            << report.outer_iterations << " full_relative_residual=" << report.full_relative_residual
+            << " max_div_after=" << report.max_divergence_after << "\n";
         return report;
     }
-    // Prepare every correction before writing flow state. Ucont is the mass
-    // authority; Ucat is the transported cell velocity with incremental cell
-    // gradient correction, NOT an inverse interpolation of projected Ucont.
-    // Solver/validation failures preserve Ucat/Ucont/P valid values and the
-    // valid epoch. Phi/halos/scratch are not rolled back; an entire advance is
-    // still fatal on failure (history/predictor rollback is not implemented).
-    auto& gradient=m_deferred_workspace->cell_gradient;
-    compute_metric_cell_gradient(m_phi,m_metric_data,m_metric_epoch,m_mapping_operator,gradient);
-    for (int d=0;d<3;++d)
-        compute_metric_face_gradient_flux(m_phi,d,m_metric_data,m_metric_epoch,
-            m_mapping_operator,m_phi_operator_flux[d]);
+    // The dual-state contract corrects Ucat with the cell gradient and
+    // Ucont with the face gradient. Prepare both gradients before writing
+    // velocity or P. Phi and halo/scratch writes precede publication.
+    auto& gradient = workspace.cell_gradient;
+    compute_metric_cell_gradient(m_phi, m_metric_data, m_metric_epoch, m_mapping_operator, gradient);
+    for (int d = 0; d < AMREX_SPACEDIM; ++d)
+        compute_metric_face_gradient_flux(m_phi, d, m_metric_data, m_metric_epoch,
+            m_mapping_operator, m_phi_operator_flux[d]);
     // No application-owned MultiFab allocation or operator validation remains.
     // Fatal runtime/MPI/device errors (including communication allocation)
     // are outside the recoverable numerical-failure contract.
-    for (int d=0;d<3;++d) {
-        amrex::MultiFab::Saxpy(m_ucont[d],-dt/alpha,m_phi_operator_flux[d],0,0,1,0);
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        amrex::MultiFab::Saxpy(m_ucont[d], -dt / alpha, m_phi_operator_flux[d], 0, 0, 1, 0);
         m_ucont[d].OverrideSync(m_geom.periodicity());
         m_ucont[d].FillBoundary(m_geom.periodicity());
     }
-    amrex::MultiFab::Add(m_p,m_phi,0,0,1,0);
-    amrex::MultiFab::Saxpy(m_ucat,-dt/alpha,gradient,0,0,3,0);
-    mark_valid_modified();fill_ghost_cells();
-    compute_metric_divergence(fv,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs);
-    report.max_divergence_after=m_projection_rhs.norm0(0,0,true);
+    amrex::MultiFab::Add(m_p, m_phi, 0, 0, 1, 0);
+    amrex::MultiFab::Saxpy(m_ucat, -dt / alpha, gradient, 0, 0, 3, 0);
+    mark_valid_modified();
+    fill_ghost_cells();
+    // The pointer view now reads the corrected contents of m_ucont.
+    compute_metric_divergence(
+        face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, m_projection_rhs);
+    report.max_divergence_after = m_projection_rhs.norm0(0, 0, true);
     amrex::ParallelDescriptor::ReduceRealMax(report.max_divergence_after);
-    amrex::Print()<<"C3 deferred projection: iterations="<<report.outer_iterations
-        <<" full_relative_residual="<<report.full_relative_residual
-        <<" max_div_after="<<report.max_divergence_after<<"\n";
+    amrex::Print() << "C3 deferred projection: iterations=" << report.outer_iterations
+        << " full_relative_residual=" << report.full_relative_residual
+        << " max_div_after=" << report.max_divergence_after << "\n";
     return report;
 }

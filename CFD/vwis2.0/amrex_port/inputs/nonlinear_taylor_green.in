@@ -1,0 +1,15 @@
+avwis.mode = case_nonlinear_taylor_green
+avwis.coordinates = cartesian
+avwis.mapping.type = identity
+avwis.projection.operator = cartesian_mlmg
+avwis.state_contract = face_authoritative
+avwis.pressure_contract = incremental_pressure
+avwis.n_cell = 16 16 4
+avwis.max_grid_size = 16
+avwis.nghost = 2
+avwis.is_periodic = 1 1 1
+avwisbcs.enabled = 0
+avwis.dt = 0.000125
+avwis.final_time = 0.002
+avwis.viscosity = 0.01
+avwis.metadata_file = nonlinear_taylor_green.json

@@ -55,7 +55,12 @@ void AVWiSCaseRunnerAccess::run_taylor_green_mms_impl(
     }
     const auto integral_steps = [](amrex::Real end_time, amrex::Real step) {
         const amrex::Real count = end_time / step;
-        const auto rounded = static_cast<long long>(std::llround(count));
+        const auto rounded_steps = std::round(count);
+        const auto step_limit = std::ldexp(amrex::Real(1), std::numeric_limits<long long>::digits);
+        if (!std::isfinite(rounded_steps) || rounded_steps < 0 || rounded_steps >= step_limit) {
+            throw std::runtime_error("Taylor-Green step count is out of range");
+        }
+        const auto rounded = static_cast<long long>(rounded_steps);
         const amrex::Real tolerance = 128.0 * std::numeric_limits<amrex::Real>::epsilon()
             * std::max(amrex::Real(1.0), std::abs(count));
         if (rounded <= 0 || std::abs(count-static_cast<amrex::Real>(rounded)) > tolerance) {

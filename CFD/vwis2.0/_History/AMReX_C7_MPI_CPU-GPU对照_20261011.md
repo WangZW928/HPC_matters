@@ -68,7 +68,7 @@ flowchart LR
   唯一物理边界净通量的差小于 `1e-12`；CFL/扩散数均不超过 1
 - 所有字段逐点满足 `abs(a-b) <= 2e-10 + 2e-11*max(abs(a),abs(b))`
 - 每个全场还必须满足 `||a-b||2/max(||a||2,||b||2) <= 1e-12`，符合
-  [曲线规格 multibox/MPI 门槛](./AVWiS曲线坐标实现规格.md#测试矩阵)；精确解为零的
+  [曲线规格 multibox/MPI 门槛](../_Docs/AVWiS曲线坐标实现规格.md#测试矩阵)；精确解为零的
   散度采用 `U/L=1` 物理尺度，分母至少为 `sqrt(number_of_cells)`，不将 roundoff
   残差本身当参考规模。初始/末步散度、积分质量及稳定性参数另作全局归约对照
 - 每次运行前仅移除其同名旧 snapshot，以及旧 `comparison.json`；非零返回码、

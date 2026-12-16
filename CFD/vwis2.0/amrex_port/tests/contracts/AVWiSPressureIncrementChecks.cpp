@@ -1,4 +1,7 @@
 #include "AVWiSContractTestAccess.H"
+#include "AVWiSMappedOperators.H"
+#include "RunMode.H"
+#include <AMReX_ParmParse.H>
 #include <AMReX_Arena.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
@@ -24,11 +27,11 @@ amrex::Real maximum(amrex::MultiFab const& f, int ghosts=0) {
 }
 void dump(std::ofstream& out,amrex::MultiFab const& f,amrex::Box const& cells) {
     amrex::DistributionMapping io(amrex::Vector<int>{amrex::ParallelDescriptor::IOProcessorNumber()});
-    amrex::MultiFab gathered(amrex::BoxArray(cells),io,1,0);
-    gathered.ParallelCopy(f,0,0,1,0,0);amrex::Gpu::streamSynchronize();
+    amrex::MultiFab gathered(amrex::BoxArray(cells),io,f.nComp(),0);
+    gathered.ParallelCopy(f,0,0,f.nComp(),0,0);amrex::Gpu::streamSynchronize();
     int ok=1;
     if (amrex::ParallelDescriptor::IOProcessor()) {
-        amrex::FArrayBox host(cells,1,amrex::The_Pinned_Arena());
+        amrex::FArrayBox host(cells,f.nComp(),amrex::The_Pinned_Arena());
         amrex::Gpu::dtoh_memcpy(host.dataPtr(),gathered[0].dataPtr(),host.size()*sizeof(amrex::Real));
         out<<'[';
         for (amrex::Long n=0;n<host.size();++n) {if(n) out<<',';out<<host.dataPtr()[n];}
@@ -59,9 +62,33 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
     // Restore the requested contract and explicitly start P^0=Phi^0=0.
     ProjectionDiagnostics initial;
     bool const shear=m_mapping_operator.mapping_type=="analytic_shear";
+    bool startup_control = false;
+    amrex::ParmParse(avwis_input_namespace()).query("pressure_increment_startup_control", startup_control);
+    check(!startup_control || shear, "startup control requires the affine-shear reference");
+    constexpr amrex::Real startup_rhs_budget = 1e-8;
+    amrex::Real original_startup_rhs = 0;
+    amrex::Real original_full_residual = 0;
+    bool startup_replayed = false;
     if (shear) {
+        amrex::MultiFab unprojected_velocity;
+        if (startup_control) {
+            unprojected_velocity.define(m_ba,m_dm,3,m_nghost);
+            amrex::MultiFab::Copy(unprojected_velocity,m_ucat,0,0,3,m_nghost);
+        }
         m_mapping_operator.pressure_contract="instantaneous_pressure";
         initial=m_solver.project_mapped(1.0);
+        original_startup_rhs = initial.max_divergence_after/dt;
+        original_full_residual = initial.full_relative_residual;
+        if (startup_control && original_startup_rhs > startup_rhs_budget) {
+            // Replay on the original state to retain a well-resolved RHS and
+            // the same nullspace compatibility check.
+            amrex::MultiFab::Copy(m_ucat,unprojected_velocity,0,0,3,m_nghost);
+            m_p.setVal(0);m_phi.setVal(0);mark_valid_modified();sync_ucont_from_ucat();
+            initial=m_solver.project_mapped_with_accuracy(1.0,1.0,DeferredProjectionAccuracy::Startup);
+            startup_replayed = true;
+        }
+        check(!startup_control || initial.max_divergence_after/dt <= startup_rhs_budget,
+              "startup divergence/dt exceeds the requested budget");
         m_mapping_operator.pressure_contract="incremental_pressure";
     } else {
         m_mapping_operator.state_contract="experimental_dual_state";
@@ -89,10 +116,32 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
     amrex::ParallelDescriptor::ReduceIntMin(ok);check(ok,"report open");
     if (amrex::ParallelDescriptor::IOProcessor())
         out<<"{\"schema\":\"avwis-pressure-increment-v1\",\"physical_pressure_gate\":\"NOT_TESTED\","
-           <<"\"dt\":"<<dt<<",\"steps\":"<<steps<<",\"series\":[";
+           <<"\"dt\":"<<dt<<",\"steps\":"<<steps
+           <<",\"ranks\":"<<amrex::ParallelDescriptor::NProcs()
+           <<",\"n_cell\":["<<domain.length(0)<<','<<domain.length(1)<<','<<domain.length(2)
+           <<"],\"Ucat_layout\":\"component-major, x fastest\",\"initial_Ucat\":";
+    dump(out,m_ucat,domain);
+    if (shear) {
+        amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> const faces{
+            &m_ucont[0], &m_ucont[1], &m_ucont[2]};
+        amrex::MultiFab initial_net_flux(m_ba,m_dm,1,0);
+        compute_metric_net_flux(faces,m_metric_data,m_metric_epoch,m_mapping_operator,initial_net_flux);
+        if (amrex::ParallelDescriptor::IOProcessor())
+            out<<",\"startup_projection\":{\"control\":"<<(startup_control?"true":"false")
+               <<",\"replayed\":"<<(startup_replayed?"true":"false")
+               <<",\"original_rhs_linf\":"<<original_startup_rhs
+               <<",\"accepted_rhs_linf\":"<<initial.max_divergence_after/dt
+               <<",\"original_full_relative_residual\":"<<original_full_residual
+               <<",\"accepted_full_relative_residual\":"<<initial.full_relative_residual
+               <<",\"rhs_budget\":"<<startup_rhs_budget
+               <<"},\"initial_net_flux\":";
+        dump(out,initial_net_flux,domain);
+    }
+    if (amrex::ParallelDescriptor::IOProcessor()) out<<",\"series\":[";
     amrex::Real drift=0,max_div=0,max_residual=0,update_error=0;
     for (int n=0;n<steps;++n) {
         amrex::MultiFab::Copy(previous_p,m_p,0,0,1,0);
+        auto const pressure_time=m_time;
         m_solver.advance_one_step(dt,nu);
         amrex::MultiFab::Copy(delta,previous_p,0,0,1,0);
         amrex::MultiFab::Add(delta,m_phi,0,0,1,0);
@@ -102,10 +151,15 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
         auto const& r=m_solver.last_step_projection();
         max_div=std::max(max_div,r.max_divergence_after);max_residual=std::max(max_residual,r.full_relative_residual);
         auto const m=momentum();for(int c=0;c<3;++c) drift=std::max(drift,std::abs(m[c]-initial_momentum[c]));
-        if (amrex::ParallelDescriptor::IOProcessor()) {if(n)out<<',';out<<"{\"P\":";}
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            if (n) out<<',';
+            out<<"{\"pressure_time\":"<<pressure_time<<",\"velocity_time\":"<<m_time<<",\"P\":";
+        }
         dump(out,m_p,domain);
         if (amrex::ParallelDescriptor::IOProcessor()) out<<",\"Phi\":";
         dump(out,m_phi,domain);
+        if (amrex::ParallelDescriptor::IOProcessor()) out<<",\"Ucat\":";
+        dump(out,m_ucat,domain);
         if (amrex::ParallelDescriptor::IOProcessor()) out<<'}';
     }
     amrex::Print()<<"Pressure increment validation: momentum_drift="<<drift

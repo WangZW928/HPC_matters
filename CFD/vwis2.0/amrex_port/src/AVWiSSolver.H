@@ -2,6 +2,7 @@
 #define AVWIS_SOLVER_H_
 
 #include "CartesianBoundaryConfig.H"
+#include "AVWiSImplicitMomentum.H"
 #include "AVWiSMetricData.H"
 #include "AVWiSMappedOperators.H"
 
@@ -40,6 +41,8 @@ struct ProjectionDiagnostics {
     int outer_iterations = 0;
     int inner_iterations = 0;
     bool singular = false;
+    int momentum_iterations = 0;
+    amrex::Real momentum_residual = 0.0;
 };
 
 struct TimeStepDiagnostics {
@@ -106,23 +109,17 @@ struct MetricSpec {
 };
 
 /**
- * Single-level Cartesian P0--P8 data owner. MultiFabs remain owned here for the
- * complete solver lifetime, while tile Array4 views never escape an MFIter.
- * Thus DistributionMapping is the sole MPI ownership authority; valid cells
- * may be written independently and only fill_ghost_cells() exchanges halos.
- * P4 adds a single-level Cartesian pressure projection of integrated face
- * volume flux. P5 adds conservative Cartesian and separable-orthogonal
- * mapped advective/constant-coefficient viscous RHS operators plus a minimal
- * explicit fractional step; no variable viscosity, general non-orthogonal
- * operator, LES, IBM, or FSI exists.
+ * Owns the flow fields, metric and workspaces of one AMReX level. The
+ * configured coordinate and pressure operators share the level's cell layout
+ * and DistributionMapping. Face fields store integrated volume flux with
+ * duplicate faces synchronized by AMReX before stencil consumers read them.
  */
 class AVWiSSolver {
 public:
     /**
-     * Define the sole Cartesian level. n_cell is cell count, max_grid_size controls
-     * BoxArray splitting, nghost allocates halos for every registered field,
-     * and is_periodic controls only geometry/halo wrapping. physical_domain is
-     * Cartesian geometry, never a curvilinear metric input.
+     * Define the simulation level and split n_cell by max_grid_size. The
+     * geometry box defines the grid extents before applying the selected
+     * mapping. is_periodic controls wrapping and nghost sets state halo width.
      */
     AVWiSSolver(amrex::Vector<int> const& n_cell, int max_grid_size,
                     int nghost, amrex::RealBox const& physical_domain,
@@ -153,6 +150,9 @@ public:
         amrex::Real dt, amrex::Real viscosity = 0.1,
         amrex::Array<amrex::Real, AMREX_SPACEDIM> const& body_force = {},
         amrex::MultiFab const* spatial_body_force = nullptr);
+    // Select the optional nonlinear predictor for subsequent steps.
+    void configure_implicit_momentum(avwis::ImplicitMomentumOptions options = {});
+    void initialize_periodic_vortex();
     /** Projection diagnostics from the last successfully completed advance.
      * Failed attempts do not publish a new report or advance time/step counters.
      */
@@ -161,13 +161,16 @@ public:
     }
     /** Conservative explicit-step diagnostics; limits are guards, not a nonlinear stability proof. */
     TimeStepDiagnostics time_step_diagnostics(amrex::Real dt, amrex::Real viscosity) const;
-    /** Recover Cartesian velocity by averaging adjacent face volume-flux densities. */
+    /** Reconstruct Cartesian cell velocity from integrated face fluxes with
+     * the active metric, then refresh velocity and state halos. */
     void sync_ucat_from_ucont();
-    /** Build Cartesian face volume flux from interpolated normal velocity times area. */
+    /** Interpolate Cartesian cell velocity into integrated normal face fluxes
+     * with the active metric, then synchronize duplicate face owners. */
     void sync_ucont_from_ucat();
     /** Solve the P4 Cartesian pressure correction and project integrated face fluxes. */
     ProjectionDiagnostics project_cartesian(amrex::Real dt, amrex::Real time_coefficient = 1.0);
-    /** C2.2 periodic diagonal/separable mapped pressure projection. */
+    /** Project mapped face fluxes with the configured orthogonal or deferred
+     * nonorthogonal operator. The deferred path requires periodic geometry. */
     ProjectionDiagnostics project_mapped(amrex::Real dt, amrex::Real time_coefficient = 1.0);
     ProjectionDiagnostics project_orthogonal(amrex::Real dt, amrex::Real time_coefficient = 1.0);
     /** Conservative Cartesian -div(Ucont[d] * face_average(Ucat)) / cell volume. */
@@ -180,7 +183,8 @@ public:
     void compute_viscous_rhs(amrex::MultiFab& rhs, amrex::Real viscosity);
     /** Globally reduced P3 boundary/divergence/freshness report; diagnostic only, never a RHS. */
     P3Diagnostics p3_diagnostics(char const* stage, bool require_fresh = true) const;
-    /** IO-rank layout/schema diagnostics, safe after initialization or a completed step. */
+    /** Collective layout and global pressure diagnostics after initialization
+     * or a completed step. All MPI ranks participate; the IO rank prints. */
     void diagnostics() const;
     /** Write schema-only metadata; this never writes a plotfile/restart payload. */
     void write_metadata_manifest(std::string const& path) const;
@@ -197,15 +201,17 @@ public:
     void write_uniform_plane_csv(std::string const& path, int direction, int cell_index) const;
     /** Compute conservation, energy, momentum, and pressure statistics. */
     UniformFlowDiagnostics uniform_flow_diagnostics() const;
-    /** Read-only identity metric owned for the complete solver lifetime. */
+    /** Read-only active metric owned for the complete solver lifetime. */
     MetricData const& metric_data() const noexcept { return m_metric_data; }
-    /** Epoch frozen when the solver's identity metric was successfully built. */
+    /** Epoch frozen when the active metric was successfully built. */
     std::uint64_t metric_epoch() const noexcept { return m_metric_epoch; }
     MappingOperatorConfig const& mapping_operator_config() const noexcept {
         return m_mapping_operator;
     }
 
 private:
+    ProjectionDiagnostics project_mapped_with_accuracy(
+        amrex::Real dt, amrex::Real time_coefficient, DeferredProjectionAccuracy accuracy);
     // Only the incremental-pressure opt-in allocates these candidates.
     // Phi is pressure-scaled (alpha=1), P is the committed cumulative multiplier.
     enum class PressureIncrementPhase { Ready, Predictor, CorrectionReady };
@@ -218,6 +224,17 @@ private:
         amrex::Real dt, amrex::Real viscosity,
         amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> const& force,
         amrex::MultiFab const* spatial_body_force);
+    ProjectionDiagnostics build_implicit_predictor(amrex::Real dt, amrex::Real viscosity);
+    void rotate_velocity_history();
+    void record_completed_step(amrex::Real dt, amrex::Real start,
+                               ProjectionDiagnostics const& report);
+    // Stage the pressure-free face candidate and measure the old-pressure predictor.
+    ProjectionDiagnostics build_incremental_predictor(
+        amrex::Real dt, amrex::Real viscosity,
+        amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> const& force,
+        amrex::MultiFab const* spatial_body_force);
+    // Correct the staged candidate and audit the actual rounded pressure and fluxes.
+    void project_incremental_candidate(amrex::Real dt, ProjectionDiagnostics& report);
     /** Coordinate-dispatched periodic pressure solve; publishes only candidates. */
     DeferredProjectionResult solve_incremental_pressure(
         amrex::MultiFab& pressure, amrex::MultiFab const& integrated_rhs);
@@ -230,6 +247,8 @@ private:
     void register_metric_metadata();
     void define_boundary_metadata();
     void validate_boundary_config() const;
+    static void validate_projection_time_scale(
+        amrex::Real dt, amrex::Real time_coefficient, char const* projection);
     void validate_projection_boundary_policy() const;
     void mark_valid_modified();
     void require_ghosts_fresh(char const* consumer) const;
@@ -279,6 +298,8 @@ private:
     int m_nghost;
     amrex::Real m_initialize_seconds = 0.0;
     amrex::Real m_last_advance_seconds = 0.0;
+    bool m_implicit_momentum = false;
+    avwis::ImplicitMomentumOptions m_implicit_momentum_options;
     amrex::Real m_time = 0.0;
     std::uint64_t m_step = 0;
     int m_history_depth = 1;

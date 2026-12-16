@@ -1,0 +1,16 @@
+-uniform
+-IM 9
+-JM 9
+-KM 9
+-Lx 1
+-Ly 1
+-Lz 1
+-i_periodic 1
+-j_periodic 1
+-k_periodic 1
+-ren 16
+-dt 0.002
+-imp_tol 1e-11
+-second_order 1
+-imm 0
+-les 0

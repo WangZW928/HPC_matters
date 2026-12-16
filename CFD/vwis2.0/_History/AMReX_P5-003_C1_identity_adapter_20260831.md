@@ -48,7 +48,7 @@ identity 下现有 Cartesian 散度结果保持紧容差一致；方腔、对流
 
 ## 依据
 
-- [AVWiS 曲线坐标实现规格](./AVWiS曲线坐标实现规格.md)
-- [AMReX 迁移方案](./AMReX迁移方案.md#当前状态剩余工作与下一步路线)
-- [AMReX 移植任务清单](./AMReX移植任务清单.md)
+- [AVWiS 曲线坐标实现规格](../_Docs/AVWiS曲线坐标实现规格.md)
+- [AMReX 迁移方案](../_Docs/AMReX迁移方案.md)
+- [AMReX 移植任务清单](../_Docs/AMReX移植任务清单.md)
 - [P5-003 G0.1 报告](./AMReX_P5-003_G0_identity_metric_20260831.md)

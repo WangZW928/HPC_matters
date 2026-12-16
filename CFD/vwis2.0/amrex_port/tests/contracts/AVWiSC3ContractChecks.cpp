@@ -25,6 +25,7 @@ void AVWiSContractTestAccess::run_c3_shear_contract(
     std::string const& path,amrex::Real dt,amrex::Real nu)
 {
     require(m_mapping_operator.mapping_type=="analytic_shear" && nu>0.0,"requires shear and positive nu");
+    check_projection_time_scale_rejection(&AVWiSSolver::project_mapped);
     auto const& metric=m_metric_data;
     auto const epoch=m_metric_epoch;
     auto const config=m_mapping_operator;

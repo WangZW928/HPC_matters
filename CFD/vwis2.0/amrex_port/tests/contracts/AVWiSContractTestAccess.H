@@ -40,6 +40,8 @@ public:
     void run_runtime_contract_checks();
     void run_p2_transform_layout_checks();
     void run_p3_boundary_contract_checks();
+    void check_projection_time_scale_rejection(
+        ProjectionDiagnostics (AVWiSSolver::*project)(amrex::Real, amrex::Real));
     void run_p4_projection_contract_checks(amrex::Real dt, amrex::Real time_coefficient);
     void run_p5_advection_contract_checks();
     void run_p5_viscous_contract_checks(amrex::Real viscosity);
@@ -58,6 +60,9 @@ public:
                                         amrex::Real viscosity);
     void run_p8_sampling_statistics_contract(std::string const& report_path,
                                              std::string const& plane_path);
+    void run_implicit_projection_contract(std::string const& path,
+                                           amrex::Real dt,
+                                           amrex::Real viscosity, int steps);
     void run_c3_temporal_contract(std::string const& path, amrex::Real dt,
                                   amrex::Real viscosity, int steps);
     void run_face_authority_contract(std::string const& path, amrex::Real dt,

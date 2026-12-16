@@ -482,3 +482,80 @@ void MetricData::require_ready(char const* operation) const
         throw std::runtime_error(std::string("AVWiS MetricData is not built before ") + operation);
     }
 }
+
+
+VWiSFaceMetrics build_vwis_face_metrics(MetricData const& metric)
+{
+    using namespace amrex;
+    auto const& logical = metric.logical_grid();
+    auto const& nodes = metric.node_coordinates_nd();
+    auto const& centers = metric.cell_center_coordinates_cc();
+    auto const low = logical.cell_domain.loVect3d();
+    auto const high = logical.cell_domain.hiVect3d();
+    GpuArray<Real,3> h{};
+    GpuArray<int,3> periodic{};
+    IntVect period_length(0);
+    for (int d = 0; d < 3; ++d) {
+        h[d] = logical.spacing[d];
+        periodic[d] = logical.periodic[d];
+        if (periodic[d]) period_length[d] = logical.cell_domain.length(d);
+    }
+    Periodicity const period(period_length);
+
+    VWiSFaceMetrics result;
+    for (int dir = 0; dir < 3; ++dir) {
+        auto const& layout = metric.face_area_vector_fc(dir);
+        auto& traction = result.traction[dir];
+        auto& pressure = result.pressure_coefficients[dir];
+        traction.define(layout.boxArray(),layout.DistributionMap(),VWiSFaceMetrics::traction_components,0);
+        pressure.define(layout.boxArray(),layout.DistributionMap(),3,0);
+        for (MFIter mfi(traction); mfi.isValid(); ++mfi) {
+            auto const xyz = nodes.const_array(mfi);
+            auto const cc = centers.const_array(mfi);
+            auto const t = traction.array(mfi);
+            auto const q = pressure.array(mfi);
+            ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                Vec3 basis[3]{};
+                // A single-cell tangent uses the edge averages of the face.
+                face_basis(xyz,cc,dir,i,j,k,h[0],h[1],h[2],basis);
+                const int index[3]{i,j,k};
+                // CurvGrid::FormMetrics differences face centroids. At the
+                // ends of tangential lines it takes one-sided differences.
+                for (int m = 0; m < 3; ++m) {
+                    if (m != dir && low[m] == high[m]) continue;
+                    const bool wrap = m == dir && periodic[m];
+                    int a[3]{i,j,k};
+                    int b[3]{i,j,k};
+                    if (wrap || index[m] > low[m]) --a[m];
+                    if (wrap || index[m] < high[m]+(m == dir)) ++b[m];
+                    auto const minus = face_center(xyz,dir,a[0],a[1],a[2]);
+                    auto const plus = face_center(xyz,dir,b[0],b[1],b[2]);
+                    basis[m] = scale(subtract(plus,minus),1/(h[m]*(b[m]-a[m])));
+                }
+                Vec3 gradients[3]{};
+                const Real jacobian = inverse_basis(basis,gradients);
+                const int a = (dir+1)%3;
+                const int b = (dir+2)%3;
+                auto const area = scale(cross(basis[a],basis[b]),h[a]*h[b]);
+                for (int m = 0; m < 3; ++m) {
+                    t(i,j,k,3*m) = gradients[m].x;
+                    t(i,j,k,3*m+1) = gradients[m].y;
+                    t(i,j,k,3*m+2) = gradients[m].z;
+                    q(i,j,k,m) = dot(area,gradients[m]);
+                }
+                t(i,j,k,VWiSFaceMetrics::area_component) = area.x;
+                t(i,j,k,VWiSFaceMetrics::area_component+1) = area.y;
+                t(i,j,k,VWiSFaceMetrics::area_component+2) = area.z;
+                t(i,j,k,VWiSFaceMetrics::inverse_dual_volume_component) =
+                    1/(jacobian*h[0]*h[1]*h[2]);
+            });
+        }
+        traction.OverrideSync(period);
+        pressure.OverrideSync(period);
+        if (!traction.is_finite(0,VWiSFaceMetrics::traction_components,0) ||
+            !pressure.is_finite(0,3,0) || !(pressure.min(dir) > 0)) {
+            throw std::runtime_error("VWiS face basis must have a finite positive Jacobian");
+        }
+    }
+    return result;
+}

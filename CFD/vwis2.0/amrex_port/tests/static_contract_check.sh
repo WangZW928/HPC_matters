@@ -10,10 +10,10 @@ required+=("$port/src/AVWiSMappedOperators.H" "$port/src/AVWiSMappedOperators.cp
 required+=("$port/tests/contracts/AVWiSC5ContractChecks.cpp" "$port/inputs/p5_c5_mapped_wall_boundary.in" "$port/inputs/p5_c5_mapped_periodic_boundary.in")
 required+=("$port/inputs/p5_c52_mapped_inflow_outflow.in" "$port/inputs/p5_c52_mapped_wall_modes.in" "$port/inputs/p5_c52_mapped_legacy_rejected.in" "$port/inputs/p5_c52_mapped_moving_normal_rejected.in" "$port/inputs/p5_c52_nonorthogonal_rejected.in")
 required+=("$port/benchmarks/MappedChannelReferenceCase.H" "$port/benchmarks/MappedChannelReferenceCase.cpp" "$port/tests/c8_mapped_channel_convergence.cmake" "$port/inputs/c8_mapped_channel_16.in" "$port/inputs/c8_mapped_channel_32.in" "$port/inputs/c8_mapped_channel_64.in")
-required+=("$root/_Docs/AMReX_P5-003_G0_identity_metric_20260831.md" "$root/_Docs/AMReX_P5-003_C1_identity_adapter_20260831.md" "$root/_Docs/AMReX_P5-003_C2_analytic_orthogonal_20260831.md")
-required+=("$root/_Docs/AMReX_P5-003_C2.2_orthogonal_operators_20260901.md")
-required+=("$root/_Docs/AMReX_P5-003_C5.1_mapped_boundary_20260901.md")
-required+=("$root/_Docs/AMReX_P5-003_C5.2_mapped_boundary_modes_20260901.md")
+required+=("$root/_History/AMReX_P5-003_G0_identity_metric_20260831.md" "$root/_History/AMReX_P5-003_C1_identity_adapter_20260831.md" "$root/_History/AMReX_P5-003_C2_analytic_orthogonal_20260831.md")
+required+=("$root/_History/AMReX_P5-003_C2.2_orthogonal_operators_20260901.md")
+required+=("$root/_History/AMReX_P5-003_C5.1_mapped_boundary_20260901.md")
+required+=("$root/_History/AMReX_P5-003_C5.2_mapped_boundary_modes_20260901.md")
 for file in "${required[@]}"; do test -f "$file"; done
 old_contract_source="$port/src/AVWiSContract"'s.cpp'
 test ! -e "$old_contract_source"
@@ -214,8 +214,15 @@ echo 'static P0-P8-003, cavity, and C8-G1 AMReX contract check: PASS'
 
 # C3 owns reusable scratch, while acceptance remains the physical full operator.
 rg -q 'struct DeferredProjectionWorkspace' "$port/src/AVWiSMappedOperators.H"
-rg -q 'workspace.metric_owner!=&metric' "$port/src/AVWiSDeferredProjection.cpp"
-rg -q 'full_relative_residual<=1.0e-11' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'workspace\.metric_owner\s*!=\s*&metric' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'full_tolerance\s*=\s*accuracy\s*==\s*DeferredProjectionAccuracy::Startup\s*\?\s*5e-13\s*:\s*1e-11\s*;' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'inner_tolerance\s*=\s*accuracy\s*==\s*DeferredProjectionAccuracy::Startup\s*\?\s*5e-14\s*:\s*1e-12\s*;' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'mlmg\.solve\(\s*\{\s*&phi\s*\},\s*\{\s*&diagonal_rhs\s*\},\s*inner_tolerance,\s*0\.0\s*\)' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'std::isfinite\(result\.full_relative_residual\)\s*&&\s*result\.full_relative_residual\s*<=\s*full_tolerance' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'accuracy\s*=\s*DeferredProjectionAccuracy::Standard\s*\)' "$port/src/AVWiSMappedOperators.H"
+rg -Uq 'return\s+project_mapped_with_accuracy\(\s*dt,\s*alpha,\s*DeferredProjectionAccuracy::Standard\s*\)' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'm_solver\.project_mapped_with_accuracy\(\s*1\.0,\s*1\.0,\s*DeferredProjectionAccuracy::Startup\s*\)' "$port/tests/contracts/AVWiSPressureIncrementChecks.cpp"
+rg -Uq 'solve_deferred_metric_poisson\(\s*m_phi,\s*m_projection_rhs,\s*m_metric_data,\s*m_metric_epoch,\s*m_mapping_operator,\s*m_geom,\s*workspace,\s*nullptr,\s*accuracy\s*\)' "$port/src/AVWiSProjection.cpp"
 rg -q 'm_deferred_workspace=std::make_unique' "$port/src/AVWiSSolver.cpp"
 rg -q 'last_step_projection' "$port/src/AVWiSTime.cpp"
 rg -q 'multistep volume-weighted momentum conservation' "$port/tests/contracts/AVWiSC3ContractChecks.cpp"
@@ -246,7 +253,7 @@ echo 'static P5-005 projection time coefficient scope: PASS'
 
 # Pressure reference observes the existing solver without changing its gates.
 rg -q 'DeferredProjectionTrace\* trace = nullptr' "$port/src/AVWiSMappedOperators.H"
-rg -q 'if \(trace\) trace->push_back' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'if \(trace\)\s*\{\s*trace->push_back' "$port/src/AVWiSDeferredProjection.cpp"
 rg -q 'pressure_reference_warmup' "$port/tests/contracts/AVWiSPressureReference.cpp"
 rg -q 'initial_DI_Ucat' "$port/tests/contracts/AVWiSPressureReference.cpp"
 rg -q 'old_P_velocity_Phi_exact' "$port/tests/pressure_phi_reference.py"
@@ -274,9 +281,9 @@ rg -q 'face_authoritative requires pressure_contract=instantaneous_pressure' "$p
 rg -q 'face_authoritative currently requires nonzero affine analytic_shear' "$port/src/AVWiSMappedOperators.cpp"
 rg -q 'failure_contract supports only fatal; entire-advance rollback is not implemented' "$port/src/AVWiSMappedOperators.cpp"
 rg -q 'predictor_rate' "$port/src/AVWiSTime.cpp"
-rg -Fq 'Saxpy(m_ucont[d],dt,*rate_faces[d]' "$port/src/AVWiSTime.cpp"
+rg -Uq 'Saxpy\(m_ucont\[d\],\s*dt,\s*\*rate_faces\[d\]' "$port/src/AVWiSTime.cpp"
 rg -Fq 'sync_metric_ucat_from_ucont(candidates' "$port/src/AVWiSProjection.cpp"
-rg -Fq 'Copy(m_p,m_phi,0,0,1,0)' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'Copy\(m_p,\s*m_phi,\s*0,\s*0,\s*1,\s*0\)' "$port/src/AVWiSProjection.cpp"
 rg -q 'failed pressure/R/mask committed' "$port/tests/contracts/AVWiSFaceAuthorityChecks.cpp"
 rg -q 'entire_advance_rollback_gate.*BLOCKED' "$port/tests/face_authority_audit.py"
 rg -q 'avwis_m2_face_authority' "$port/CMakeLists.txt"
@@ -285,11 +292,11 @@ echo 'static opt-in face-authority advance, pressure semantics, and fatal failur
 # The opt-in MLMG RHS and deferred cross action consume signed net face flux
 # directly. Physical full residual and the default volume arithmetic stay intact.
 rg -q 'void compute_metric_net_flux' "$port/src/AVWiSMappedOperators.H" "$port/src/AVWiSMappedOperators.cpp"
-rg -Fq 'compute_metric_net_flux(fv,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs)' "$port/src/AVWiSProjection.cpp"
-rg -Fq 'compute_metric_net_flux(fview,metric,epoch,config,action)' "$port/src/AVWiSDeferredProjection.cpp"
-rg -Fq 'reuse_velocity_norms = m_mapping_operator.state_contract == "face_authoritative"' "$port/src/AVWiSProjection.cpp"
-rg -Fq 'u=reuse_velocity_norms ? velocity_norms[c] : m_ucat.norm0(c,0,true)' "$port/src/AVWiSProjection.cpp"
-rg -Fq 'if (!reuse_velocity_norms) amrex::ParallelDescriptor::ReduceRealMax(u)' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'compute_metric_net_flux\(\s*face_fluxes,\s*m_metric_data,\s*m_metric_epoch,\s*m_mapping_operator,\s*m_projection_rhs\)' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'compute_metric_net_flux\(\s*flux_view,\s*metric,\s*epoch,\s*config,\s*cross_action\)' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'face_authority\s*=\s*m_mapping_operator\.state_contract\s*==\s*"face_authoritative"' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'velocity_norm\s*=\s*face_authority\s*\?\s*velocity_norms\[c\]\s*:\s*m_ucat\.norm0\(c,\s*0,\s*true\)' "$port/src/AVWiSProjection.cpp"
+rg -Uq 'if \(!face_authority\)\s*\{\s*amrex::ParallelDescriptor::ReduceRealMax\(velocity_norm\)' "$port/src/AVWiSProjection.cpp"
 echo 'static opt-in projection velocity norm reuse contract: PASS'
-rg -Fq 'compute_metric_divergence(fview,metric,epoch,config,residual)' "$port/src/AVWiSDeferredProjection.cpp"
+rg -Uq 'compute_metric_divergence\(\s*flux_view,\s*metric,\s*epoch,\s*config,\s*residual\)' "$port/src/AVWiSDeferredProjection.cpp"
 echo 'static opt-in direct integrated RHS and cross-action contract: PASS'

@@ -82,6 +82,7 @@ set(AVWIS_TEST_MODE_SOURCES
     tests/contracts/AVWiSPressureReference.cpp
     tests/contracts/AVWiSFaceAuthorityChecks.cpp
     tests/contracts/AVWiSPressureIncrementChecks.cpp
+    tests/contracts/AVWiSImplicitProjectionChecks.cpp
     tests/contracts/AVWiSContractRunner.cpp)
 set(AVWIS_CASE_SOURCES
     benchmarks/CartesianBenchmarkCase.cpp
@@ -89,6 +90,7 @@ set(AVWIS_CASE_SOURCES
     benchmarks/PhysicalChannelCase.cpp
     benchmarks/MappedChannelReferenceCase.cpp
     cases/MappedPressureWaveCase.cpp
+    cases/NonlinearTaylorGreenCase.cpp
     cases/LidDrivenCavityCase.cpp)
 set(AVWIS_SOURCES
     ${AVWIS_PRODUCTION_SOURCES}
@@ -123,11 +125,45 @@ endif()
 include(CTest)
 if (BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME avwis_nonlinear_taylor_green_comparator_contract
+             COMMAND ${Python3_EXECUTABLE} -B
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nonlinear_taylor_green_audit.py)
+    if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+        add_test(NAME avwis_nonlinear_taylor_green_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/nonlinear_taylor_green_audit.py
+                         --exe $<TARGET_FILE:avwis>
+                         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/nonlinear_taylor_green.in
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/nonlinear_taylor_green)
+        set_tests_properties(avwis_nonlinear_taylor_green_audit PROPERTIES TIMEOUT 600)
+        add_test(NAME avwis_m2_startup_pressure_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/m2_startup_pressure_audit.py
+                         --exe $<TARGET_FILE:avwis>
+                         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/m2_startup_pressure)
+        set_tests_properties(avwis_m2_startup_pressure_audit PROPERTIES TIMEOUT 600)
+    endif()
     add_test(NAME avwis_m2_pressure_increment
              COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/pressure_increment_audit.py
                      --exe $<TARGET_FILE:avwis> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
                      --work ${CMAKE_CURRENT_BINARY_DIR}/m2_pressure_increment)
     set_tests_properties(avwis_m2_pressure_increment PROPERTIES TIMEOUT 360)
+    add_test(NAME avwis_mapped_pressure_wave_comparator_contract
+             COMMAND ${Python3_EXECUTABLE} -B
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mapped_pressure_wave_audit.py)
+    if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+        add_test(NAME avwis_p5_coupled_pressure_time
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/coupled_pressure_time_audit.py
+                         --exe $<TARGET_FILE:avwis>
+                         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/p5_coupled_pressure_time)
+        set_tests_properties(avwis_p5_coupled_pressure_time PROPERTIES TIMEOUT 360)
+        add_test(NAME avwis_mapped_pressure_wave_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/mapped_pressure_wave_audit.py
+                         --exe $<TARGET_FILE:avwis>
+                         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/mapped_pressure_wave.in
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/mapped_pressure_wave --timeout 120)
+        set_tests_properties(avwis_mapped_pressure_wave_audit PROPERTIES TIMEOUT 1200)
+    endif()
     if (AMReX_CUDA)
         set(AVWIS_C7_BACKEND CUDA)
         # Keep the same real 32/64/128 refinement and 256-step long trajectory
@@ -188,6 +224,12 @@ if (BUILD_TESTING)
         foreach(flag IN LISTS MPIEXEC_POSTFLAGS)
             list(APPEND AVWIS_C7_MPI_FLAGS "--mpi-postflag=${flag}")
         endforeach()
+        add_test(NAME avwis_mpi_pressure_diagnostics
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:avwis> ${MPIEXEC_POSTFLAGS}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/inputs/p1_contract.in)
+        set_tests_properties(avwis_mpi_pressure_diagnostics PROPERTIES
+                             TIMEOUT 60 PROCESSORS 2 PASS_REGULAR_EXPRESSION "max[(][|]P[|][)]=2,")
         add_test(NAME avwis_p5_time_coefficient_mpi_contract
                  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/p5_time_coefficient_contract.py
                          --exe $<TARGET_FILE:avwis> --inputs ${CMAKE_CURRENT_SOURCE_DIR}/inputs
@@ -223,6 +265,10 @@ if (BUILD_TESTING)
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_failure.cmake)
     endfunction()
 
+    add_avwis_rejection_test(avwis_p5_time_step_count_rejected p5_time_step_count_rejected.in
+        "P5-004 coarse/fine step count is out of range")
+    add_avwis_rejection_test(avwis_negative_run_steps_rejected negative_run_steps.in
+        "avwis.run_steps must be non-negative in solve mode")
     add_avwis_rejection_test(avwis_c3_state_contract_rejected c3_reject_state_contract.in
         "M2 analytic_shear state_contract supports experimental_dual_state or face_authoritative")
     add_avwis_rejection_test(avwis_c3_pressure_contract_rejected c3_reject_pressure_contract.in
@@ -234,7 +280,7 @@ if (BUILD_TESTING)
     add_avwis_rejection_test(avwis_c3_boundary_rejected c3_reject_boundary.in
         "requires avwisbcs.enabled=0")
     add_avwis_rejection_test(avwis_c3_integrator_rejected c3_reject_integrator.in
-        "time_integrator supports only explicit_euler")
+        "time_integrator supports explicit_euler or implicit_trapezoidal")
     add_avwis_rejection_test(avwis_c3_stress_rejected c3_reject_stress.in
         "viscous_operator supports only component_laplacian")
     add_avwis_rejection_test(avwis_c3_checkpoint_rejected c3_reject_checkpoint.in
@@ -432,4 +478,533 @@ if (BUILD_TESTING)
     add_avwis_rejection_test(
         avwis_unknown_mode_rejected unknown_mode.in
         "unknown avwis.mode 'definitely_not_a_mode'")
+endif()
+
+# Standalone periodic general-curvilinear matrix action. The production
+# projection continues to use its existing configured operators.
+add_library(avwis_general_pressure_operator STATIC src/AVWiSGeneralPressureOperator.cpp)
+target_link_libraries(avwis_general_pressure_operator PUBLIC avwis_metric)
+target_compile_features(avwis_general_pressure_operator PUBLIC cxx_std_17)
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSGeneralPressureOperator.cpp PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_general_pressure_operator PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+endif()
+
+if (BUILD_TESTING)
+    set(general_pressure_test_source tests/curvilinear/GeneralPressureOperatorContract.cpp)
+    add_executable(avwis_general_pressure_operator_contract ${general_pressure_test_source})
+    target_link_libraries(avwis_general_pressure_operator_contract PRIVATE avwis_general_pressure_operator)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_pressure_test_source} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_pressure_operator_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_pressure_operator_contract
+             COMMAND avwis_general_pressure_operator_contract)
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_pressure_operator_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_general_pressure_operator_contract> ${MPIEXEC_POSTFLAGS})
+    endif()
+endif()
+
+add_library(avwis_implicit_momentum STATIC src/AVWiSImplicitMomentum.cpp)
+target_include_directories(avwis_implicit_momentum PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(avwis_implicit_momentum PUBLIC AMReX::amrex)
+target_compile_features(avwis_implicit_momentum PUBLIC cxx_std_17)
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSImplicitMomentum.cpp PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_implicit_momentum PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+endif()
+
+if (BUILD_TESTING)
+    add_executable(avwis_implicit_momentum_checks tests/contracts/AVWiSImplicitMomentumChecks.cpp)
+    target_link_libraries(avwis_implicit_momentum_checks PRIVATE avwis_implicit_momentum)
+    if (AMReX_CUDA)
+        set_source_files_properties(tests/contracts/AVWiSImplicitMomentumChecks.cpp PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_implicit_momentum_checks PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_implicit_momentum_contract COMMAND avwis_implicit_momentum_checks)
+endif()
+
+if (BUILD_TESTING AND AMReX_MPI)
+    add_test(NAME avwis_implicit_momentum_contract_mpi
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:avwis_implicit_momentum_checks>
+                     ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(avwis_implicit_momentum_contract_mpi PROPERTIES PROCESSORS 2)
+endif()
+
+target_link_libraries(avwis PRIVATE avwis_implicit_momentum)
+
+if (BUILD_TESTING)
+    if (AMReX_CUDA)
+        set(AVWIS_P6_IMPLICIT_BACKEND CUDA)
+    else()
+        set(AVWIS_P6_IMPLICIT_BACKEND CPU)
+    endif()
+    add_test(NAME avwis_p6_implicit_projection
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/p6_implicit_projection_audit.py
+                --exe $<TARGET_FILE:avwis>
+                --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/p6_implicit_projection.in
+                --work ${CMAKE_CURRENT_BINARY_DIR}/p6_implicit_projection
+                --backend ${AVWIS_P6_IMPLICIT_BACKEND})
+    if (AMReX_MPI)
+        set(AVWIS_P6_IMPLICIT_MPI_POSTFLAGS)
+        foreach(flag IN LISTS MPIEXEC_POSTFLAGS)
+            list(APPEND AVWIS_P6_IMPLICIT_MPI_POSTFLAGS "--mpi-postflag=${flag}")
+        endforeach()
+        add_test(NAME avwis_p6_implicit_projection_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/p6_implicit_projection_audit.py
+                    --exe $<TARGET_FILE:avwis>
+                    --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/p6_implicit_projection.in
+                    --work ${CMAKE_CURRENT_BINARY_DIR}/p6_implicit_projection_mpi
+                    --ranks 2 --backend ${AVWIS_P6_IMPLICIT_BACKEND} ${AVWIS_P6_IMPLICIT_MPI_POSTFLAGS}
+                    --launcher ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                               ${MPIEXEC_PREFLAGS})
+        set_tests_properties(avwis_p6_implicit_projection_mpi PROPERTIES PROCESSORS 2)
+    endif()
+endif()
+
+add_library(avwis_general_pressure_solve STATIC src/AVWiSGeneralPressureSolve.cpp)
+target_link_libraries(avwis_general_pressure_solve PUBLIC avwis_general_pressure_operator)
+target_compile_features(avwis_general_pressure_solve PUBLIC cxx_std_17)
+find_package(Eigen3 3.3 QUIET CONFIG)
+if (Eigen3_FOUND)
+    target_sources(avwis_general_pressure_solve PRIVATE src/AVWiSGeneralPressureNormalFactor.cpp)
+    target_link_libraries(avwis_general_pressure_solve PRIVATE Eigen3::Eigen)
+    target_compile_definitions(avwis_general_pressure_solve PUBLIC AVWIS_HAVE_NORMAL_LDLT)
+endif()
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSGeneralPressureSolve.cpp PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_general_pressure_solve PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+endif()
+if (BUILD_TESTING)
+    set(general_pressure_solve_test tests/curvilinear/GeneralPressureSolveContract.cpp)
+    add_executable(avwis_general_pressure_solve_contract ${general_pressure_solve_test})
+    target_link_libraries(avwis_general_pressure_solve_contract PRIVATE avwis_general_pressure_solve)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_pressure_solve_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_pressure_solve_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_pressure_solve_contract COMMAND avwis_general_pressure_solve_contract)
+    if (Eigen3_FOUND)
+        add_test(NAME avwis_general_pressure_solve_normal_ldlt_contract
+                 COMMAND avwis_general_pressure_solve_contract avwis.pressure_preconditioner=normal_ldlt)
+        set_tests_properties(avwis_general_pressure_solve_normal_ldlt_contract PROPERTIES
+            RESOURCE_LOCK avwis_normal_ldlt_factor)
+    endif()
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_pressure_solve_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_pressure_solve_contract> ${MPIEXEC_POSTFLAGS})
+        if (Eigen3_FOUND)
+            add_test(NAME avwis_general_pressure_solve_normal_ldlt_contract_mpi
+                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_general_pressure_solve_contract> ${MPIEXEC_POSTFLAGS}
+                         avwis.pressure_preconditioner=normal_ldlt)
+            set_tests_properties(avwis_general_pressure_solve_normal_ldlt_contract_mpi PROPERTIES
+                RESOURCE_LOCK avwis_normal_ldlt_factor PROCESSORS 2)
+        endif()
+    endif()
+endif()
+
+add_library(avwis_general_velocity_boundary STATIC src/AVWiSGeneralVelocityBoundary.cpp)
+target_link_libraries(avwis_general_velocity_boundary PUBLIC AMReX::amrex)
+target_include_directories(avwis_general_velocity_boundary PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_features(avwis_general_velocity_boundary PUBLIC cxx_std_17)
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSGeneralVelocityBoundary.cpp PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_general_velocity_boundary PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+endif()
+if (BUILD_TESTING)
+    set(general_velocity_boundary_test tests/curvilinear/GeneralVelocityBoundaryContract.cpp)
+    add_executable(avwis_general_velocity_boundary_contract ${general_velocity_boundary_test})
+    target_link_libraries(avwis_general_velocity_boundary_contract PRIVATE
+        avwis_general_velocity_boundary avwis_general_pressure_solve)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_velocity_boundary_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_velocity_boundary_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_velocity_boundary_contract COMMAND avwis_general_velocity_boundary_contract)
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_velocity_boundary_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_velocity_boundary_contract> ${MPIEXEC_POSTFLAGS})
+    endif()
+endif()
+
+# Compile the unchanged VWiS 2.0 sources only when running the legacy comparison.
+option(AVWIS_ENABLE_LEGACY_SNES_COMPARISON "Build the original PETSc momentum comparison fixture" OFF)
+if (AVWIS_ENABLE_LEGACY_SNES_COMPARISON)
+    if (AMReX_CUDA)
+        message(FATAL_ERROR "The legacy SNES comparison fixture requires a CPU AMReX build")
+    endif()
+    find_package(MPI REQUIRED COMPONENTS CXX)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(AVWIS_PETSC REQUIRED IMPORTED_TARGET PETSc>=3.15)
+    find_path(AVWIS_PETSC_HDF5_INCLUDE hdf5.h PATH_SUFFIXES hdf5/openmpi REQUIRED)
+
+    set(legacy_dir "${CMAKE_CURRENT_SOURCE_DIR}/../vwis2.0")
+    set(fixture_dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_snes")
+    # The original no-wall path leaves both WallFunctions buffer pointers
+    # indeterminate. The test uses a build-only copy with null initialization so
+    # that UData can be destroyed after the unchanged momentum solve.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${legacy_dir}/WallFunctions.C")
+    file(READ "${legacy_dir}/WallFunctions.C" legacy_wall_functions)
+    set(wall_constructor "    d_object_name(object_name)
+")
+    string(FIND "${legacy_wall_functions}" "${wall_constructor}" wall_constructor_offset)
+    if (wall_constructor_offset EQUAL -1)
+        message(FATAL_ERROR "The legacy WallFunctions constructor changed; review the compatibility adjustment")
+    endif()
+    string(REPLACE "${wall_constructor}"
+        "    d_object_name(object_name), d_integration_buffer(nullptr), d_integration_buffer_rough(nullptr)
+"
+        legacy_wall_functions "${legacy_wall_functions}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/legacy_snes_compat/WallFunctions.C"
+                   CONTENT "${legacy_wall_functions}" @ONLY)
+    add_executable(avwis_compare_legacy_snes
+        "${fixture_dir}/LegacyMomentum.C"
+        "${legacy_dir}/Integrator.C" "${legacy_dir}/RHSSolver.C"
+        "${legacy_dir}/CurvGrid.C" "${legacy_dir}/UData.C"
+        "${legacy_dir}/BcsUtility.C" "${legacy_dir}/WallModel.C"
+        "${CMAKE_CURRENT_BINARY_DIR}/legacy_snes_compat/WallFunctions.C" "${legacy_dir}/LESModel.C"
+        "${legacy_dir}/Timer.C" "${legacy_dir}/functions.c")
+    set_source_files_properties("${legacy_dir}/functions.c" PROPERTIES LANGUAGE CXX)
+    target_include_directories(avwis_compare_legacy_snes PRIVATE
+        "${legacy_dir}" "${AVWIS_PETSC_HDF5_INCLUDE}")
+    target_compile_features(avwis_compare_legacy_snes PRIVATE cxx_std_17)
+    # Several legacy functions declare an error code but fall through. GCC
+    # optimized builds assume that path is unreachable. This comparison builds
+    # the original source without optimization and never uses those returns.
+    target_compile_options(avwis_compare_legacy_snes PRIVATE -O0 -Wno-return-type
+        -ffunction-sections -fdata-sections -include "${fixture_dir}/Petsc34Compat.H")
+    target_link_options(avwis_compare_legacy_snes PRIVATE -Wl,--gc-sections)
+    target_link_libraries(avwis_compare_legacy_snes PRIVATE PkgConfig::AVWIS_PETSC MPI::MPI_CXX)
+
+    add_executable(avwis_compare_amrex_momentum "${fixture_dir}/AMReXMomentum.cpp")
+    target_link_libraries(avwis_compare_amrex_momentum PRIVATE avwis_implicit_momentum)
+    target_compile_features(avwis_compare_amrex_momentum PRIVATE cxx_std_17)
+
+    if (BUILD_TESTING)
+        add_test(NAME avwis_legacy_snes_momentum_comparison
+                 COMMAND ${Python3_EXECUTABLE} -B "${fixture_dir}/compare.py"
+                         --legacy $<TARGET_FILE:avwis_compare_legacy_snes>
+                         --amrex $<TARGET_FILE:avwis_compare_amrex_momentum>
+                         --work "${CMAKE_CURRENT_BINARY_DIR}/legacy_snes")
+        set_tests_properties(avwis_legacy_snes_momentum_comparison PROPERTIES TIMEOUT 300)
+    endif()
+endif()
+
+set(general_advance_sources src/AVWiSGeneralAdvance.cpp src/AVWiSGeneralMomentum.cpp)
+add_library(avwis_general_advance STATIC ${general_advance_sources})
+target_link_libraries(avwis_general_advance PUBLIC avwis_general_pressure_solve avwis_general_velocity_boundary)
+target_compile_features(avwis_general_advance PUBLIC cxx_std_17)
+
+set(general_flow_source src/AVWiSGeneralFlow.cpp)
+add_executable(avwis_general_flow ${general_flow_source})
+target_link_libraries(avwis_general_flow PRIVATE avwis_general_advance)
+if (AMReX_CUDA)
+    set_source_files_properties(${general_advance_sources} ${general_flow_source} PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_general_advance PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    set_target_properties(avwis_general_flow PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+endif()
+
+if (BUILD_TESTING)
+    set(general_momentum_test tests/curvilinear/GeneralMomentumContract.cpp)
+    add_executable(avwis_general_momentum_contract ${general_momentum_test})
+    target_link_libraries(avwis_general_momentum_contract PRIVATE avwis_general_advance)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_momentum_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_momentum_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_momentum_contract COMMAND avwis_general_momentum_contract)
+    add_test(NAME avwis_general_flow_audit
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_flow_audit.py
+                 --exe $<TARGET_FILE:avwis_general_flow> --work ${CMAKE_CURRENT_BINARY_DIR}/general_flow_audit)
+    set_tests_properties(avwis_general_flow_audit PROPERTIES TIMEOUT 1200)
+    add_test(NAME avwis_general_flow_energy_audit
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_flow_audit.py
+                 --exe $<TARGET_FILE:avwis_general_flow> --energy-constraint
+                 --work ${CMAKE_CURRENT_BINARY_DIR}/general_flow_energy_audit)
+    set_tests_properties(avwis_general_flow_energy_audit PROPERTIES TIMEOUT 1200)
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_momentum_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_momentum_contract> ${MPIEXEC_POSTFLAGS})
+        add_test(NAME avwis_general_flow_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_flow_audit.py
+                     --exe $<TARGET_FILE:avwis_general_flow>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/general_flow_audit_mpi
+                     --mpi-exec ${MPIEXEC_EXECUTABLE} --ranks 2)
+        set_tests_properties(avwis_general_flow_audit_mpi PROPERTIES TIMEOUT 1200 PROCESSORS 2)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(general_advance_outlet_test tests/curvilinear/GeneralAdvanceOutletContract.cpp)
+    add_executable(avwis_general_advance_outlet_contract ${general_advance_outlet_test})
+    target_link_libraries(avwis_general_advance_outlet_contract PRIVATE avwis_general_advance)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_advance_outlet_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_advance_outlet_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_advance_outlet_contract COMMAND avwis_general_advance_outlet_contract)
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_advance_outlet_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_advance_outlet_contract> ${MPIEXEC_POSTFLAGS})
+    endif()
+endif()
+
+add_library(avwis_legacy_grid STATIC src/AVWiSLegacyGrid.cpp)
+target_link_libraries(avwis_legacy_grid PUBLIC avwis_metric)
+target_compile_features(avwis_legacy_grid PUBLIC cxx_std_17)
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSLegacyGrid.cpp PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_legacy_grid PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+endif()
+if (BUILD_TESTING)
+    set(legacy_grid_test tests/curvilinear/LegacyGridContract.cpp)
+    add_executable(avwis_legacy_grid_contract ${legacy_grid_test})
+    target_link_libraries(avwis_legacy_grid_contract PRIVATE avwis_legacy_grid)
+    if (AMReX_CUDA)
+        set_source_files_properties(${legacy_grid_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_legacy_grid_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_legacy_grid_contract COMMAND avwis_legacy_grid_contract
+             ${CMAKE_CURRENT_BINARY_DIR}/legacy_grid_fixture)
+    if (AMReX_MPI)
+        add_test(NAME avwis_legacy_grid_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_legacy_grid_contract> ${MPIEXEC_POSTFLAGS}
+                     ${CMAKE_CURRENT_BINARY_DIR}/legacy_grid_fixture_mpi)
+    endif()
+endif()
+
+option(AVWIS_ENABLE_LEGACY_GRID_COMPARISON "Build same-process original PETSc CurvGrid geometry comparison" OFF)
+if (AVWIS_ENABLE_LEGACY_GRID_COMPARISON)
+    if (AMReX_CUDA OR NOT AMReX_MPI)
+        message(FATAL_ERROR "The original CurvGrid comparison requires CPU AMReX built with MPI")
+    endif()
+    find_package(MPI REQUIRED COMPONENTS CXX)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(AVWIS_GRID_PETSC REQUIRED IMPORTED_TARGET PETSc>=3.15)
+    find_path(AVWIS_GRID_HDF5_INCLUDE hdf5.h HINTS "$ENV{AVWIS_PETSC_ROOT}/include"
+              PATH_SUFFIXES hdf5/openmpi REQUIRED)
+    set(curvgrid_source "${CMAKE_CURRENT_SOURCE_DIR}/../vwis2.0")
+    set_source_files_properties("${curvgrid_source}/functions.c" PROPERTIES LANGUAGE CXX)
+    add_executable(avwis_compare_curvgrid tests/legacy_grid/CompareCurvGrid.cpp
+        "${curvgrid_source}/CurvGrid.C" "${curvgrid_source}/functions.c")
+    target_include_directories(avwis_compare_curvgrid PRIVATE "${curvgrid_source}" "${AVWIS_GRID_HDF5_INCLUDE}")
+    target_compile_options(avwis_compare_curvgrid PRIVATE -O0 -Wno-return-type -include
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_snes/Petsc34Compat.H")
+    target_link_libraries(avwis_compare_curvgrid PRIVATE avwis_legacy_grid
+        PkgConfig::AVWIS_GRID_PETSC MPI::MPI_CXX)
+    if (BUILD_TESTING)
+        add_test(NAME avwis_compare_curvgrid_fixture COMMAND avwis_compare_curvgrid
+                 -path "${CMAKE_CURRENT_BINARY_DIR}/legacy_grid_fixture" -grid grid.dat -chact_leng 2)
+        set_tests_properties(avwis_legacy_grid_contract PROPERTIES FIXTURES_SETUP legacy_curvgrid_fixture)
+        set_tests_properties(avwis_compare_curvgrid_fixture PROPERTIES FIXTURES_REQUIRED legacy_curvgrid_fixture)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(general_mms_source tests/curvilinear/GeneralFlowMMS.cpp)
+    add_executable(avwis_general_flow_mms ${general_mms_source})
+    target_link_libraries(avwis_general_flow_mms PRIVATE avwis_general_advance avwis_metric)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_mms_source} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_flow_mms PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(general_mms_backend CPU)
+    if (AMReX_CUDA)
+        set(general_mms_backend CUDA)
+    endif()
+    add_test(NAME avwis_general_flow_space_convergence
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_flow_mms_audit.py
+                 --exe $<TARGET_FILE:avwis_general_flow_mms> --backend ${general_mms_backend})
+    set_tests_properties(avwis_general_flow_space_convergence PROPERTIES TIMEOUT 600)
+    if (AMReX_MPI)
+        set(general_mms_mpi_postflags)
+        foreach(flag IN LISTS MPIEXEC_POSTFLAGS)
+            list(APPEND general_mms_mpi_postflags "--mpi-postflag=${flag}")
+        endforeach()
+        add_test(NAME avwis_general_flow_space_convergence_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_flow_mms_audit.py
+                    --exe $<TARGET_FILE:avwis_general_flow_mms> --backend ${general_mms_backend}
+                    --ranks 2 ${general_mms_mpi_postflags}
+                    --launcher ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS})
+        set_tests_properties(avwis_general_flow_space_convergence_mpi PROPERTIES PROCESSORS 2 TIMEOUT 600)
+    endif()
+endif()
+
+# Checkpoint and imported geometry I/O for the general-flow driver.
+set(general_checkpoint_source src/AVWiSGeneralCheckpoint.cpp)
+target_sources(avwis_general_flow PRIVATE ${general_checkpoint_source})
+target_link_libraries(avwis_general_flow PRIVATE avwis_legacy_grid)
+if (AMReX_CUDA)
+    set_source_files_properties(${general_checkpoint_source} PROPERTIES LANGUAGE CUDA)
+endif()
+if (BUILD_TESTING)
+    add_test(NAME avwis_general_restart_audit
+             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py"
+                 --exe $<TARGET_FILE:avwis_general_flow> --work "${CMAKE_CURRENT_BINARY_DIR}/general_restart_audit")
+    set_tests_properties(avwis_general_restart_audit PROPERTIES TIMEOUT 300)
+    if (AMReX_MPI)
+        add_test(NAME avwis_general_restart_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py"
+                     --exe $<TARGET_FILE:avwis_general_flow>
+                     --work "${CMAKE_CURRENT_BINARY_DIR}/general_restart_audit_mpi"
+                     --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
+        set_tests_properties(avwis_general_restart_audit_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
+    endif()
+endif()
+
+# Host-side structured Plot3D assembly reuses the legacy mapping provider's
+# distributed node population and the existing general-flow checkpoint.
+target_sources(avwis_legacy_grid PRIVATE src/AVWiSPlot3DGrid.cpp)
+if (AMReX_CUDA)
+    set_source_files_properties(src/AVWiSPlot3DGrid.cpp PROPERTIES LANGUAGE CUDA)
+endif()
+if (BUILD_TESTING)
+    add_test(NAME avwis_multiblock_flow_audit
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/multiblock/audit.py
+                 --exe $<TARGET_FILE:avwis_general_flow> --work "${CMAKE_CURRENT_BINARY_DIR}/multiblock_audit")
+    set_tests_properties(avwis_multiblock_flow_audit PROPERTIES TIMEOUT 300)
+    if (AMReX_MPI)
+        add_test(NAME avwis_multiblock_flow_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/multiblock/audit.py
+                     --exe $<TARGET_FILE:avwis_general_flow>
+                     --work "${CMAKE_CURRENT_BINARY_DIR}/multiblock_audit_mpi"
+                     --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
+        set_tests_properties(avwis_multiblock_flow_audit_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(g9_legacy_replay_test tests/curvilinear/LegacyTaylorGreenReplay.cpp)
+    add_executable(avwis_legacy_taylor_green_replay ${g9_legacy_replay_test})
+    target_link_libraries(avwis_legacy_taylor_green_replay PRIVATE avwis_general_advance avwis_metric)
+    if (AMReX_CUDA)
+        set_source_files_properties(${g9_legacy_replay_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_legacy_taylor_green_replay PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(g9_bump_source tests/curvilinear/NasaBumpBlocks.cpp)
+    add_executable(avwis_nasa_bump_blocks ${g9_bump_source})
+    target_link_libraries(avwis_nasa_bump_blocks PRIVATE avwis_general_advance avwis_legacy_grid)
+    if (AMReX_CUDA)
+        set_source_files_properties(${g9_bump_source} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_nasa_bump_blocks PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(warped_taylor_green_test tests/curvilinear/WarpedTaylorGreen.cpp)
+    add_executable(avwis_warped_taylor_green ${warped_taylor_green_test})
+    target_link_libraries(avwis_warped_taylor_green PRIVATE avwis_general_advance avwis_metric)
+    if (AMReX_CUDA)
+        set_source_files_properties(${warped_taylor_green_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_warped_taylor_green PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_warped_taylor_green COMMAND avwis_warped_taylor_green)
+    set_tests_properties(avwis_warped_taylor_green PROPERTIES TIMEOUT 180)
+    if (AMReX_MPI)
+        add_test(NAME avwis_warped_taylor_green_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_warped_taylor_green> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(avwis_warped_taylor_green_mpi PROPERTIES PROCESSORS 2 TIMEOUT 180)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    get_target_property(general_pressure_public_definitions avwis_general_pressure_solve
+                        INTERFACE_COMPILE_DEFINITIONS)
+    if (general_pressure_public_definitions MATCHES "AVWIS_HAVE_NORMAL_LDLT")
+        add_test(NAME avwis_warped_taylor_green_normal_ldlt
+                 COMMAND avwis_warped_taylor_green preconditioner=normal_ldlt)
+        set_tests_properties(avwis_warped_taylor_green_normal_ldlt PROPERTIES TIMEOUT 180)
+        if (AMReX_MPI)
+            add_test(NAME avwis_warped_taylor_green_normal_ldlt_mpi
+                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_warped_taylor_green> ${MPIEXEC_POSTFLAGS}
+                         preconditioner=normal_ldlt)
+            set_tests_properties(avwis_warped_taylor_green_normal_ldlt_mpi
+                                 PROPERTIES PROCESSORS 2 TIMEOUT 180)
+        endif()
+    endif()
+endif()
+
+option(AVWIS_ENABLE_BOOMERAMG "Enable the distributed CPU MPI BoomerAMG pressure preconditioner" OFF)
+if (AVWIS_ENABLE_BOOMERAMG)
+    if (NOT AMReX_MPI OR AMReX_CUDA OR AMReX_HIP OR AMReX_SYCL)
+        message(FATAL_ERROR "AVWIS_ENABLE_BOOMERAMG requires CPU MPI AMReX")
+    endif()
+
+    target_sources(avwis_general_pressure_solve PRIVATE src/AVWiSGeneralPressureBoomerAMG.cpp)
+    if (NOT AMReX_HYPRE)
+        set(AVWIS_HYPRE_ROOT "" CACHE PATH "Prefix of the CPU MPI HYPRE installation")
+        find_path(AVWIS_HYPRE_INCLUDE_DIR NAMES HYPRE.h
+                  HINTS "${AVWIS_HYPRE_ROOT}" PATH_SUFFIXES include/hypre include hypre REQUIRED)
+        find_library(AVWIS_HYPRE_LIBRARY NAMES HYPRE
+                     HINTS "${AVWIS_HYPRE_ROOT}"
+                     PATH_SUFFIXES lib lib64 "lib/${CMAKE_LIBRARY_ARCHITECTURE}" REQUIRED)
+        target_include_directories(avwis_general_pressure_solve PRIVATE "${AVWIS_HYPRE_INCLUDE_DIR}")
+        target_link_libraries(avwis_general_pressure_solve PRIVATE "${AVWIS_HYPRE_LIBRARY}")
+    endif()
+    target_compile_definitions(avwis_general_pressure_solve PUBLIC AVWIS_HAVE_BOOMERAMG)
+endif()
+
+if (BUILD_TESTING AND AVWIS_ENABLE_BOOMERAMG)
+    add_executable(avwis_general_pressure_boomer_amg_contract
+                   tests/curvilinear/GeneralPressureBoomerAMGContract.cpp)
+    target_link_libraries(avwis_general_pressure_boomer_amg_contract
+                          PRIVATE avwis_general_pressure_solve avwis_metric)
+    foreach(ranks IN ITEMS 2 4)
+        set(test avwis_general_pressure_boomer_amg_mpi_${ranks})
+        add_test(NAME ${test}
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_general_pressure_boomer_amg_contract> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(${test} PROPERTIES PROCESSORS ${ranks} TIMEOUT 180)
+    endforeach()
+    add_test(NAME avwis_general_pressure_boomer_amg_mpi_empty_rank
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_pressure_boomer_amg_contract> ${MPIEXEC_POSTFLAGS}
+                     empty_rank=1)
+    set_tests_properties(avwis_general_pressure_boomer_amg_mpi_empty_rank
+                         PROPERTIES PROCESSORS 4 TIMEOUT 180)
+endif()
+
+if (BUILD_TESTING)
+    set(nasa_bump_channel_source tests/curvilinear/NasaBumpChannel.cpp)
+    add_executable(avwis_nasa_bump_channel ${nasa_bump_channel_source})
+    target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_advance avwis_legacy_grid)
+    if (AMReX_CUDA)
+        set_source_files_properties(${nasa_bump_channel_source} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_nasa_bump_channel PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
 endif()

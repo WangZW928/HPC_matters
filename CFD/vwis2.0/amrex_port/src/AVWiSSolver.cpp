@@ -87,8 +87,8 @@ AVWiSSolver::AVWiSSolver(
         }
     }
 
-    // C2.2 keeps the default identity metric but permits one deliberate,
-    // validated analytic orthogonal mapping/operator combination.
+    // Build the metric selected by the input and bind the operators to its
+    // epoch before allocating flow state and projection scratch.
     m_metric_data.define(m_ba, m_dm, 1);
     auto mapping = make_coordinate_mapping(m_mapping_operator.mapping_type,
                                            m_mapping_operator.analytic_parameters,
@@ -318,22 +318,18 @@ void AVWiSSolver::sync_ucat_from_ucont_impl(bool reapply_boundary_flux)
         m_ucont[dir].OverrideSync(m_geom.periodicity());
         m_ucont[dir].FillBoundary(m_geom.periodicity());
     }
+    amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> flux{
+        AMREX_D_DECL(&m_ucont[0], &m_ucont[1], &m_ucont[2])};
     if (m_mapping_operator.coordinates == CoordinateSystemMode::Mapped) {
-        amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> flux{
-            AMREX_D_DECL(&m_ucont[0], &m_ucont[1], &m_ucont[2])};
         sync_metric_ucat_from_ucont(flux, m_metric_data, m_metric_epoch,
-                                       m_mapping_operator, m_ucat);
+                                    m_mapping_operator, m_ucat);
     } else {
-        amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> flux{
-            AMREX_D_DECL(&m_ucont[0], &m_ucont[1], &m_ucont[2])};
         sync_cartesian_ucat_from_ucont_kernel(m_ucat, flux, m_face_area);
     }
     mark_valid_modified();
+    fill_ghost_cells();
     if (m_boundary.enabled) {
-        fill_ghost_cells();
         fill_physical_ghost_cells_impl(reapply_boundary_flux);
-    } else {
-        fill_ghost_cells();
     }
 }
 

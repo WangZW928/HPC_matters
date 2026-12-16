@@ -49,9 +49,12 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
         throw std::runtime_error("mapped pressure wave requires positive finite dt/final_time/viscosity and a report path");
     }
     auto const count = final_time / dt;
-    if (!std::isfinite(count) || count < 1 || count > std::numeric_limits<int>::max())
+    const double wide_count = count;
+    if (!std::isfinite(wide_count) || wide_count < 1 ||
+        wide_count > std::numeric_limits<int>::max()) {
         throw std::runtime_error("mapped pressure wave step count is out of range");
-    int const steps = static_cast<int>(std::llround(count));
+    }
+    int const steps = static_cast<int>(std::llround(wide_count));
     if (std::abs(count - steps) > 128 * std::numeric_limits<amrex::Real>::epsilon() * std::max(amrex::Real(1), count))
         throw std::runtime_error("mapped pressure wave final_time must be an integer multiple of dt");
 
@@ -222,9 +225,75 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
                    << ",\"pressure_mean\":" << norms[5] << '}';
         }
     }
-    if (amrex::ParallelDescriptor::IOProcessor())
+    auto const pressure_time = (steps-1)*dt;
+    auto const pressure_at_end = pressure_amplitude*std::exp(-pressure_time);
+    auto const sx = identity ? amrex::Real(1) : cfg.analytic_parameters.scale[0];
+    auto const sy = identity ? amrex::Real(1) : cfg.analytic_parameters.scale[1];
+    auto const sz = identity ? amrex::Real(1) : cfg.analytic_parameters.scale[2];
+    auto const shear = cfg.shear_epsilon;
+    // Positive logical face normals, including the physical area of a face.
+    // Form the affine cofactors independently of the solver's metric arrays.
+    amrex::Array<amrex::Real, 3> const area_scale{
+        sy*sz*h[1]*h[2], sx*sz*h[0]*h[2], sx*sy*h[0]*h[1]};
+    amrex::Array<amrex::Real, 3> const face_area{
+        area_scale[0]*std::sqrt(1+shear*shear), area_scale[1], area_scale[2]};
+    amrex::Array<amrex::Real, 3> const wave_dot_area{
+        area_scale[0]*(kx-shear*ky), area_scale[1]*ky, 0};
+    amrex::Array<amrex::Real, 3> const face_average{sinc_y, sinc_x, sinc_x*sinc_y};
+    amrex::MultiFab face_samples(solver.m_ba, solver.m_dm, 3, 0);
+    auto const io_rank = amrex::ParallelDescriptor::IOProcessor();
+    if (io_rank)
         report << "],\"max_divergence\":" << max_divergence
-               << ",\"max_full_relative_residual\":" << max_residual << "}\n";
+               << ",\"max_full_relative_residual\":" << max_residual
+               << ",\"final_face_gradient\":{\"pressure_time\":" << pressure_time
+               << ",\"directions\":[";
+    for (int d=0; d<3; ++d) {
+        auto const& layout = metric.face_gradient_metric_fc(d);
+        amrex::MultiFab flux(layout.boxArray(), layout.DistributionMap(), 1, 0);
+        compute_metric_face_gradient_flux(solver.m_p, d, metric, epoch, cfg, flux);
+        if (!flux.is_finite(0, 1, 0))
+            throw std::runtime_error("mapped pressure wave produced nonfinite face flux");
+        auto const reference_amplitude = -pressure_at_end*wave_dot_area[d]*face_average[d];
+        amrex::Long unique_faces = 0;
+        for (amrex::MFIter mfi(face_samples, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            // Each cell owns its low face. This visits every periodic face once
+            // after the operator synchronizes duplicated box boundary faces.
+            auto const box = mfi.tilebox();
+            unique_faces += box.numPts();
+            auto const samples = face_samples.array(mfi);
+            auto const numerical = flux.const_array(mfi);
+            amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                auto const theta = wx*(i-ilo+(d==0 ? 0.0 : 0.5))*h[0]
+                                 + wy*(j-jlo+(d==1 ? 0.0 : 0.5))*h[1];
+                auto const exact = reference_amplitude*std::sin(theta);
+                auto const value = numerical(i,j,k);
+                auto const error = value-exact;
+                samples(i,j,k,0) = exact*exact;
+                samples(i,j,k,1) = value*value;
+                samples(i,j,k,2) = error*error;
+            });
+        }
+        amrex::ParallelDescriptor::ReduceLongSum(unique_faces);
+        if (unique_faces != domain.numPts())
+            throw std::runtime_error("mapped pressure wave face samples must cover the periodic mesh once");
+        amrex::Array<amrex::Real, 3> face_norms{};
+        for (int c=0; c<3; ++c) {
+            face_norms[c] = std::sqrt(global_sum(face_samples.sum(c, true))/unique_faces);
+            if (!std::isfinite(face_norms[c]))
+                throw std::runtime_error("mapped pressure wave produced a nonfinite face norm");
+        }
+        if (io_rank) {
+            if (d) report << ',';
+            report << "{\"direction\":" << d << ",\"unique_faces\":" << unique_faces
+                   << ",\"raw_face_entries\":" << flux.boxArray().numPts()
+                   << ",\"area\":" << face_area[d]
+                   << ",\"reference_flux_l2\":" << face_norms[0]
+                   << ",\"numerical_flux_l2\":" << face_norms[1]
+                   << ",\"flux_error_l2\":" << face_norms[2]
+                   << ",\"normal_gradient_error_l2\":" << face_norms[2]/face_area[d] << '}';
+        }
+    }
+    if (io_rank) report << "]}}\n";
     check_io(!amrex::ParallelDescriptor::IOProcessor() || bool(report), "cannot write pressure wave report");
 
     if (!field_path.empty()) {

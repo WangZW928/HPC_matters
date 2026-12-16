@@ -20,6 +20,8 @@ void AVWiSContractTestAccess::run_p5_orthogonal_projection_contract_checks(
         throw std::runtime_error("C2.2 solver contract did not receive the explicit mapped configuration");
     }
 
+    check_projection_time_scale_rejection(&AVWiSSolver::project_orthogonal);
+
     auto const domain = m_geom.Domain();
     int const ilo = domain.smallEnd(0);
     int const nx = domain.length(0);

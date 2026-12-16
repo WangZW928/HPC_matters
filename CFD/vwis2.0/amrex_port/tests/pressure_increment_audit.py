@@ -17,11 +17,13 @@ def require(ok, why):
         raise RuntimeError(why)
 
 
-def run(args, name, dt, steps, instantaneous=False):
+def run(args, name, dt, steps, instantaneous=False, startup_control=False):
     path = args.work / (name+'.json')
     command = ([args.mpi_exec, '-n', str(args.ranks)] if args.mpi_exec else []) + [
         str(args.exe), str(args.input), f'avwis.dt={dt:.17g}', f'avwis.run_steps={steps}',
         f'avwis.metadata_file={path}']
+    if startup_control:
+        command.append('avwis.pressure_increment_startup_control=1')
     if instantaneous:
         command += ['avwis.pressure_contract=instantaneous_pressure',
                     'avwis.pressure_increment_reference=0', 'avwis.face_authority_reference=1']

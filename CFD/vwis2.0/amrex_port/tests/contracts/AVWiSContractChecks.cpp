@@ -9,6 +9,7 @@
 #include <AMReX_Utility.H>
 
 #include <stdexcept>
+#include <string>
 
 #include <AMReX_GpuAtomic.H>
 #include <AMReX_GpuMemory.H>
@@ -20,17 +21,6 @@
 #include <limits>
 
 namespace {
-char const* location_name(FieldLocation location)
-{
-    switch (location) {
-    case FieldLocation::Cell: return "cell";
-    case FieldLocation::XFace: return "x-face";
-    case FieldLocation::YFace: return "y-face";
-    case FieldLocation::ZFace: return "z-face";
-    }
-    return "unknown";
-}
-
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 amrex::Real manufactured_velocity(int i, int j, int k, int comp)
 {
@@ -304,6 +294,14 @@ void AVWiSContractTestAccess::run_runtime_contract_checks()
     int physical_errors_host = physical_errors.dataValue();
     amrex::ParallelDescriptor::ReduceIntSum(physical_errors_host);
     if (physical_errors_host != 0) throw std::runtime_error("vwis: physical-boundary limitation contract failed");
+    if (amrex::ParallelDescriptor::NProcs() > 1) {
+        // The final diagnostics must report a pressure peak owned by another
+        // rank, even though the IO rank alone writes the summary.
+        const bool io_rank = amrex::ParallelDescriptor::IOProcessor();
+        m_p.setVal(io_rank ? 1.0 : -2.0, 0, 1, 0);
+        mark_valid_modified();
+        fill_ghost_cells();
+    }
     amrex::Print() << "AVWiS base runtime contract: PASS (cell layout/initialization/halo/physical-BC limitation)\n";
 }
 
@@ -376,10 +374,37 @@ void AVWiSContractTestAccess::run_p3_boundary_contract_checks()
                    << "(explicit BC/physical ghosts/plane flux/freshness+MPI diagnostics)\n";
 }
 
+void AVWiSContractTestAccess::check_projection_time_scale_rejection(
+    ProjectionDiagnostics (AVWiSSolver::*project)(amrex::Real, amrex::Real))
+{
+    using Real = amrex::Real;
+    const Real inf = std::numeric_limits<Real>::infinity();
+    const Real smallest = std::numeric_limits<Real>::min();
+    const Real largest = std::numeric_limits<Real>::max();
+    const amrex::Array<amrex::Array<Real, 2>, 4> invalid{{
+        {inf, 1.0}, {1.0, inf}, {smallest, largest}, {largest, smallest}}};
+    const auto valid_epoch = m_valid_epoch;
+    const auto halo_epoch = m_halo_epoch;
+    const auto physical_epoch = m_physical_epoch;
+    for (auto const& args : invalid) {
+        bool rejected = false;
+        try {
+            (m_solver.*project)(args[0], args[1]);
+        } catch (std::runtime_error const& error) {
+            rejected = std::string(error.what()).find("reciprocal time scales") != std::string::npos;
+        }
+        if (!rejected || m_valid_epoch != valid_epoch || m_halo_epoch != halo_epoch ||
+            m_physical_epoch != physical_epoch) {
+            throw std::runtime_error("Invalid projection time scale must be rejected before updating state");
+        }
+    }
+}
+
 void AVWiSContractTestAccess::run_p4_projection_contract_checks(
     amrex::Real dt, amrex::Real time_coefficient)
 {
     validate_projection_boundary_policy();
+    check_projection_time_scale_rejection(&AVWiSSolver::project_cartesian);
 
     bool has_outflow = false;
     if (m_boundary.enabled) {
@@ -753,8 +778,16 @@ void AVWiSContractTestAccess::run_p5_time_contract_checks(
             throw std::runtime_error("P5-004 manufactured time contract requires a fully periodic domain");
         }
     }
+    if (!std::isfinite(dt) || dt <= 0.0) {
+        throw std::runtime_error("P5-004 time contract requires finite positive dt");
+    }
     const amrex::Real coarse_steps_real = final_time / dt;
-    const int coarse_steps = static_cast<int>(std::llround(coarse_steps_real));
+    const auto rounded = std::round(coarse_steps_real);
+    constexpr int max_coarse_steps = std::numeric_limits<int>::max() / 2;
+    if (!std::isfinite(rounded) || static_cast<double>(rounded) > max_coarse_steps) {
+        throw std::runtime_error("P5-004 coarse/fine step count is out of range");
+    }
+    const int coarse_steps = static_cast<int>(rounded);
     if (coarse_steps < 2 ||
         std::abs(coarse_steps_real - coarse_steps) > 128.0 * std::numeric_limits<amrex::Real>::epsilon() * coarse_steps) {
         throw std::runtime_error("P5-004 final_time must be an integer multiple of dt with at least two steps");

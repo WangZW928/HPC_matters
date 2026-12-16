@@ -30,19 +30,24 @@ enum class RunMode {
     ContractP8Sampling,
     ContractC7Backend,
     ContractC3Shear,
+    ContractImplicitProjection,
     ContractC3Temporal,
     BenchmarkCartesian,
     BenchmarkCartesianMMS,
     BenchmarkPhysicalChannel,
     BenchmarkMappedChannelReference,
     CaseLidCavity,
-    CaseMappedPressureWave
+    CaseMappedPressureWave,
+    CaseNonlinearTaylorGreen
 };
 
 struct RunConfiguration {
     RunMode mode;
     amrex::Real dt = 1.0e-3;
     int run_steps = 0;
+    bool implicit_trapezoidal = false;
+    bool periodic_vortex = false;
+    int implicit_max_iterations = 100;
     int restart_total_steps = 8;
     int restart_checkpoint_step = 3;
     amrex::Real viscosity = 0.1;

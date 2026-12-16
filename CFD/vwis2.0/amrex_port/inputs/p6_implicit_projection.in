@@ -1,0 +1,15 @@
+avwis.mode = contract_implicit_projection
+avwis.time_integrator = implicit_trapezoidal
+avwis.state_contract = face_authoritative
+avwis.pressure_contract = incremental_pressure
+avwis.coordinates = cartesian
+avwis.projection.operator = cartesian_mlmg
+avwis.n_cell = 8 8 4
+avwis.max_grid_size = 4
+avwis.nghost = 2
+avwis.is_periodic = 1 1 1
+avwis.run_steps = 4
+avwis.dt = 0.002
+avwis.viscosity = 0.02
+avwisbcs.enabled = 0
+avwis.viscous_operator = symmetric_stress

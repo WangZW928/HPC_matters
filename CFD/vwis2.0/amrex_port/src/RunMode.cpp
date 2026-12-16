@@ -3,6 +3,7 @@
 #include "CartesianBenchmarkCase.H"
 #include "LidDrivenCavityCase.H"
 #include "MappedPressureWaveCase.H"
+#include "NonlinearTaylorGreenCase.H"
 #include "PhysicalChannelCase.H"
 #include "MappedChannelReferenceCase.H"
 #include "TaylorGreenMMSCase.H"
@@ -35,12 +36,13 @@ RunMode parse_run_mode(amrex::ParmParse& pp)
             "contract_p5_time, contract_p5_orthogonal, contract_p5_mapped_boundary, "
             "contract_p5_orthogonal_time, contract_p5_mapped_boundary_c52, "
             "contract_p8_restart, contract_p8_sampling, contract_c7_backend, contract_c3_shear, contract_c3_temporal, "
-            "benchmark_cartesian, benchmark_cartesian_mms, benchmark_physical_channel, "
-            "benchmark_mapped_channel_reference, case_lid_cavity, or case_mapped_pressure_wave");
+            "contract_implicit_projection, benchmark_cartesian, benchmark_cartesian_mms, benchmark_physical_channel, "
+            "benchmark_mapped_channel_reference, case_lid_cavity, case_mapped_pressure_wave, or case_nonlinear_taylor_green");
     }
 
     static const std::unordered_map<std::string, RunMode> modes = {
         {"solve", RunMode::Solve},
+        {"contract_implicit_projection", RunMode::ContractImplicitProjection},
         {"contract_base", RunMode::ContractBase},
         {"contract_base_p2", RunMode::ContractBaseP2},
         {"contract_p2", RunMode::ContractP2},
@@ -64,6 +66,7 @@ RunMode parse_run_mode(amrex::ParmParse& pp)
         {"benchmark_mapped_channel_reference", RunMode::BenchmarkMappedChannelReference},
         {"case_lid_cavity", RunMode::CaseLidCavity},
         {"case_mapped_pressure_wave", RunMode::CaseMappedPressureWave},
+        {"case_nonlinear_taylor_green", RunMode::CaseNonlinearTaylorGreen},
     };
     const auto found = modes.find(name);
     if (found == modes.end()) {
@@ -110,17 +113,33 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
 {
     RunConfiguration config{parse_run_mode(pp)};
     std::string integrator = "explicit_euler";
-    std::string viscous_operator = "component_laplacian";
     pp.query("time_integrator", integrator);
+    config.implicit_trapezoidal = integrator == "implicit_trapezoidal";
+    if (integrator != "explicit_euler" && !config.implicit_trapezoidal)
+        throw std::runtime_error(
+            "time_integrator supports explicit_euler or implicit_trapezoidal");
+    if (config.implicit_trapezoidal && config.mode != RunMode::Solve &&
+        config.mode != RunMode::ContractImplicitProjection)
+        throw std::runtime_error("implicit_trapezoidal requires solve or contract_implicit_projection mode");
+    if (config.mode == RunMode::ContractImplicitProjection && !config.implicit_trapezoidal)
+        throw std::runtime_error("contract_implicit_projection requires implicit_trapezoidal");
+    if (pp.query("implicit_max_iterations", config.implicit_max_iterations) &&
+        !config.implicit_trapezoidal)
+        throw std::runtime_error("implicit_max_iterations requires implicit_trapezoidal");
+    std::string const required_viscosity = config.implicit_trapezoidal
+        ? "symmetric_stress" : "component_laplacian";
+    std::string viscous_operator = required_viscosity;
     pp.query("viscous_operator", viscous_operator);
-    if (integrator != "explicit_euler")
-        throw std::runtime_error("P5-005 time_integrator supports only explicit_euler; "
-                                 "SNES/semi-implicit/BDF2 residual contracts remain open");
-    if (viscous_operator != "component_laplacian")
-        throw std::runtime_error("M6 viscous_operator supports only component_laplacian; "
-                                 "full stress divergence remains open");
+    if (viscous_operator != required_viscosity) {
+        throw std::runtime_error(config.implicit_trapezoidal
+            ? "implicit_trapezoidal requires viscous_operator=symmetric_stress"
+            : "M6 viscous_operator supports only component_laplacian with explicit_euler");
+    }
     pp.query("dt", config.dt);
     pp.query("run_steps", config.run_steps);
+    if (config.mode == RunMode::Solve && config.run_steps < 0) {
+        throw std::runtime_error("avwis.run_steps must be non-negative in solve mode");
+    }
     pp.query("restart_total_steps", config.restart_total_steps);
     pp.query("restart_checkpoint_step", config.restart_checkpoint_step);
     pp.query("viscosity", config.viscosity);
@@ -147,6 +166,15 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
     pp.query("metadata_file", config.metadata_file);
     pp.query("checkpoint_file", config.checkpoint_file);
     pp.query("restart_file", config.restart_file);
+    std::string initial_condition = "zero";
+    pp.query("initial_condition", initial_condition);
+    config.periodic_vortex = initial_condition == "periodic_vortex";
+    if (initial_condition != "zero" && !config.periodic_vortex)
+        throw std::runtime_error("initial_condition supports zero or periodic_vortex");
+    if (config.periodic_vortex &&
+        (!config.implicit_trapezoidal || config.mode != RunMode::Solve ||
+         !config.restart_file.empty()))
+        throw std::runtime_error("periodic_vortex requires a fresh implicit_trapezoidal solve");
     pp.query("plane_file", config.plane_file);
     pp.query("field_file", config.field_file);
     pp.query("centerline_file", config.centerline_file);
@@ -157,6 +185,16 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
 void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
 {
     switch (config.mode) {
+    case RunMode::CaseNonlinearTaylorGreen:
+        require_file(config.metadata_file, "nonlinear Taylor-Green requires avwis.metadata_file");
+        if (!config.restart_file.empty() || !config.checkpoint_file.empty())
+            throw std::runtime_error("nonlinear Taylor-Green initializes its analytic state");
+        for (auto value : config.body_force)
+            if (value != 0)
+                throw std::runtime_error("nonlinear Taylor-Green requires zero body_force");
+        run_nonlinear_taylor_green_case(solver, config.dt, config.final_time,
+                                        config.viscosity, config.metadata_file);
+        return;
     case RunMode::CaseMappedPressureWave:
         require_file(config.metadata_file, "mapped pressure wave requires avwis.metadata_file");
         if (!config.restart_file.empty() || !config.checkpoint_file.empty())
@@ -186,7 +224,18 @@ void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
         contracts.run_c7_backend_contract(config.metadata_file, config.dt, config.viscosity);
         return;
         }
+    case RunMode::ContractImplicitProjection:
+        require_file(config.metadata_file, "implicit projection contract requires metadata_file");
+        AVWiSContractRunner(solver).run_implicit_projection_contract(
+            config.metadata_file, config.dt, config.viscosity, config.run_steps);
+        return;
     case RunMode::Solve:
+        if (config.implicit_trapezoidal) {
+            avwis::ImplicitMomentumOptions options;
+            options.max_iterations = config.implicit_max_iterations;
+            solver.configure_implicit_momentum(options);
+            if (config.periodic_vortex) solver.initialize_periodic_vortex();
+        }
         run_solve_loop(solver, config);
         return;
     case RunMode::ContractBase:

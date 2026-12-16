@@ -177,7 +177,7 @@ add backend runtime and a physical mapped case before complete G1 can close.
 ## 🔗 Internal references
 
 - [C2.2 orthogonal operator report](./AMReX_P5-003_C2.2_orthogonal_operators_20260901.md)
-- [Migration plan](./AMReX迁移方案.md#当前状态剩余工作与下一步路线)
-- [Task list](./AMReX移植任务清单.md#p5-003-曲线路线子模块状态)
-- [Curvilinear implementation specification](./AVWiS曲线坐标实现规格.md)
-- [Port README](../amrex_port/README.md#p5-003-c51-mapped-physical-boundaries)
+- [Migration plan](../_Docs/AMReX迁移方案.md)
+- [Task list](../_Docs/AMReX移植任务清单.md#p5-003-曲线坐标子项)
+- [Curvilinear implementation specification](../_Docs/AVWiS曲线坐标实现规格.md)
+- [Port README](../amrex_port/README.md#p5-003-c51c52-mapped-physical-boundaries)

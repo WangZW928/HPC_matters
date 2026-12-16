@@ -1,5 +1,15 @@
 # AVWiS (AMReX–VWiS) single-level mapped baseline
 
+The single-level `avwis_general_flow` executable runs a warped channel with
+periodic x/z and stationary no-slip y walls. It calls
+[advance_general_flow](src/AVWiSGeneralAdvance.H) to solve the coupled
+Crank–Nicolson equations with midpoint pressure. See the
+[run and verification guide](../_Docs/04_编译与运行.md) for the time refinement,
+long run and backend comparisons. Single-block legacy grid input, spatial MMS and VisMF checkpoint/restart
+are covered in the same guide. Imported geometries require explicit boundary
+declarations and the matching coordinates on restart. The original `avwis`
+defaults are unchanged.
+
 > Production increment (2026-10-12): opt-in face-authoritative incremental
 > advancement now also supports periodic Cartesian and separable orthogonal
 > grids, including stretched orthogonal metrics. One predictor/candidate/commit
@@ -16,12 +26,12 @@
 > refinement gives approximately second-order velocity, pressure, pressure-gradient
 > and continuum momentum-balance errors. See [the runnable case](#mapped-pressure-wave-case).
 
-> Latest production algorithm (2026-10-12): opt-in `face_authoritative + incremental_pressure` now runs an old-P face predictor in `advance_one_step()`, solves the shifted unknown Q=P_old+Phi with the existing deferred MLMG, and publishes pressure/velocity/history only after candidate validation. Phi is a pressure increment, not a dt-scaled impulse. Direct small-increment RHS stagnation was isolated without changing tolerances. The default dual-state and instantaneous P=Phi paths remain unchanged; physical pressure convergence and historical first-step pressure backend gates remain open. See [the implementation report](../_Docs/AMReX_M2_增量压力状态与移位求解_20261012.md).
+> Latest production algorithm (2026-10-12): opt-in `face_authoritative + incremental_pressure` now runs an old-P face predictor in `advance_one_step()`, solves the shifted unknown Q=P_old+Phi with the existing deferred MLMG, and publishes pressure/velocity/history only after candidate validation. Phi is a pressure increment, not a dt-scaled impulse. Direct small-increment RHS stagnation was isolated without changing tolerances. The default dual-state and instantaneous P=Phi paths remain unchanged; physical pressure convergence and historical first-step pressure backend gates remain open. See [the implementation report](../_History/AMReX_M2_增量压力状态与移位求解_20261012.md).
 
 
-> Latest increment (2026-10-12): two local stencil-rounding candidates failed to close the pressure gate safely and were reverted. The retained face-authoritative projection change computes each Ucat component maximum once per call, removing six duplicate local scans/global max reductions. CPU/MPI/CUDA focused CTests pass 18/19/18; all old-path fields and every face-authority snapshot remain exact against this round's baseline. First-step CPU layout/CUDA P/Phi remain BLOCKED at 1.11620e-12 / 1.19446e-12; MPI4 passes its 337-field slice. No timing speedup or completed M4 gate is claimed. See [the dated implementation report](../_Docs/AMReX_M2_后端舍入候选审计与M4范数复用_20261012.md).
+> Latest increment (2026-10-12): two local stencil-rounding candidates failed to close the pressure gate safely and were reverted. The retained face-authoritative projection change computes each Ucat component maximum once per call, removing six duplicate local scans/global max reductions. CPU/MPI/CUDA focused CTests pass 18/19/18; all old-path fields and every face-authority snapshot remain exact against this round's baseline. First-step CPU layout/CUDA P/Phi remain BLOCKED at 1.11620e-12 / 1.19446e-12; MPI4 passes its 337-field slice. No timing speedup or completed M4 gate is claimed. See [the dated implementation report](../_History/AMReX_M2_后端舍入候选审计与M4范数复用_20261012.md).
 
-> Latest opt-in increment (20261011): face-authoritative pressure RHS and deferred cross action now share direct signed net face flux, removing the net/V*V round trip. The default dual-state formulas and pressure/datum/failure contracts remain unchanged. CPU/MPI/CUDA builds and focused CTests pass 12/12 each; all 126 old-path fields remain exact against each backend's pre-change baseline. MPI4 passes all 337 fields, while CPU layout/CUDA first-step P/Phi remain BLOCKED (1.11620e-12 / 1.19446e-12) at the original <=1e-12 gate. M2/C3 remain BLOCKED, task counts stay 14/20/19. See [the implementation report](../_Docs/AMReX_M2_积分RHS统一与首步压力门_20261011.md); earlier notes below retain their historical scope.
+> Latest opt-in increment (20261011): face-authoritative pressure RHS and deferred cross action now share direct signed net face flux, removing the net/V*V round trip. The default dual-state formulas and pressure/datum/failure contracts remain unchanged. CPU/MPI/CUDA builds and focused CTests pass 12/12 each; all 126 old-path fields remain exact against each backend's pre-change baseline. MPI4 passes all 337 fields, while CPU layout/CUDA first-step P/Phi remain BLOCKED (1.11620e-12 / 1.19446e-12) at the original <=1e-12 gate. M2/C3 remain BLOCKED, task counts stay 14/20/19. See [the implementation report](../_History/AMReX_M2_积分RHS统一与首步压力门_20261011.md); earlier notes below retain their historical scope.
 
 ## Naming convention
 
@@ -41,9 +51,7 @@ with MLMG, corrects face flux, and synchronizes `Ucat`.
 `compute_cartesian_advection_rhs()` and `compute_cartesian_viscous_rhs()` form
 the P5-001 convective and P5-002 constant-coefficient viscous parts of the
 momentum RHS. P5-004 adds a provisional explicit Euler predictor followed by
-the P4 projection, with explicit `n/n-1/n-2` state rotation. This is not the
-legacy SNES residual solve and does not implement semi-implicit or BDF2
-advancement. P8-001/P8-002 and C6 provide a versioned single-level CPU
+the P4 projection, with explicit `n/n-1/n-2` state rotation. The opt-in periodic Cartesian trapezoidal predictor uses Picard iteration and incremental projection. See [run instructions](../_Docs/04_编译与运行.md) for the full-step and original SNES comparisons. BDF2 remains unavailable. P8-001/P8-002 and C6 provide a versioned single-level CPU
 checkpoint/restart payload using AMReX `VisMF`, including all three fluid time
 layers, strict Header validation, and mapped provenance. There is still no LES,
 IBM/EB, FSI, general non-orthogonal operator, AMR, plotfile/HDF5 output,
@@ -326,7 +334,7 @@ All other modes accept only the default or explicit value `1`; another value
 (including `1.5`, NaN, or infinity) is rejected before solver construction.
 Explicit advancement fixes alpha to one. Setting this key cannot request BDF2
 or modify accumulated-pressure semantics. The legacy `vwis.*` alias follows
-the same rule. The [P5-005 implementation report](../_Docs/AMReX_P5-005_投影时间系数拒绝契约_20261011.md)
+the same rule. The [P5-005 implementation report](../_History/AMReX_P5-005_投影时间系数拒绝契约_20261011.md)
 records CPU/MPI/CUDA focused validation; the pressure-time and fine-dt Phi
 backend gates remain BLOCKED.
 
@@ -631,14 +639,13 @@ and writer rejection before file access. The checkpoint schema has not been expa
 **shear checkpoint/restart remains rejected**, including zero epsilon.
 
 Both algorithm selectors default to the existing explicit Euler/component
-Laplacian baseline. Other choices are rejected explicitly. Legacy SNES uses a
+Laplacian baseline. The periodic Cartesian implicit path requires `implicit_trapezoidal` with `symmetric_stress`. Legacy SNES uses a
 nonlinear half-current/half-old RHS residual; legacy viscosity includes the
-transpose-gradient stress contribution. These decisions do not establish
-legacy algorithm equivalence or implement implicit advancement/full stress.
-See [`AMReX_C3_弱剪切算子与算法决策_20261011.md`](../_Docs/AMReX_C3_弱剪切算子与算法决策_20261011.md)
+transpose-gradient stress contribution. The C3 shear path remains explicit.
+See [`AMReX_C3_弱剪切算子与算法决策_20261011.md`](../_History/AMReX_C3_弱剪切算子与算法决策_20261011.md)
 for formulas, decision gates, commands, results and remaining scope. The
 continuation evidence is recorded in
-[`AMReX_C3_多步状态与workspace_20261011.md`](../_Docs/AMReX_C3_多步状态与workspace_20261011.md).
+[`AMReX_C3_多步状态与workspace_20261011.md`](../_History/AMReX_C3_多步状态与workspace_20261011.md).
 
 The third C3 increment adds `avwis.state_contract=experimental_dual_state`
 (default for `analytic_shear`). This is an acceptance declaration: `Ucont`
@@ -666,7 +673,7 @@ at relative L2 `<=1e-12` and the established pointwise guard. Explicit
 otherwise valid trajectory; it never labels those backend comparisons PASS.
 MPI and CPU/CUDA Phi comparisons can exceed the L2 gate at the fine dt even when transported
 fields, mass, and each physical residual pass. These unresolved gates are
-reported in [the M2/time audit](../_Docs/AMReX_C3_时间审计与M2拒绝契约_20261011.md).
+reported in [the M2/time audit](../_History/AMReX_C3_时间审计与M2拒绝契约_20261011.md).
 
 ```bash
 ctest --test-dir build/c3-20261011-cpu -R avwis_c3 --output-on-failure
@@ -719,7 +726,7 @@ repair. Both periodic face endpoints and every diagnostic field are retained.
 CPU 14/14, MPI 15/15, CUDA 14/14 focused CTests and one existing C3 single-grid
 recovery contract on each backend passed. These counts exclude the diagnostic
 matrix and six Python checks; the full long suites were not rerun. See
-[dated implementation report](../_Docs/AMReX_Pressure-Phi_reference根因诊断_20261011.md).
+[dated implementation report](../_History/AMReX_Pressure-Phi_reference根因诊断_20261011.md).
 
 ## C7 rank, layout, and CPU/CUDA comparison
 
@@ -763,7 +770,7 @@ python3 -B amrex_port/tests/c7_backend_compare.py \
 ```
 
 The 2026-10-11 results and clean-build commands are recorded in
-[`AMReX_C7_MPI_CPU-GPU对照_20261011.md`](../_Docs/AMReX_C7_MPI_CPU-GPU对照_20261011.md).
+[`AMReX_C7_MPI_CPU-GPU对照_20261011.md`](../_History/AMReX_C7_MPI_CPU-GPU对照_20261011.md).
 C7 remains open for detailed profiling, CUDA-aware MPI and MPI/GPU restart.
 The recorded maximum-rank time covers three complete advances; it is not a
 kernel/MLMG/halo/copy breakdown or a scaling/speedup claim.
@@ -783,7 +790,7 @@ boundary-state contract; only the viscous wall-flux reconstruction changed.
 The CTest requires near-second-order velocity, steady residual, and flow-rate
 trends, at least first-order wall-shear convergence, and roundoff-level pressure
 and divergence. The full values and legacy-source provenance boundary are in
-`_Docs/AMReX_C8-G1_正交mapped通道物理reference_20260918.md`.
+`_History/AMReX_C8-G1_正交mapped通道物理reference_20260918.md`.
 
 ## P5-003 C5.1/C5.2 mapped physical boundaries
 
@@ -834,7 +841,7 @@ translation, corners, multi-Box ownership, stale ghost/metric and layout
 rejection, inlet/outlet flux normalization and nonsingular projection,
 moving/slip/symmetry states, unsafe normal wall motion, non-orthogonal and
 legacy rejection, and projection compatibility. See the C5.1 report and
-`_Docs/AMReX_P5-003_C5.2_mapped_boundary_modes_20260901.md` for exact
+`_History/AMReX_P5-003_C5.2_mapped_boundary_modes_20260901.md` for exact
 tolerances and acceptance results.
 
 ## P3 Cartesian physical boundaries
@@ -970,8 +977,8 @@ the diffusion-number rejection.
 On 2026-08-28 the locked 26.04 CPU clean build and complete suite passed 18/18;
 the measured coarse/fine temporal error ratio was `2.002575751`. MPI build/link
 passed, but 2-rank execution was blocked by the host PMIx socket restriction.
-See `_Docs/AMReX_P5-004_时间推进设计及测试_20260828.md` for the time-step
-baseline and `_Docs/AMReX_P8-001_P8-002_checkpoint_restart_20260829.md` for
+See `_History/AMReX_P5-004_时间推进设计及测试_20260828.md` for the time-step
+baseline and `_History/AMReX_P8-001_P8-002_checkpoint_restart_20260829.md` for
 checkpoint/restart commands, evidence, limitations, and the distinction from
 CFD validation.
 
@@ -1005,7 +1012,7 @@ negative test rejects changed mapping parameters.
 
 The original Cartesian evidence is recorded in the P8 report. The 2026-09-18
 C6 extension and its current test commands/results are recorded in
-`_Docs/AMReX_P10-001_C2.3_C6_实施与验证_20260918.md`. MPI/GPU restart and
+`_History/AMReX_P10-001_C2.3_C6_实施与验证_20260918.md`. MPI/GPU restart and
 plotfile/HDF5 output remain outside this increment.
 
 ## P8-003 uniform Cartesian sampling and statistics
@@ -1032,7 +1039,7 @@ rank. It has no AMR coverage arbitration, MPI gather/reduction contract, GPU
 runtime, interpolated probes, IBM force/moment or IBM-neighbour statistics.
 There is no plotfile writer: JSON and CSV outputs must not be presented as
 plotfile-compatible. The 2026-08-29 commands and results are recorded in
-`_Docs/AMReX_P8-003_采样统计诊断_20260829.md`.
+`_History/AMReX_P8-003_采样统计诊断_20260829.md`.
 
 ## Lid-driven cavity engineering demonstration
 
@@ -1065,7 +1072,7 @@ the port in new build directories. Evidence is deliberately split by stage:
   error 35. This is compile/device-link evidence only, not a CUDA runtime pass.
 
 The exact historical commands and error boundaries are recorded in
-`_Docs/AMReX_P3_边界与诊断设计及测试_20260824.md`. A host session that permits
+`_History/AMReX_P3_边界与诊断设计及测试_20260824.md`. A host session that permits
 OpenMPI sockets is still required for the 2-rank result. The earlier CUDA
 runtime blocker was closed on 2026-09-18 by the current `sm_89` evidence below.
 
@@ -1079,13 +1086,13 @@ runtime subset passes 8/8. CMake does not register the explicitly CPU-only
 checkpoint/restart, host sampling, and physical cases in a CUDA suite; this is
 an honest scope boundary, not a skipped claim of GPU I/O support. Numerical
 tables and commands are recorded in
-`_Docs/AMReX_P10-001_C2.3_C6_实施与验证_20260918.md` and
-`_Docs/AMReX_C8-G1_正交mapped通道物理reference_20260918.md`.
+`_History/AMReX_P10-001_C2.3_C6_实施与验证_20260918.md` and
+`_History/AMReX_C8-G1_正交mapped通道物理reference_20260918.md`.
 
 ## P4 host verification on 2026-08-26
 
 The P4 design, exact commands, solver norms, and MPI evidence boundary are
-recorded in `_Docs/AMReX_P4_Cartesian压力投影设计及测试_20260826.md`. CPU clean
+recorded in `_History/AMReX_P4_Cartesian压力投影设计及测试_20260826.md`. CPU clean
 configure/build and CTest pass against locked AMReX 26.04. MPI is attempted
 separately and is not called a runtime pass if PMIx/socket restrictions prevent
 entry into the application.
@@ -1126,7 +1133,7 @@ DIC source residual 约0.14645，even grid有8个checkerboard null modes，不�
 本轮生产源码保持起始hash；定向CTest CPU13/13、MPI14/14、CUDA13/13通过，
 数学决策strict driver准确exit=1并保留完整证据。当前主统计仍14/20/19（53项），
 M2/P5-005/M4/C3/C7进行中、C4未开始。
-详见 [M2一致初态与失败事务诊断](../_Docs/AMReX_M2_一致初态与失败事务诊断_20261011.md)。
+详见 [M2一致初态与失败事务诊断](../_History/AMReX_M2_一致初态与失败事务诊断_20261011.md)。
 
 
 ```bash
@@ -1163,7 +1170,7 @@ python3 -B amrex_port/tests/consistent_state_reference.py \
 首步 P/Phi 原 relative<=1e-12 门仍 BLOCKED，其余335字段 PASS；原 stretched
 压力/Phi门未重跑，保留 BLOCKED。主统计仍 **14 已完成、20 进行中、19 未开始**，
 M2/P5-005/M4/C3/C7 进行中，C4 未开始。实现、最终验证及边界见
-[面守恒权威生产增量报告](../_Docs/AMReX_M2_面守恒权威生产增量_20261011.md)。
+[面守恒权威生产增量报告](../_History/AMReX_M2_面守恒权威生产增量_20261011.md)。
 
 
 ```text
@@ -1249,3 +1256,15 @@ not a continuous physical-pressure reference:
 ```bash
 ctest --test-dir build/c3-20261011-cpu -R '^avwis_m2_pressure_increment$' --output-on-failure
 ```
+
+## 共形多块和原程序复演
+
+[运行说明](../_Docs/04_编译与运行.md)给出 NASA 两档网格、八块重启回归、原 VWiS Taylor–Green 全流程与三后端逐场比较的命令。生产驱动读取带显式拓扑的 Plot3D 共形块，范围见[网格约定](../_Docs/AVWiS曲线坐标实现规格.md)。原程序依赖仅用于独立对照构建。
+
+强拉伸网格可在 Eigen3 构建中指定 `avwis.pressure_preconditioner=normal_ldlt`。支持最多 100000 个单元，稀疏分解和三角求解在一个主机进程上执行。默认仍为 `diagonal`。扭曲周期涡、NASA 三块网格非零压力恢复与无外力局部涡的复跑命令见[编译与运行](../_Docs/04_编译与运行.md)。
+
+生产驱动跨 Picard 迭代和时间步复用压力工作区。CPU MPI 可用 `-DAVWIS_ENABLE_BOOMERAMG=ON` 构建并选择 `avwis.pressure_preconditioner=boomer_amg`。NASA 长程测试支持 `--unsteady-steps`、`--unsteady-dt` 和 `--unsteady-preconditioner-rebuild`。详见[复跑说明](../_Docs/04_编译与运行.md)。
+
+[入口出口通道](tests/legacy_replay/README.md)使用 NASA 凸起网格。原 VWiS 投影在配对工况发散，测试同时保存原投影和修正 J 向度量后的独立结果，配对面度量后末步压降相对差为 0.0468%。详见[物理量对照](../_Docs/04_编译与运行.md)。
+
+封闭无外力流动可设置 `avwis.energy_constraint=1` 联合求解全域动能约束，或用 `avwis.audit_energy_budget=1` 仅记录做功。NASA 局部涡测试默认启用约束，可用 `--unsteady-energy-constraint off` 回放旧结果。检查点要求约束模式一致。

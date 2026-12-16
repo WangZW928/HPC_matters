@@ -99,3 +99,9 @@ void AVWiSContractRunner::run_c3_temporal_contract(
 {
     AVWiSContractTestAccess(m_solver).run_c3_temporal_contract(path,dt,viscosity,steps);
 }
+
+void AVWiSContractRunner::run_implicit_projection_contract(
+    std::string const& path, amrex::Real dt, amrex::Real viscosity, int steps)
+{
+    AVWiSContractTestAccess(m_solver).run_implicit_projection_contract(path, dt, viscosity, steps);
+}

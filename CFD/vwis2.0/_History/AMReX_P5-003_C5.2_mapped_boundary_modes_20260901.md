@@ -197,6 +197,6 @@ non-orthogonal boundary claim.
 
 - [C5.1 mapped wall report](./AMReX_P5-003_C5.1_mapped_boundary_20260901.md)
 - [C2.2 orthogonal operator report](./AMReX_P5-003_C2.2_orthogonal_operators_20260901.md)
-- [Migration plan](./AMReX迁移方案.md#当前状态剩余工作与下一步路线)
-- [Task list](./AMReX移植任务清单.md#p5-003-曲线路线子模块状态)
+- [Migration plan](../_Docs/AMReX迁移方案.md)
+- [Task list](../_Docs/AMReX移植任务清单.md#p5-003-曲线坐标子项)
 - [Port README](../amrex_port/README.md#p5-003-c51c52-mapped-physical-boundaries)

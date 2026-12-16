@@ -72,6 +72,8 @@ struct DeferredProjectionIteration {
 };
 using DeferredProjectionTrace = std::vector<DeferredProjectionIteration>;
 
+enum class DeferredProjectionAccuracy { Standard, Startup };
+
 /** Solver-owned scratch storage bound to one immutable metric object/epoch/layout.
  * No flow state or checkpoint payload. Values are overwritten for every solve,
  * including after failure; only allocations are reused, not MLMG/hierarchy state.
@@ -86,11 +88,16 @@ private:
     friend DeferredProjectionResult solve_deferred_metric_poisson(
         amrex::MultiFab&,amrex::MultiFab const&,MetricData const&,std::uint64_t,
         MappingOperatorConfig const&,amrex::Geometry const&,DeferredProjectionWorkspace&,
-        DeferredProjectionTrace*);
+        DeferredProjectionTrace*, DeferredProjectionAccuracy);
     MetricData const* const metric_owner;
     std::uint64_t const metric_epoch;
-    amrex::Array<amrex::MultiFab,3> b, flux;
-    amrex::MultiFab bc, work_rhs, action, residual, physical_rhs, weighted;
+    // Rebuilt for each solve on this metric layout. b stores MLMG face
+    // coefficients, and flux is overwritten by the cross and full stencils.
+    amrex::Array<amrex::MultiFab, 3> b, flux;
+    amrex::MultiFab bc, work_rhs;  // MLMG level BC and integrated diagonal RHS
+    amrex::MultiFab action;       // integrated cross-operator action
+    amrex::MultiFab residual, physical_rhs;  // volume-normalized
+    amrex::MultiFab weighted;     // volume times multiplier for the periodic datum
     amrex::MultiFab cell_gradient;
     // Face-authority predictor and pre-commit projection candidates. Never
     // checkpointed; partial numerical solves do not publish these candidates.
@@ -130,7 +137,10 @@ void compute_metric_cell_gradient(amrex::MultiFab const& scalar,
                                   MappingOperatorConfig const& config,
                                   amrex::MultiFab& gradient);
 
-/** Full/diagonal/cross integrated pressure-gradient flux; owner synchronized. */
+/** Write integrated pressure-gradient flux on valid faces and sync duplicate owners.
+ * Scalar and face layouts match the metric. The caller supplies fresh scalar
+ * ghosts (including corners for the cross stencil); flux ghosts are untouched.
+ */
 void compute_metric_face_gradient_flux(amrex::MultiFab const& scalar, int direction,
     MetricData const& metric, std::uint64_t epoch, MappingOperatorConfig const& config,
     amrex::MultiFab& face_flux, MetricFluxPart part = MetricFluxPart::Full);
@@ -144,14 +154,17 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     MetricData const& metric, std::uint64_t epoch,
     MappingOperatorConfig const& config, amrex::Geometry const& geometry);
 
-/** Storage-reusing variant. Same numerical/failure contract; workspace values
- * and Phi may change on failure, while the caller owns flow-state commit.
+/** Reuse scratch on the bound metric layout and epoch, one call at a time.
+ * Phi and scratch may change on failure. The caller owns flow-state commit.
+ * The solve consumes the integrated RHS and leaves a volume-normalized RHS in
+ * scratch for the caller's residual audit. A supplied trace is cleared on entry.
  */
 DeferredProjectionResult solve_deferred_metric_poisson(
     amrex::MultiFab& phi, amrex::MultiFab const& integrated_rhs,
     MetricData const& metric, std::uint64_t epoch,
     MappingOperatorConfig const& config, amrex::Geometry const& geometry,
-    DeferredProjectionWorkspace& workspace, DeferredProjectionTrace* trace = nullptr);
+    DeferredProjectionWorkspace& workspace, DeferredProjectionTrace* trace = nullptr,
+    DeferredProjectionAccuracy accuracy = DeferredProjectionAccuracy::Standard);
 
 /** Orthogonal pressure face flux G^m=beta Q^{mm}(phi_R-phi_L)/h_m. */
 void compute_orthogonal_face_gradient_flux(amrex::MultiFab const& scalar,

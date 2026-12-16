@@ -89,4 +89,19 @@ private:
     bool m_built = false;
 };
 
+// Original VWiS face-centroid metrics for mapped momentum and pressure.
+// Built from the same mesh and logical spacing as the conservative MetricData.
+struct VWiSFaceMetrics {
+    static constexpr int area_component = 9;
+    static constexpr int inverse_dual_volume_component = 12;
+    static constexpr int traction_components = 13;
+
+    // Each face stores three logical gradients, an oriented area vector,
+    // and the reciprocal physical volume of the face-centered dual cell.
+    amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> traction;
+    amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> pressure_coefficients;
+};
+
+VWiSFaceMetrics build_vwis_face_metrics(MetricData const& metric);
+
 #endif

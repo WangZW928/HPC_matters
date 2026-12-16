@@ -189,7 +189,7 @@ schema-v3 与 shear checkpoint/restart scope 未扩展。
 
 本地依据：[上一轮 C3 报告](./AMReX_C3_弱剪切算子与算法决策_20261011.md)、
 [C7 报告](./AMReX_C7_MPI_CPU-GPU对照_20261011.md)、
-[曲线规格](./AVWiS曲线坐标实现规格.md)、[主任务清单](./AMReX移植任务清单.md)。
+[曲线规格](../_Docs/AVWiS曲线坐标实现规格.md)、[主任务清单](../_Docs/AMReX移植任务清单.md)。
 AMReX API 依据为锁定源码 `Src/LinearSolvers/MLMG/AMReX_MLMG.H` 中
 `getInitResidual/getFinalResidual/getResidualHistory/getNumIters` 与 solve 的
 `max(relative*max_norm,absolute)` 停止语义，未采用网上新版本 API。

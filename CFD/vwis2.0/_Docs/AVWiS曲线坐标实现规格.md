@@ -1,44 +1,8 @@
 # AVWiS 曲线坐标实现规格
 
-> 最新生产算法增量（2026-10-12）：新增 opt-in `face_authoritative + incremental_pressure`，真实 `advance_one_step()` 使用旧 P 的面梯度 predictor，并以移位未知量 Q=P_old+Phi 求解现有 deferred MLMG；Phi 为当步压力增量，P 仅在全部候选通过原残差/散度门后提交。直接小增量 RHS 候选触及内层舍入底，已隔离；未放宽容差。默认 dual-state 与 instantaneous P=Phi 路径保持。连续物理压力、历史首步 CPU布局/CUDA P/Phi 门仍未关闭，C4 未开始、53项统计14/20/19不变。见 [增量压力实施报告](./AMReX_M2_增量压力状态与移位求解_20261012.md)。
+本规格定义固定曲线网格的离散目标和验证条件。G0–G4 表示几何与物理能力的验收范围，M1–M6 表示待决的算法选择。当前实现覆盖其中的子集，进度以[任务清单](AMReX移植任务清单.md)为准。
 
-
-> 最新增量（2026-10-12）：复现并否决两种未安全关闭 P/Phi 门的 stencil 舍入候选，已恢复原实现。最终仅 face_authoritative 投影复用当次 Ucat 三分量最大范数，每次少六次局部扫描/全局 max 归约；公式、原门限与 fatal 语义不变。CPU/MPI/CUDA 定向 CTest 为18/19/18项全 PASS，旧路径各126字段及面权威全快照与本轮基线逐值一致。CPU布局/CUDA首步 P/Phi 仍 BLOCKED（1.11620e-12 / 1.19446e-12），MPI4限定337字段 PASS；M2/C3/M4 未关闭，14/20/19与C4未开始保持。见 [候选审计与范数复用报告](./AMReX_M2_后端舍入候选审计与M4范数复用_20261012.md)。
-
-> 最新 opt-in 数学合同（20261011）：定义N(F)=三方向积分面净通量，D(F)=N(F)/V。face_authoritative直接构造B=-(alpha/dt)N(U*)，inner右端为B+N(Gcross Phi_old)，两处共享x/y/z固定顺序局部运算；full acceptance仍为DG Phi+B/V，原gauge/门槛/入口语义不变。它不保证上游metric/面状态或全局归约bitwise一致。MPI4限定337字段PASS，CPU布局/CUDA首步压力门仍BLOCKED；连续物理压力、一般19点、shear restart与整步rollback未验收。统计14/20/19；见 [本轮生产证据](./AMReX_M2_积分RHS统一与首步压力门_20261011.md)。
-
-_面向 AVWiS（AMReX–VWiS）固定结构化曲线网格端口的设计、实现与评审基线；本文描述计划，不表示功能已经实现_
-
----
-
-## 📋 范围、状态与规范语言
-
-### 目标与当前状态
-
-本文规定 AVWiS 单层、三维、固定结构化曲线网格路径的数据语义、离散算子、压力投影、边界顺序、生产 API 和分阶段验收门。目标是把原 VWiS 的 `Csi/Eta/Zet`、`Aj`、`Ucat/Ucont` 语义迁移到 AMReX `MultiFab`，同时保持共享面有限体积守恒和 Cartesian 基线可回归。
-
-> ⚠️ **当前状态（2026-09-01）：** `amrex_port/` 的 solver 仍是单层均匀 Cartesian 实现。它已有积分面体积通量、Cartesian 物理边界、MLMG 压力投影、保守对流 RHS、常系数黏性 RHS、显式推进及单层 CPU checkpoint/restart。P5-003 C0/G0.1 已建立独立生产 `CoordinateMapping/MetricData`，C1/G0.2 已将 identity `MetricData` 接入现有 integrated-flux divergence 路径；C2.1 新增了参数化 separable analytic orthogonal provider 及 G1 几何契约，但尚未接入 solver 算子。仍没有 mapped 梯度/投影、曲线 BC/restart、19 点压力算子、AMR、IBM/FSI 或 LES。此结论以当前 [`amrex_port/README.md`](../amrex_port/README.md#p5-003-c1g02-identity-metric-adapter-and-c21g1-geometry)、[`AVWiSCoordinateMapping.H`](../amrex_port/src/AVWiSCoordinateMapping.H)、[`AVWiSMetricData.H`](../amrex_port/src/AVWiSMetricData.H) 和 [`AVWiSProjection.cpp`](../amrex_port/src/AVWiSProjection.cpp) 为准。
-
-> 后续实施索引（2026-10-11）：上面的 2026-09-01 状态为历史快照。C2.3/C5.2/C6/C8-G1 与 C7 正交数值子门其后已落地；本轮 C3 新增固定 xy 弱剪切的生产 cross flux、周期 deferred projection 与 focused 验证。只完成受限数值切片，完整 G2/G3、一般 BC、legacy 19 点与全部决策门仍未关闭。主状态以任务清单为准，新数学特化、源码审计和与本规格的 Ucat 同步接缝见 [`AMReX_C3_弱剪切算子与算法决策_20261011.md`](./AMReX_C3_弱剪切算子与算法决策_20261011.md)。
-
-> C3 第二增量（2026-10-11）：solver 持有并复用 deferred scratch，梯度准备前置到 flow commit 之前；四步混合模态实际演化验证状态修正、历史轮转、守恒及 halo freshness。内层上限按持续收敛证据从 800 增至 1600，数值门槛不变。现行 Ucat 增量梯度/Ucont 守恒通量是受限双离散表示，不能把共同 halo epoch 解释为互逆同步；本规格的单一权威/per-field epoch 要求继续 OPEN。成本、失败诊断及最终证据见 [`AMReX_C3_多步状态与workspace_20261011.md`](./AMReX_C3_多步状态与workspace_20261011.md)；历史报告不改写。
-
-> C3 第三增量（2026-10-11）：新增长程真实推进、固定时间三档 dt 与 canonical 全场审计。速度/面通量差约一阶，但去 datum 累计 P 的时间差约按 0.5 比例变化，物理压力时间门 BLOCKED；细 dt 的 MPI/CPU-CUDA Phi L2 门也未全部通过。`state_contract=experimental_dual_state` 明确拒绝未验收单一权威/物理压力声明；数值公式、求解门与 workspace 不变。M2/M4、P5-005 和 C3 总门均未关闭，见 [时间审计及决策](./AMReX_C3_时间审计与M2拒绝契约_20261011.md)。
-
-当前 Cartesian 路径是本规格的强制回归基线，不得被描述为任意正交曲线坐标支持。原 VWiS 目标是一般结构化曲线网格；其非正交 metric 会产生交叉项，可能要求 19 点模板。因此只完成正交映射不等于完成 VWiS 曲线算子。
-
-### 实施状态与路线索引
-
-状态采用以下单向追踪关系，避免规格、路线和历史报告互相覆盖：
-
-- [`AMReX移植任务清单.md`](./AMReX移植任务清单.md) 是唯一状态记录；其 P5-003 子模块表当前记录 C0、C1 已完成，C2 进行中（C2.1 已完成、C2.2 待做）
-- [`AMReX迁移方案.md`](./AMReX迁移方案.md#当前状态剩余工作与下一步路线) 给出剩余模块的目标、依赖、源码位置、验收证据和下一增量
-- [`AMReX_P5-003_G0_identity_metric_20260831.md`](./AMReX_P5-003_G0_identity_metric_20260831.md) 是 G0.1 的不可覆盖增量证据；[`AMReX_P5-003_C1_identity_adapter_20260831.md`](./AMReX_P5-003_C1_identity_adapter_20260831.md) 记录 C1；[`AMReX_P5-003_C2_analytic_orthogonal_20260831.md`](./AMReX_P5-003_C2_analytic_orthogonal_20260831.md) 记录 C2.1 的 provider/geometry 边界
-
-因此当前准确声明是“P5-003 的 C0/G0.1、C1/G0.2 与 C2.1/G1 geometry 已完成，
-C2/G1 与 P5-003 总体仍在进行中”；不能写成“G1 已完成”或“solver 已支持曲线坐标”。
-下一增量 C2.2 是 metric-aware gradient/divergence 与 orthogonal projection，仍须保持
-Cartesian 紧容差回归。
+## 适用范围
 
 ### 范围与非目标
 
@@ -60,9 +24,9 @@ Cartesian 紧容差回归。
 | **待决（OPEN）** | 现有资料不足或需实验决策；不得静默假设为 legacy 行为 |
 | **推断（INFERENCE）** | 由连续公式或源码结构推得的拟议设计，不声称是 legacy 逐点复刻 |
 
-本规格的连续语义主要来自 [`VFS_算法详解.md` 第 1.1、1.2、1.5 节](./VFS_算法详解.md#11-从不可压缩质量守恒到曲线坐标连续性方程)，迁移边界来自 [`AMReX迁移方案.md` 第 1.2、1.3、2.1、2.2 节](./AMReX迁移方案.md#12-网格变量和度量)，当前 Cartesian 证据来自 [`AMReX_P2_增量实施测试报告_20260821.md` 最终订正](./AMReX_P2_增量实施测试报告_20260821.md#算法审查订正最终有效2026-08-21) 与 [`AMReX_P4_Cartesian压力投影设计及测试_20260826.md`](./AMReX_P4_Cartesian压力投影设计及测试_20260826.md)。
+本规格的连续语义主要来自 [`VFS_算法详解.md` 第 1.1、1.2、1.5 节](../_History/VFS_算法详解.md#11-从不可压缩质量守恒到曲线坐标连续性方程)，迁移边界来自 [`AMReX迁移方案.md` 第 1.2、1.3、2.1、2.2 节](./AMReX迁移方案.md#12-网格变量和度量)，当前 Cartesian 证据来自 [`AMReX_P2_增量实施测试报告_20260821.md` 最终订正](../_History/AMReX_P2_增量实施测试报告_20260821.md#算法审查订正最终有效2026-08-21) 与 [`AMReX_P4_Cartesian压力投影设计及测试_20260826.md`](../_History/AMReX_P4_Cartesian压力投影设计及测试_20260826.md)。
 
-## 📚 术语、变量关系与冻结约定
+## 术语、变量关系与冻结约定
 
 ### 坐标、指标与朝向
 
@@ -94,7 +58,7 @@ $$
 =\frac{1}{J_\xi}\nabla\xi^m.
 $$
 
-legacy `Csi/Eta/Zet` 对应三行面积余因子 $\mathbf a^1,\mathbf a^2,\mathbf a^3$，不是裸 $\nabla\xi^m$；legacy `Aj` 对应 $J_\xi$，不是 $J_x$，也不是离散单元体积。该语义由 [`VFS_算法详解.md` 第 1.1 节](./VFS_算法详解.md#11-从不可压缩质量守恒到曲线坐标连续性方程) 说明，并与 legacy [`CurvGrid.C::FormMetrics`](../vwis2.0/CurvGrid.C) 的叉积和取逆行为一致。
+legacy `Csi/Eta/Zet` 对应三行面积余因子 $\mathbf a^1,\mathbf a^2,\mathbf a^3$，不是裸 $\nabla\xi^m$；legacy `Aj` 对应 $J_\xi$，不是 $J_x$，也不是离散单元体积。该语义由 [`VFS_算法详解.md` 第 1.1 节](../_History/VFS_算法详解.md#11-从不可压缩质量守恒到曲线坐标连续性方程) 说明，并与 legacy [`CurvGrid.C::FormMetrics`](../vwis2.0/CurvGrid.C) 的叉积和取逆行为一致。
 
 本实现 **禁止** 使用无修饰字段名 `J`、`jac` 或 `jacobian`。规范字段名如下：
 
@@ -130,7 +94,7 @@ $$
 
 其中 $\alpha>0$，$D$ 是净积分面通量除体积，$G_f^m$ 是穿过 $m$ 面的压力梯度通量。此约定与当前 [`AVWiSProjection.cpp`](../amrex_port/src/AVWiSProjection.cpp) 一致；若 AMReX operator API 返回 $-\nabla\Phi$ 型 signed flux，适配层负责符号转换，数学 API 不改变符号。
 
-## ⚙️ 坐标映射、metric 构造与数据模型
+## 坐标映射、metric 构造与数据模型
 
 ### 连续映射和离散几何
 
@@ -208,7 +172,7 @@ $$
 
 重启默认从坐标/映射输入重建 metric，再校验 checksum；若未来为启动性能保存 metric payload，读入后仍必须重新执行正体积、metric identity 和共享面一致性检查。动态/变形网格属于非目标；引入前必须增加 `geometry_epoch`、历史几何守恒律和重建屏障，不能复用“静态只读”假设。
 
-## 📐 连续与离散算子
+## 连续与离散算子
 
 ### 通用 face 梯度
 
@@ -280,7 +244,7 @@ $$
 
 > 📌 **推断：** 六面最小二乘是 AVWiS 的拟议稳健重构，不声称是 legacy `Contra2Cart` 的逐点算法。legacy 使用三组 cofactor 解 $3\times3$ 系统；**决策门 M2** 必须比较二者在 identity、正交和 legacy 网格上的常量精确性、二阶误差、条件数与下游结果，再冻结生产默认。
 
-每个时间步只允许一个权威速度状态。预测步以 `Ucat` 构造 `Ucont*`；投影直接修改 `Ucont`；投影后以修正的 `Ucont` 重构 `Ucat`。任何对 `Ucat` valid 区的写入都使 `Ucont` stale，反之亦然；实现应把当前 freshness epoch 扩展为 `ucat_epoch/ucont_epoch/metric_epoch` 并在消费者入口断言。
+默认双状态分别推进单元速度与面通量。只有在 face_authoritative 模式下，投影后的面通量才是重构单元速度的依据。共同的 halo 更新时间无法证明两者互逆。后续若引入逐字段版本号，应在消费者入口检查速度、通量与几何是否匹配。
 
 ### 体积散度与守恒
 
@@ -351,7 +315,7 @@ $$
 
 正交时非对角 $Q^{mk}$ 为零，得到每方向两点 face 梯度和 cell-centered 7 点 Laplacian；非正交时必须包含切向梯度交叉项。若未来采用不可压缩牛顿应力 $\nabla\cdot[\nu(\nabla\mathbf u+\nabla\mathbf u^T)]$ 或变黏度，必须新建独立算子契约和 MMS，不得静默替换本节的 component-wise Laplacian 基线。
 
-## 🔄 压力投影设计
+## 压力投影设计
 
 ### 连续与离散方程
 
@@ -415,7 +379,7 @@ $$
 
 当前 Cartesian P4 使用等体积网格，未加权均值与体积加权均值等价；曲线实现必须升级为后者。若 legacy case 使用不同 pressure datum 或边界代码，属于 **决策门 M3**，需要逐 case 证据，不能从一般边界名称推断。
 
-## 🔗 边界条件与 ghost 流水线
+## 边界条件与 ghost 流水线
 
 ### metric-aware 固定顺序
 
@@ -439,80 +403,61 @@ $$
 
 入口目标流量归一化必须使用 $\sum_f\mathbf u_f\cdot\mathbf S_f$；出口、壁面和全域守恒诊断使用 outward sign。若边界面面积向量与相邻 cell 闭合误差超过 GCL 容差，必须在进入求解器前失败，不能用通量归一化掩盖几何错误。
 
-## 🏗️ 生产架构与 API
+## 生产代码入口
 
-### 组件和文件所有权
+从[模块对照表](01_模块详解.md)定位几何、面算子和压力求解器。变更度量时应同时检查散度、梯度和压力右端的体积因子。变更状态更新时，按[单步流程](02_数据流与求解流程.md)核对候选值、提交和失败回退。不同压力模式的符号和时间层见[关键算法](03_关键算法.md)。
 
-```mermaid
-flowchart LR
-    accTitle: AVWiS Curvilinear Architecture
-    accDescr: Production data flow from coordinate mapping through immutable metrics and conservative operators to projection, synchronized state, diagnostics, and tests
+### 三维非正交压力矩阵作用
 
-    mapping[📥 Coordinate mapping] --> metric_data[⚙️ Metric data]
-    metric_data --> operators[⚙️ Curvilinear operators]
-    solver[⚙️ AVWiS solver] --> operators
-    operators --> projector[⚙️ Projection interface]
-    projector --> sync_state[🔄 Synchronize Ucont Ucat]
-    sync_state --> diagnostics[📊 Diagnostics]
-    tests[🧪 Contract and MMS tests] --> mapping
-    tests --> metric_data
-    tests --> operators
-    tests --> projector
+[接口](../amrex_port/src/AVWiSGeneralPressureOperator.H)和[实现](../amrex_port/src/AVWiSGeneralPressureOperator.cpp)接受三组面系数 $Q_d^t=\beta\,\mathbf S_d\cdot\nabla\xi_t$。系数已含积分面积，逻辑步长由算子处理。输入压力需要一层含棱边的有效周期 halo，调用者负责同步重复面系数。压力和结果不得共用底层存储。
 
-    classDef production fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-    classDef verification fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+输出为 $-NGP$，与积分右端比较。要比较物理空间的负 Laplacian，须再除以单元体积。每个面使用法向两点差及两侧单元切向中心差的平均。六个面的贡献涉及中心、六个面邻居和十二个棱邻居。实现直接应用模板，无需存储稀疏矩阵。
 
-    class mapping,metric_data,operators,solver,projector,sync_state,diagnostics production
-    class tests verification
-```
+[独立合约测试](../amrex_port/tests/curvilinear/GeneralPressureOperatorContract.cpp)使用周期扭曲映射
+\[
+(x,y,z)=(\xi+a\sin(2\pi\eta),\eta+a\sin(2\pi\zeta),\zeta+a\sin(2\pi\xi)),\qquad a=0.045 .
+\]
+Jacobian 在空间变化且下界为 $1-(2\pi a)^3>0$。测试独立组装每行系数，与直接作用结果比较，同时检查常数零空间、全域守恒及移除交叉项后的变化。解析压力为 $\sin(2\pi x)+0.7\cos(2\pi y)+0.3\sin(2\pi z)$，负 Laplacian 为 $(2\pi)^2p$。
 
-| 建议文件 | 责任 | 禁止内容 |
-| --- | --- | --- |
-| `src/AVWiSCoordinateMapping.H/.cpp` | mapping 接口、identity/文件输入生产解析 | MMS 断言、case 常量 |
-| `src/AVWiSMetricData.H/.cpp` | metric 分配、构造、验证、epoch/checksum | 时间推进、压力求解 |
-| `src/AVWiSCurvilinearOperators.H/.cpp` | 变换、散度、梯度、对流、黏性通量 | case-specific BC |
-| `src/AVWiSProjectionOperator.H` | projector 抽象和 diagnostics | AMReX/legacy 细节泄漏到 solver |
-| `src/AVWiSCartesianProjection.cpp` | 保留当前 P4 基线 adapter | 曲线近似冒充完整路径 |
-| `src/AVWiSCurvilinearProjection.cpp` | 正交/deferred/custom 路径选择与统一修正 | 测试制造场 |
-| `src/AVWiSBoundary.cpp` | 使用 metric 的通用物理 BC/ghost 顺序 | curved-channel 专用代码 |
-| `src/AVWiSSolver.*` | 生命周期、状态 owner、模块编排 | analytic test mapping 和验收逻辑 |
-| `tests/curvilinear/` | mapping、metric、MMS、回归和 legacy 对照 | 生产 API 实现 |
-| `inputs/` | 用户配置；测试输入可引用 `tests/curvilinear/data/` | 硬编码 solver 分支 |
+该接口只做单层全周期矩阵作用。含物理边界的矩阵和迭代求解由下述接口处理。性能测试时应评估每次布局检查和跨进程别名检查的成本。
 
-解析正交/非正交 mapping 若只用于验收，必须放在 `tests/curvilinear/`；只有经过 M1 评审且确有用户用途的通用 mapping 才进入 `src/`。物理 benchmark runner 可位于现有 `benchmarks/`，但数值断言、制造解和 golden comparison 必须留在 `tests/`。
+### 一般曲线压力方程及边界
 
-### 拟议最小 API
+[求解接口](../amrex_port/src/AVWiSGeneralPressureSolve.H)接受积分右端 $b$、正单元体积和面系数。对含边界数据的仿射作用 $A_g(p)$，迭代求解 $A_0p=b-A_g(0)$。非齐次项只移入右端一次。右预条件 BiCGStab 对每个搜索方向应用几何对角逆，保留完整交叉项计算矩阵作用。几何对角只近似边角处的精确矩阵对角。
 
-```cpp
-class CoordinateMapping {
-public:
-    virtual void fill_nodes(amrex::MultiFab& xyz_nd,
-                            LogicalGrid const& logical) const = 0;
-    virtual std::string id() const = 0;
-    virtual ~CoordinateMapping() = default;
-};
+- 周期轴由 Geometry 指定。非周期边界按 x、y、z 的低侧和高侧排列。标量和给定压力的切向数据在分块及周期接缝处须有两层新鲜虚单元。
+- Dirichlet 给定面压力 $p_b$。由最近两个内部中心 $p_1,p_2$ 构造逻辑外法向导数 $(8p_b-9p_1+p_2)/(3h)$，并计入给定面压力的切向导数和交叉度量。邻近物理边缘的切向差分改用单边模板。
+- Neumann 直接提供向外的积分压力梯度通量。低侧转换为正逻辑方向时取负，高侧保持符号。若 $F^*$ 和目标 $F_b$ 都按正逻辑方向存储，外向数据为 $s(F^*-F_b)/\Delta t$，其中低侧 $s=-1$、高侧 $s=1$。静止不透壁取 $F_b=0$。指定法向通量本身不能决定切向速度。
+- 没有 Dirichlet 面时，检查 $\sum b+\sum g_{out}=0$ 的离散相容性。求解后减去体积加权压力均值，再用原始非齐次算子复核真实残差。相容性失败、迭代耗尽或数值异常均不发布候选压力。
 
-class MetricData {
-public:
-    void define(amrex::BoxArray const&, amrex::DistributionMapping const&, int nghost);
-    void build(CoordinateMapping const&, LogicalGrid const&, amrex::Geometry const&);
-    MetricDiagnostics validate(MetricTolerance const&) const;
-    std::uint64_t epoch() const noexcept;
-    // Accessors return const MultiFab& or const face arrays only.
-};
+这里的收敛范数是积分方程的全域二范数。默认增量投影另有物理散度和无穷范数残差检查，不能直接拿两者的阈值比较。
 
-class ProjectionOperator {
-public:
-    virtual ProjectionDiagnostics project(FlowState&, MetricData const&,
-                                          BoundaryData const&, amrex::Real dt,
-                                          amrex::Real alpha) = 0;
-    virtual ~ProjectionOperator() = default;
-};
-```
+### 曲面速度与压力条件的配合
 
-runtime 选择建议为 `avwis.coordinates=cartesian|mapped`、`avwis.mapping.type=file|...` 和 `avwis.projection.operator=cartesian_mlmg|orthogonal_mlmg|deferred_nonorthogonal|custom_nonorthogonal|legacy_compare`。未知组合必须拒绝；尤其 `mapped + cartesian_mlmg` 不得自动降级运行。
+[速度边界](../amrex_port/src/AVWiSGeneralVelocityBoundary.H)使用物理面积向量 $S$，方向沿正逻辑轴。无滑移壁和指定入口取 $u_g=2u_b-u_i$。滑移壁令 $n=S/|S|$，只反射相对壁速的法向分量，$u_g=u_i-2n[(u_i-u_b)\cdot n]$。零梯度出流沿逻辑方向复制最近内层值，出口面通量由预测和压力闭合确定。
 
-## 🎯 增量实施与决策门
+先交换同层与周期数据。多面角点按 x、y、z 依次变换，其他物理轴的切向下标限制到最近有效点。受约束边界面写入 $F_b=S\cdot u_b$，可交给 `set_general_pressure_neumann_flux`。出口不使用这组目标值。多壁角点顺序是离散约定，尚未检验强扭曲角点的收敛阶。
+
+[边界回归](../amrex_port/tests/curvilinear/GeneralVelocityBoundaryContract.cpp)覆盖两层虚单元、跨周期接缝、分块、退化面积和缺失入口数据。压力混合边界制造解在 8³、16³、32³ 上的 RMS 误差约为 0.13370、0.03022、0.00720。
+
+### 增量压力离散契约
+
+`pressure_contract=incremental_pressure`，本节描述 face_authoritative 与非零全周期 affine shear 组合。Cartesian 隐式路径见[联合推进](02_数据流与求解流程.md)。令 N 为带符号积分面净通量，D=V^-1 N，G_f 为共享
+metric 压力通量，I 为现有面插值，R 为现有六面重构；beta=1、Euler alpha=1。
+B=F^n+dt I(A^n)，F*=B-dt G_f(P^n)，(-N G_f)Phi=-N(F*)/dt。
+生产使用移位 Q=P^n+Phi，求 (-N G_f)Q=-N(B)/dt；再构造 Phi=Q-P^n、
+P_candidate=P^n+Phi，F_candidate=B-dt G_f(P_candidate)。无额外 dt 转换。
+压力尺度为运动学压力 L²/T²（实际代码为无量纲），绝非已确认的 Pa 或 n+1
+物理压力。Q 使用既有体积加权零 datum，P 保持到舍入精度。
+
+状态机为 Ready→Predictor→CorrectionReady→Ready；数值失败在发布前回 Ready，
+已接受 P/Phi/Ucont/Ucat/history/time 不变。候选 combined-P 必须再次通过原
+full relative residual≤1e-11 和 divergence≤1e-10；MLMG inner≤1e-12、
+compatibility、外迭代预算不改。standalone projection 明确拒绝增量提交；
+没有可被重复调用的 P+=Phi 发布接口。两个额外标量仅供 opt-in scratch，15个注册
+字段顺序不改。checkpoint、物理 BC、完整应力/时间格式均保持既有限制。
+
+## 增量实施与决策门
 
 ### 阶段和接受条件
 
@@ -531,15 +476,15 @@ G0 必须首先证明 identity 映射不会改变当前 Cartesian 数值语义�
 | 门 | 决策 | 所需证据 | 默认状态 |
 | --- | --- | --- | --- |
 | M1 | face 三角化/metric 是否逐点仿 legacy `FormMetrics` | GCL、MMS、legacy geometry 对照、翘曲面敏感性 | OPEN；先用共享面三角化规则 |
-| M2 | `Ucont→Ucat` 用六面最小二乘还是 legacy 三 cofactor 解 | 条件数、常量精确、二阶误差、legacy 回归 | OPEN；最小二乘仅为拟议默认 |
+| M2 | `Ucont→Ucat` 用六面最小二乘还是 legacy 三 cofactor 解 | 条件数、常量精确、二阶误差、legacy 回归 | OPEN；受限模式已用六面重构，原网格对照待做 |
 | M3 | legacy case 的 pressure BC/datum 映射 | case 输入、legacy 分支和 pressure history 证据 | OPEN；只支持已冻结通用 BC |
-| M4 | G2 deferred correction 是否可进入生产 | 全残差、收敛半径、非正交扫描、成本 | OPEN；未通过则仅比较路径 |
-| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | OPEN；不得预选宣传 |
+| M4 | G2 deferred correction 是否可进入生产 | 全残差、收敛半径、非正交扫描、成本 | OPEN；已有受限弱剪切实现，适用范围仍需扫描 |
+| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | 现用自定义矩阵自由 BiCGStab。已验证 CPU MPI BoomerAMG、法向 LDLᵀ 和工作区失效重建，GPU 分布式扩展待评估 |
 | M6 | 离散黏性采用 component Laplacian 还是完整应力散度 | legacy `RHSSolver` 逐项证据和 MMS | OPEN；本规格基线为 component Laplacian |
 
-## ✅ 验证矩阵与容差
+## 验证矩阵与容差
 
-### P5-005 运行输入时间系数契约（2026-10-11）
+### P5-005 运行输入时间系数契约
 
 生产 `read_run_configuration()` 在 solver/metric 分配前检查
 `projection_time_coefficient`。仅 `contract_p4`、`contract_p5_orthogonal`、
@@ -550,7 +495,7 @@ G0 必须首先证明 identity 映射不会改变当前 Cartesian 数值语义�
 该入口不改变 public projector 的可调 alpha，不引入压力/速度重构或逐字段 epoch。
 默认/显式 1 的短轨迹逐字段及投影诊断一致性通过；物理压力时间门与细 dt Phi
 后端门仍 BLOCKED，M2/M4/M5/P5-005 不因此关闭。证据及命令见
-[实施报告](./AMReX_P5-005_投影时间系数拒绝契约_20261011.md)。
+[实施报告](../_History/AMReX_P5-005_投影时间系数拒绝契约_20261011.md)。
 
 ### 测试矩阵
 
@@ -590,7 +535,7 @@ $$
 
 失败输出必须包含 mapping ID/checksum、metric epoch、Box/rank、最坏 cell/face 全局索引、$V_c$、$J_x$、$\mathbf S_f$、$Q^{mk}$ 和归一化残差。CPU、MPI、GPU 的数值结果应以 norm-based 容差比较；仅在明确要求的同后端同分解 restart 测试中要求 bitwise。
 
-## ⚠️ 风险、未决问题与实施检查单
+## 风险、未决问题与实施检查单
 
 ### 主要风险与控制
 
@@ -607,7 +552,7 @@ $$
 | checkpoint 隐含旧 metric | restart 后轨迹变化 | mapping checksum、epoch、rebuild+validate |
 | legacy 细节证据不足 | 静默发明不兼容行为 | 标记 INFERENCE/OPEN；逐项源码和 case gate |
 
-现有资料没有冻结以下内容：legacy 所有 case-specific boundary code 的 pressure datum、翘曲面的唯一离散几何解释、完整黏性应力离散、非正交 deferred correction 的稳定范围，以及 custom AMReX multilevel operator 的接口/性能。它们分别由 M1、M3、M4、M5、M6 控制。历史 VFS 手册中的 level set/两相/波浪段落不是当前 `vwis2.0/` 源码能力，不能据此扩展本规格范围，见 [`VFS_算法详解.md` 范围校正](./VFS_算法详解.md#vfs-算法详解)。
+现有资料没有冻结以下内容：legacy 所有 case-specific boundary code 的 pressure datum、翘曲面的唯一离散几何解释、完整黏性应力离散、非正交 deferred correction 的稳定范围，以及 custom AMReX multilevel operator 的接口/性能。它们分别由 M1、M3、M4、M5、M6 控制。历史 VFS 手册中的 level set/两相/波浪段落不是当前 `vwis2.0/` 源码能力，不能据此扩展本规格范围，见 [`VFS_算法详解.md` 范围校正](../_History/VFS_算法详解.md#vfs-算法详解)。
 
 ### 实施检查单
 
@@ -617,160 +562,91 @@ $$
 - [ ] `Ucont` 始终为 `u·S`，AMReX velocity adapter 只存在于明确边界层
 - [ ] 散度、对流、黏性和投影均只除一次 `V_c`
 - [ ] 压力 operator 与通量 correction 复用同一个 `G_f^m`
-- [ ] 全 Neumann/周期问题使用体积加权 compatibility 与 gauge
+- [x] 全 Neumann/周期问题检查积分右端等权和，以体积加权平均固定压力基准
 - [ ] 按固定 ghost/physical BC/face owner 顺序执行，并检测 stale epoch
 - [ ] production `src/` 不含 case/MMS 逻辑，所有数值断言位于 `tests/`
 - [ ] G0 到 G3 逐门验收，报告只使用对应阶段允许的能力声明
 - [ ] 决策门 M1–M6 均有证据记录，不把 INFERENCE 写成 legacy 事实
 - [ ] 运行 Markdown/Mermaid、链接、量纲/符号和 `git diff --check` 审查
 
-### 实施工作流
+## 固定网格的联合动量算子
 
-```mermaid
-flowchart LR
-    accTitle: Curvilinear Implementation Gates
-    accDescr: Incremental delivery from identity mapping through orthogonal and non-orthogonal verification to the full VWiS operator, with review gates preventing unsupported capability claims
+[动量接口](../amrex_port/src/AVWiSGeneralMomentum.H)读取三个方向的面积向量、面通量、单元体积和压力面系数。$S^d$ 沿正逻辑方向，$Q^{dm}=S^d\cdot\nabla\xi^m$，本路径取投影系数为 1。输入面在共享区和周期接缝须一致。体积和面积必须具有内部及周期虚单元，物理边界另由速度边界接口闭合。
 
-    subgraph baseline ["🧪 Cartesian baseline"]
-        identity[🧪 G0 identity mapping] --> identity_gate{🔍 Cartesian regression?}
-        identity_gate -->|Fail| revise_metric[✏️ Revise metric contract]
-        revise_metric --> identity
-    end
+- 在每个单元中，把同方向的高低面分别平均，求解三行线性系统 $\bar S^d\cdot u=\bar F^d$。检查局部行列式，避免把退化几何转换为大速度。
+- 面动量通量为 $-F^d(u_L+u_R)/2+\nu(\nabla u+\nabla u^T)S^d$。法向使用相邻单元，切向导数在面两侧求平均。物理梯度的法向投影由 $Q^{dm}$ 约束，切向由面积余因子与对偶体积构造。无滑移壁和入口使用边界值与两层内部值构造单边法向导数。滑移壁去掉切向黏性牵引。
+- 同步共享动量通量后，在单元上取净通量并除以物理体积。相邻加速度平均后与面面积向量点乘，得到 $R(F)$。指定速度面保持给定流量，出口采用相邻内部加速度。该闭合针对固定边界数据。
+- [联合推进](02_数据流与求解流程.md)每轮按最新候选面通量更新物理边界。若候选 $F_c$ 由上次试探场 $F_k$ 投影得到，则代回梯形动量方程的通量缺陷为 $\Delta t\,\|R(F_c)-R(F_k)\|_\infty/2$。还需单独检查压力残差和修正后散度。
 
-    subgraph mapped ["🧪 Mapped verification"]
-        orthogonal[🧪 G1 orthogonal mapping] --> orthogonal_gate{🔍 MMS and GCL pass?}
-        orthogonal_gate -->|Fail| revise_operator[✏️ Revise face operator]
-        revise_operator --> orthogonal
-        weak_nonorth[🧪 G2 weak non-orthogonal] --> operator_gate{🔍 Cross terms verified?}
-    end
+[动量合约](../amrex_port/tests/curvilinear/GeneralMomentumContract.cpp)覆盖常量保持与仿射剪切上的独立离散傅里叶符号。后者用于区分完整对称应力和分量 Laplacian。
 
-    subgraph general ["⚙️ General operator"]
-        full_operator[⚙️ G3 full VWiS operator] --> release_gate{🔍 Legacy regression pass?}
-        compare_path[🔧 Keep comparison path]
-    end
+## 从 VWiS 文件恢复几何
 
-    identity_gate -->|Pass| orthogonal
-    orthogonal_gate -->|Pass| weak_nonorth
-    operator_gate -->|Pass| full_operator
-    operator_gate -->|Fail| compare_path
-    release_gate -->|Pass| verified([✅ General fixed curvilinear])
-    release_gate -->|Fail| compare_path
+[导入器](../amrex_port/src/AVWiSLegacyGrid.H)对应 [CurvGrid::ReadGrid](../vwis2.0/CurvGrid.C)。此旧格式入口支持单块三维网格。文件中的三维计数为节点数，各减一才得到 AMReX 单元数。物理坐标按原程序的 `chact_leng` 除以正特征长度。周期性、速度和压力边界由算例另行声明。
 
-    classDef test fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-    classDef decision fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
-    classDef success fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef revise fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#7f1d1d
+| 文件 | 读取顺序 |
+| --- | --- |
+| 文本 grid.dat | 块数 1、三个节点数、依次存放完整 X、Y、Z 数组。i 最快，k 最慢 |
+| 二进制 grid.dat | 与文本相同的分量顺序，原生字节序 int32 和 double |
+| xyz.dat | 三个节点数，随后是三组坐标三元组。X 组只取第一列，Y 组取第二列，Z 组取第三列 |
 
-    class identity,orthogonal,weak_nonorth,full_operator test
-    class identity_gate,orthogonal_gate,operator_gate,release_gate decision
-    class verified success
-    class revise_metric,revise_operator,compare_path revise
+周期方向的两个端面须相差常量平移。周期节点外延带上平移向量，避免把接缝端面折回原点。非周期方向使用最近两层节点线性外推。AMReX 由节点重新生成单元体积和面度量。原程序 `Aj` 是以索引为坐标的局部行列式倒数，不能直接等同于以单位立方体为逻辑域的映射 Jacobian。可分网格上可比较 $1/Aj$ 与物理体积。一般扭曲六面体的局部行列式和分片三角面积分体积可能不同，应分开报告。
+
+### 实测通道与面度量定义
+
+VFS-wind 通道 `xyz.dat` 含 100×152×100 个节点和 1,479,951 个单元。取特征长度 1，物理跨度为 0.99、1 和 1.98，体积和为 1.9602。原 PETSc [CurvGrid 对照程序](../amrex_port/tests/legacy_grid/CompareCurvGrid.cpp)逐点比较。以下相对量均为最大绝对差除以原场最大绝对值。
+
+| 几何量 | 归一化最大差 |
+| --- | ---: |
+| 节点 | 0 |
+| 单元中心 | 2.26e-16 以内 |
+| 换算到旧索引的 Aj | 1.84e-14 以内 |
+| 相对两面面积向量的平均 | 9.80e-16 以内 |
+| 由 AMReX 节点按原面中心差分复算的面积向量 | 1.22e-14 以内 |
+| 几何体积与原 1/Aj | 2.76e-14 以内 |
+
+直接比较几何面与原面中心差分量时，最大归一化差为 2.497%，出现在最上层 y 网格的 x 法向面。最后两层厚度约 0.03948661 和 0.04150895。原单边面中心差采用这两层厚度的平均值 0.04049778，几何面积采用本层厚度 0.04150895。二者乘以 z 间距 0.02 后相差约 2.02234e-5。联合推进保留几何面定义。若要求与原离散逐项一致，应继续评估这一差异对壁面应力和压力通量的影响。
+
+### 压力迭代的真残差
+
+递推残差达到阈值后，重新应用含物理边界的算子并复核原方程。若直接复核未通过，用真残差重新开始 BiCGStab，最多四次，仍受同一总迭代上限约束。纯 Neumann 系统只对新搜索残差去除常量分量，原始右端、相容性检查与最终真残差容差保持不变。驱动参数 `avwis.pressure_max_iterations` 默认为 500。大网格可增加迭代预算。
+
+## 共形多块结构网格
+
+[Plot3D 导入](../amrex_port/src/AVWiSPlot3DGrid.cpp)支持可拼成单一长方体逻辑域的三维块。块的物理坐标可以扭曲。相邻块必须共享节点，且面上节点一一对应。几何接口属于域内部，不能在两个块上分别施加外边界条件。多块文件使用独立格式选择器，旧版 `grid.dat` 读法保持单块限制。
+
+- `plot3d_text` 依次读取块数、所有块的三个节点数、各块的 X、Y、Z 数组。每个数组以局部 i 为最快下标。
+- `plot3d_fortran` 支持带四字节记录标记的大小端二进制文件，维度为 32 位整数。各块的 XYZ 坐标连续存于一个记录，支持单精度和双精度。含 IBlank、非匹配接口或重叠网格需要单独处理。
+- `avwis.grid_topology` 指向文本文件，首行为块数，其后每个块按文件次序占一行。前三个整数为该块包围盒在全局逻辑节点上的零基下角。后三个整数依次表示局部 i、j、k 轴映射到的全局轴，绝对值是从 1 开始的轴号，负号表示反向。坐标分量保持物理 X、Y、Z 的原顺序。
+
+下面把 5×45×21 节点的网格沿全局第一轴分成三块。第二块的局部 j 轴沿全局第三轴反向，第三块的局部 i 轴反向。文件节点顺序也必须按这些轴映射存放。
+
+```text
+3
+0 0 0 1 2 3
+1 0 0 2 -3 1
+2 0 0 -1 2 3
 ```
 
-## 🔗 依据与追踪
+导入时先检查每块范围、轴置换、单元无重叠和逻辑域完整覆盖，再逐点检查重复节点。通过后统一逻辑方向，由公共节点生成度量。生产驱动把每个原始块转换为独立的 AMReX 单元盒，再按 `max_grid_size` 细分。块接缝由同层交换和共享面同步处理，压力方程在整个域上求解。每个内部面在相邻单元的净面通量中符号相反。重启保留原始块顺序、局部节点数、方向及位置的身份校验，允许改变运行时分块。
 
-| 主题 | 仓库依据 | 本规格处理 |
-| --- | --- | --- |
-| `Aj`、`Csi/Eta/Zet`、`Ucont` 语义 | [`VFS_算法详解.md` 第 1.1 节](./VFS_算法详解.md#11-从不可压缩质量守恒到曲线坐标连续性方程)、[`CurvGrid.C`](../vwis2.0/CurvGrid.C)、[`UData.C`](../vwis2.0/UData.C) | 冻结 $J_x/J_\xi/V_c$ 和 `u·S` |
-| 对流/黏性/压力连续结构 | [`VFS_算法详解.md` 第 1.2 节](./VFS_算法详解.md#12-从动量守恒到曲线坐标动量方程) | 定义共享 face gradient/flux 离散 |
-| 迁移 data model | [`AMReX迁移方案.md` 第 1.2、2.1 节](./AMReX迁移方案.md#12-网格变量和度量) | 细化 IndexType、组件、ghost、owner 和生命周期 |
-| 非正交/19 点问题 | [`AMReX迁移方案.md` 第 1.3、2.2 节](./AMReX迁移方案.md#13-poisson-求解器选择)、[`PoissonSolver.C`](../vwis2.0/PoissonSolver.C) | 分离 orthogonal/deferred/custom 路径和 G2/G3 门 |
-| 当前 Cartesian 体积通量 | [`AMReX_P2_增量实施测试报告_20260821.md`](./AMReX_P2_增量实施测试报告_20260821.md#算法审查订正最终有效2026-08-21) | G0 强制保留语义和回归 |
-| 当前 Cartesian 投影/BC/null space | [`AMReX_P4_Cartesian压力投影设计及测试_20260826.md`](./AMReX_P4_Cartesian压力投影设计及测试_20260826.md) | 保留符号；曲线升级为体积加权 compatibility |
-| 当前生产/测试边界 | [`amrex_port/README.md` Source ownership](../amrex_port/README.md#source-ownership) | `src/` 只放可复用生产逻辑，断言放 `tests/` |
+### NASA 三维凸起通道
 
-本文不引用外部资料；所有事实性依据均为仓库内文档或源码。若后续采用 AMReX 新 operator API，实施记录必须补充锁定版本、官方 API 依据和最小原型结果。
+数据来自 [Turbulence Modeling Resource 三维凸起通道](https://tmbwg.github.io/turbmodels/bump3d_grids.html)。使用该页的 [Fortran 转换程序](https://tmbwg.github.io/turbmodels/Bump3d/Grids/make3d_bump.f90)构建三维坐标。原始文件为单块，三块布局专用于分块等价回归。展向为第一逻辑轴，沿物理 y 方向负向平移一个单位。此处检验网格、算子与接口，未求解该网站的可压缩湍流基准。
 
-### 2026-10-11 Pressure/Phi reference 诊断增量
+| 节点尺寸 | 物理体积和 | 最小单元体积 | 旧 Aj 归一化差 | 旧面中心差分量同定义复算的归一化差 |
+| --- | ---: | ---: | ---: | ---: |
+| 5×45×21 | 257.4832284 | 1.239e-7 | 8.91e-13 | 4.67e-16 |
+| 9×89×41 | 257.4831513 | 1.381e-8 | 1.74e-12 | 1.38e-15 |
 
-新增最小压力 reference、独立串行 DG/DIC/diagonal/cross action 与同 RHS 重放，
-保持 `experimental_dual_state`、显式 Euler alpha=1、P 累计 correction 和原拒绝规则。
-初态 `DI(Ucat)=0.085266493` 与 `DG−DIC` 的约束缺陷一致；非恒定旧 P 扰动不改变
-真实一步的 Ucat/Phi。Box 布局、MPI4、CUDA 的短轨迹 Phi 原相对门仍 BLOCKED，
-但输入逐值相同 RHS 时差仅约 1e-16；把候选 RHS 交回 CPU 可恢复其 Phi 至同等精度。
-证据把本反例定位到状态/RHS 的舍入差经散度和 1/dt 放大，未发现需要换一般算子的依据。
-可选 MLMG trace 只观察既有残差/迭代数，默认无新增归约、容差或停止条件变更。
-这是诊断/契约进展，两个原门继续 BLOCKED；不改任何 P 级任务状态，
-53 项仍为 14 已完成、20 进行中、19 未开始。CPU 14/14、MPI 15/15、CUDA 14/14
-定向 CTest 与三后端单网格 C3 失败恢复契约通过；没有重复 480 步长测。
-详见 [Pressure/Phi reference 根因诊断](./AMReX_Pressure-Phi_reference根因诊断_20261011.md)。
+两档与原 `CurvGrid.C` 的节点逐值相等。独立用单元四条平行边的平均向量估计各方向切向量，两档切向夹角余弦绝对值的最大值约为 0.669 和 0.754。节点几何面与旧面中心差分量直接比较时，最大差除以旧场峰值分别约为 56.0% 和 27.8%，均位于入口侧粗间距区域。三角积分体积与旧 `1/Aj` 的最大归一化差分别约为 0.0495% 和 0.0381%。这两组差值反映不同几何离散的影响，不能据此宣称旧程序与当前路径在该网格上逐项等价。
 
-诊断接口仅在 `contract_c3_temporal` 测试模式读取 `pressure_reference=1`。
-`pressure_reference_warmup` 限制为 0..16；`pressure_reference_rhs` 读取不可变 canonical
-积分 RHS（x 最快、单分量、17 位文本、恰好 nx*ny*nz 项）。禁止 mean repair；不兼容
-RHS 必须失败并保留日志/快照。trace 记录每个 outer 的 inner 初末残差、inner iterations、
-移除的体积加权均值和 full physical residual；inner residual 的积分单位不可直接与
-physical full residual 比较。快照收集只发生在测试路径，不改变生产 flow owner/epoch。
-任何 isolated replay PASS 都不得替代原全字段 backend 或累计 P 时间门。
-下一决策必须冻结一致初态、DG 与 DIC 约束、旧压力是否进入 predictor，以及物理压力
-是瞬时 Lagrange multiplier 还是增量；P=Phi、增加旧 P 或重构速度均属算法语义改变。
+[回归脚本](../amrex_port/tests/nasa_bump_multiblock.py)沿展向第一轴切分三块，含轴置换与反向。对照单块，节点、体积、面积向量、动量、速度、压力与面通量的最大差均为零。两档接口流量分别为 8.80e-6 和 3.52e-5，两侧不平衡为零。平衡源项维持非零流动，两步后最大散度不超过 2.04e-13。非零内部压力另取展向交替 ±1 模态，用节点多边形截面积和展向物理距离独立计算参考值，通量修正与算子绝对误差分别不超过 2.85e-14 和 1.14e-13。该模态只检验算子。另用三方向变化的平滑非零压力场验证实际迭代，结果见[运行说明](04_编译与运行.md)。
 
+### 封闭流动动能契约
 
-### 2026-10-11 M2 一致初态与失败事务诊断增量
+无外力、周期或齐次静止壁面可启用 `avwis.energy_constraint=1`。接受步须同时满足增广动量缺陷、散度、边界和[全域动能收支](03_关键算法.md)。`avwis.audit_energy_budget=1` 可单独观察原推进。重启必须保持约束模式。
 
-新增 test-only affine shear 离散 streamfunction 初态：cell 权威一次构造 Ucont=I(Ucat)，
-初态 DI/D 均约 6.62e-15，非零 DG multiplier 与独立 Fourier reference 通过；
-DIC source residual 约0.14645，even grid有8个checkerboard null modes，不能把DG当DIC。
-4/8/16步固定T=0.002的Ucat/三面差比近2，累计P约0.49999、末Phi约0.30083，仍BLOCKED。
-直接face重投影的flow字段幂等PASS但Phi被清零，全字段幂等BLOCKED；先I重建再投影不幂等。
-真实整步deferred exhaustion准确拒绝，current/history/epoch已改变，整步rollback BLOCKED。
-新affine CPUlayout16/MPI4/CUDA六transport字段对照PASS；CUDA全部诊断字段仍13项BLOCKED。
-这不是原stretched pressure/Phi门PASS：原门保留历史BLOCKED，本轮未重跑长矩阵。
-本轮生产源码保持起始hash；定向CTest CPU13/13、MPI14/14、CUDA13/13通过，
-数学决策strict driver准确exit=1并保留完整证据。当前主统计仍14/20/19（53项），
-M2/P5-005/M4/C3/C7进行中、C4未开始。
-详见 [M2一致初态与失败事务诊断](./AMReX_M2_一致初态与失败事务诊断_20261011.md)。
+### VWiS 面度量配对
 
-
-### 2026-10-11 M2 opt-in 面守恒权威生产增量
-
-新增真实生产 `advance_one_step()` 分支，显式选择
-`state_contract=face_authoritative`、`pressure_contract=instantaneous_pressure`、
-`failure_contract=fatal`。仅支持非零 affine `analytic_shear`（stretch=0 0 0）、
-全周期、无物理 BC、现有 explicit Euler/component Laplacian；默认仍为
-`experimental_dual_state` + `accumulated_correction`，没有默认切换。
-新面 predictor 为 Ucont[n]+dt*I(advection+viscosity+force)，保持面权威；成功 DG
-投影后以现有六面归一化剪切重构 R 得 Ucat=R(Ucont)，不会先以 I(Ucat) 覆盖面状态。
-`instantaneous_pressure` 严格指该次 DG 投影的离散 face 约束乘子，P=Phi；其 RHS
-在显式 n 层评估，不能宣称发布于 n+1 的 P 已通过连续物理压力/时间层验收。
-旧累计输出为 P+=Phi correction history，旧 P 不消费于 predictor。
-
-投影面/cell 候选全部准备后才提交。真实 exhaustion 不提交 P/Ucat/投影修正，
-但面 predictor、history、epoch 可改变；整步仍 fatal，`failure_contract=rollback`
-准确拒绝。没有全 advance rollback、C4/SNES/BDF2/完整应力/IBM/FSI。
-固定 T=.002 的 CPU 4/8/16 步速度/面差比近2，P/Phi 离散乘子差比2.00143；
-限定时间子门通过不替代物理压力验收。layout16/MPI4/CUDA 完整337字段中
-首步 P/Phi 原 relative<=1e-12 门仍 BLOCKED，其余335字段 PASS；原 stretched
-压力/Phi门未重跑，保留 BLOCKED。主统计仍 **14 已完成、20 进行中、19 未开始**，
-M2/P5-005/M4/C3/C7 进行中，C4 未开始。实现、最终验证及边界见
-[面守恒权威生产增量报告](./AMReX_M2_面守恒权威生产增量_20261011.md)。
-
-### 2026-10-12 opt-in 投影尺度的当次范数复用
-
-`project_mapped()` 在 fresh Ucat 已确定、且尺度计算期间不修改它的前提下，
-仅对 `state_contract=face_authoritative` 将三个全局组件最大范数存于当次调用的
-`velocity_norms`。原尺度仍按 d=0..2、c=0..2 顺序累加 `u_max[c]*g_max[3*d+c]/h[d]`，
-不重排浮点求和、不缓存 metric norm、不改变 roundoff skip 门或 DG/full residual。
-速度范数本地扫描和全局 max 次数由9变3；metric 的9次保留。默认双状态分支仍
-逐次执行原范数和归约。该缓存不跨调用、不加入 workspace/checkpoint/epoch，
-失败重试重新取值；不能据此声明整个 advance rollback、bitwise 跨后端或 M4 加速门。
-两种候选 stencil（配对差分、配对差分+FMA）均已撤回，本规格的生产 stencil 不变。
-
-### 2026-10-12 增量压力离散契约
-
-新增 `pressure_contract=incremental_pressure`，仅与既有 face_authoritative/非零
-全周期 affine shear 组合。令 N 为带符号积分面净通量，D=V^-1 N，G_f 为共享
-metric 压力通量，I 为现有面插值，R 为现有六面重构；beta=1、Euler alpha=1。
-B=F^n+dt I(A^n)，F*=B-dt G_f(P^n)，(-N G_f)Phi=-N(F*)/dt。
-生产使用移位 Q=P^n+Phi，求 (-N G_f)Q=-N(B)/dt；再构造 Phi=Q-P^n、
-P_candidate=P^n+Phi，F_candidate=B-dt G_f(P_candidate)。无额外 dt 转换。
-压力尺度为运动学压力 L²/T²（实际代码为无量纲），绝非已确认的 Pa 或 n+1
-物理压力。Q 使用既有体积加权零 datum，P 保持到舍入精度。
-
-状态机为 Ready→Predictor→CorrectionReady→Ready；数值失败在发布前回 Ready，
-已接受 P/Phi/Ucont/Ucat/history/time 不变。候选 combined-P 必须再次通过原
-full relative residual≤1e-11 和 divergence≤1e-10；MLMG inner≤1e-12、
-compatibility、外迭代预算不改。standalone projection 明确拒绝增量提交；
-没有可被重复调用的 P+=Phi 发布接口。两个额外标量仅供 opt-in scratch，15个注册
-字段顺序不改。checkpoint、物理 BC、完整应力/时间格式均保持既有限制。
-该压力增量状态子门与物理压力/历史后端总门分别报告，参见本轮实施报告。
+由同一节点场生成 `VWiSFaceMetrics`，调用者持有其生命周期，将指针传给 `GeneralAdvanceGeometry`。压力求解与通量修正必须使用相同的面系数。黏性牵引和积分合力投影使用同一组逆基与面 Jacobian。该分支暂不支持封闭流动的动能审计与约束。

@@ -127,6 +127,6 @@ runtime and a physical curved case before complete G1 can close.
 ## 🔗 Internal references
 
 - [C2.1 analytic orthogonal geometry report](./AMReX_P5-003_C2_analytic_orthogonal_20260831.md)
-- [Migration plan](./AMReX迁移方案.md#当前状态剩余工作与下一步路线)
-- [Task list](./AMReX移植任务清单.md)
-- [Curvilinear implementation specification](./AVWiS曲线坐标实现规格.md)
+- [Migration plan](../_Docs/AMReX迁移方案.md)
+- [Task list](../_Docs/AMReX移植任务清单.md)
+- [Curvilinear implementation specification](../_Docs/AVWiS曲线坐标实现规格.md)

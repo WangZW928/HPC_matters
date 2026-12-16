@@ -1,0 +1,4 @@
+avwis.mode = contract_p5_time
+avwis.is_periodic = 1 1 1
+avwis.final_time = 1073741824
+avwis.dt = 1

@@ -147,8 +147,8 @@ Configure 只计构建配置，不计 runtime。MPI/CUDA 未以 configure 代替
 
 ## 🔗 依据
 
-- [唯一曲线坐标实现规格](./AVWiS曲线坐标实现规格.md)
-- [AMReX 迁移方案](./AMReX迁移方案.md)
+- [唯一曲线坐标实现规格](../_Docs/AVWiS曲线坐标实现规格.md)
+- [AMReX 迁移方案](../_Docs/AMReX迁移方案.md)
 - [VFS 算法详解](./VFS_算法详解.md)
 - [P2 增量实施测试报告](./AMReX_P2_增量实施测试报告_20260821.md)
 - [P4 Cartesian 压力投影报告](./AMReX_P4_Cartesian压力投影设计及测试_20260826.md)
