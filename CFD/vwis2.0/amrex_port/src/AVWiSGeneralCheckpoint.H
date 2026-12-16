@@ -16,6 +16,7 @@ struct GeneralCheckpointIdentity {
     amrex::Real viscosity;
     amrex::Real requested_pressure_sample;
     bool energy_constraint = false;
+    bool local_conservation = false;
 };
 
 struct GeneralPressureSample {

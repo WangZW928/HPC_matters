@@ -1268,3 +1268,7 @@ ctest --test-dir build/c3-20261011-cpu -R '^avwis_m2_pressure_increment$' --outp
 [入口出口通道](tests/legacy_replay/README.md)使用 NASA 凸起网格。原 VWiS 投影在配对工况发散，测试同时保存原投影和修正 J 向度量后的独立结果，配对面度量后末步压降相对差为 0.0468%。详见[物理量对照](../_Docs/04_编译与运行.md)。
 
 封闭无外力流动可设置 `avwis.energy_constraint=1` 联合求解全域动能约束，或用 `avwis.audit_energy_budget=1` 仅记录做功。NASA 局部涡测试默认启用约束，可用 `--unsteady-energy-constraint off` 回放旧结果。检查点要求约束模式一致。
+
+## 封闭域守恒回归
+
+`avwis_general_flow avwis.local_conservation=1` 使用[相容中点投影](src/AVWiSCompatibleAdvance.H)。它同时检查逐单元动量和动能收支，支持周期边界和静止壁面。初值投影单独报告，可用 `avwis.max_initial_projection_energy_loss` 指定允许损失的比例。见[离散公式](../_Docs/03_关键算法.md#封闭流动的逐单元守恒)和[重跑方法](../_Docs/04_编译与运行.md#逐单元守恒回归)。

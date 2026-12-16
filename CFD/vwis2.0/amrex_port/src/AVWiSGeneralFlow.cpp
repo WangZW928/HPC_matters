@@ -1,4 +1,4 @@
-#include "AVWiSGeneralAdvance.H"
+#include "AVWiSCompatibleAdvance.H"
 #include "AVWiSGeneralCheckpoint.H"
 #include "AVWiSLegacyGrid.H"
 #include "AVWiSMetricData.H"
@@ -11,6 +11,7 @@
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
+#include <AMReX_Reduce.H>
 
 #include <algorithm>
 #include <cmath>
@@ -133,18 +134,48 @@ void initialize(Geometry const& geometry, FaceView const& area, Faces& flux, Mul
     }
 }
 
+Real kinetic_energy(MultiFab const& velocity, MultiFab const& volume)
+{
+    ReduceOps<ReduceOpSum> reduce;
+    ReduceData<Real> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (MFIter mfi(velocity,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const u=velocity.const_array(mfi), v=volume.const_array(mfi);
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
+            Vec const cell{u(i,j,k,0),u(i,j,k,1),u(i,j,k,2)};
+            return {.5*v(i,j,k)*dot(cell,cell)};
+        });
+    }
+    Real total = amrex::get<0>(data.value());
+    ParallelDescriptor::ReduceRealSum(total);
+    return total;
+}
+
 struct FlowMeasure {
     Real energy, pressure_rms, pressure_mean, net_flux, divergence, wall_flux, wall_velocity;
 };
 
 FlowMeasure measure(Faces const& flux, MultiFab const& velocity, MultiFab const& pressure,
-                    MultiFab const& volume, MultiFab& work, int ny, Real total_volume)
+                    MultiFab const& volume, FaceView const& area, Geometry const& geometry,
+                    GeneralVelocityBoundaryData const& boundary, MultiFab& work, Real total_volume)
 {
+    GpuArray<int,3> lo{}, hi{}, periodic{};
+    GpuArray<bool,6> slip{};
+    for (int d=0; d<3; ++d) {
+        lo[d]=geometry.Domain().smallEnd(d);
+        hi[d]=geometry.Domain().bigEnd(d);
+        periodic[d]=geometry.isPeriodic(d);
+        for (int side=0; side<2; ++side)
+            slip[2*d+side]=boundary.type[2*d+side] == GeneralVelocityBoundary::SlipWall;
+    }
     for (MFIter mfi(work); mfi.isValid(); ++mfi) {
         auto const x=flux[0].const_array(mfi), y=flux[1].const_array(mfi);
         auto const z=flux[2].const_array(mfi), u=velocity.const_array(mfi);
         auto const p=pressure.const_array(mfi), v=volume.const_array(mfi);
         auto const a=work.array(mfi);
+        GpuArray<Array4<Real const>,3> const f{x,y,z};
+        GpuArray<Array4<Real const>,3> const s{
+            area[0]->const_array(mfi),area[1]->const_array(mfi),area[2]->const_array(mfi)};
         ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
             auto const net=(x(i+1,j,k)-x(i,j,k))+(y(i,j+1,k)-y(i,j,k))+
                            (z(i,j,k+1)-z(i,j,k));
@@ -155,13 +186,29 @@ FlowMeasure measure(Faces const& flux, MultiFab const& velocity, MultiFab const&
             a(i,j,k,2)=cell_volume*p(i,j,k);
             a(i,j,k,3)=net;
             a(i,j,k,4)=net/cell_volume;
-            a(i,j,k,5)=j==0 ? y(i,j,k) : j==ny-1 ? y(i,j+1,k) : 0;
-            Real max_trace=0;
-            if (j==0 || j==ny-1) {
-                int const ghost=j==0 ? -1 : ny;
-                for (int c=0; c<3; ++c)
-                    max_trace=amrex::max(max_trace,std::abs(.5*(u(i,j,k,c)+u(i,ghost,k,c))));
+            Real max_flux=0, max_trace=0;
+            GpuArray<int,3> const cell{i,j,k};
+            for (int d=0; d<3; ++d) {
+                if (periodic[d]) continue;
+                for (int side=0; side<2; ++side) {
+                    if (cell[d] != (side ? hi[d] : lo[d])) continue;
+                    auto face=cell, ghost=cell;
+                    face[d]+=side;
+                    ghost[d]+=2*side-1;
+                    max_flux=amrex::max(max_flux,std::abs(f[d](face[0],face[1],face[2])));
+                    Vec trace{}, normal{};
+                    for (int c=0; c<3; ++c) {
+                        trace[c]=.5*(u(i,j,k,c)+u(ghost[0],ghost[1],ghost[2],c));
+                        normal[c]=s[d](face[0],face[1],face[2],c);
+                    }
+                    if (slip[2*d+side]) {
+                        max_trace=amrex::max(max_trace,std::abs(dot(trace,normal))/std::sqrt(dot(normal,normal)));
+                    } else {
+                        for (int c=0; c<3; ++c) max_trace=amrex::max(max_trace,std::abs(trace[c]));
+                    }
+                }
             }
+            a(i,j,k,5)=max_flux;
             a(i,j,k,6)=max_trace;
         });
     }
@@ -270,9 +317,8 @@ std::string failure_message(int step, GeneralAdvanceResult const& result)
     return text.str();
 }
 
-void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
-                     GeneralVelocityBoundaryData const& velocity_bc,
-                     GeneralPressureBoundaryData const& pressure_bc, GeneralAdvanceOptions options)
+template<class Step>
+void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options, Step const& advance)
 {
     auto snapshot=[](MultiFab const& field) {
         MultiFab copy(field.boxArray(),field.DistributionMap(),field.nComp(),field.nGrow());
@@ -287,7 +333,7 @@ void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceGeometry const& g
     options.max_iterations=1;
     options.absolute_tolerance=1e-30;
     options.relative_tolerance=1e-30;
-    auto const failed=advance_general_flow(state,grid,velocity_bc,pressure_bc,options);
+    auto const failed=advance(options);
     if (failed.converged || failed.status!=GeneralAdvanceResult::Status::IterationLimit ||
         failed.iterations!=1 || failed.pressure_time!=time+.5*options.dt)
         throw std::runtime_error("rollback did not reach the intended iteration limit: "+
@@ -307,8 +353,8 @@ void run()
     Real characteristic_length = 1;
     Vector<int> n{6,6,6};
     std::string report_path="general_flow.json", field_path;
-    Real sample_time=-1;
-    bool rollback=false;
+    Real sample_time=-1, max_initial_projection_energy_loss=1;
+    bool rollback=false, local_conservation=false;
     GeneralAdvanceOptions options;
     options.dt=.01;
     options.viscosity=.01;
@@ -328,6 +374,21 @@ void run()
     pp.query("dt",options.dt);
     pp.query("viscosity",options.viscosity);
     pp.query("energy_constraint",options.energy_constraint);
+    pp.query("local_conservation",local_conservation);
+    bool const projection_energy_limit =
+        pp.query("max_initial_projection_energy_loss",max_initial_projection_energy_loss);
+    require(!projection_energy_limit ||
+            (local_conservation && std::isfinite(max_initial_projection_energy_loss) &&
+             max_initial_projection_energy_loss>=0 && max_initial_projection_energy_loss<=1),
+            "avwis.max_initial_projection_energy_loss requires compatible flow and a fraction in [0,1]");
+    require(!(local_conservation && options.energy_constraint),
+            "avwis.local_conservation requires avwis.energy_constraint=0");
+    pp.query("max_iterations",options.max_iterations);
+    pp.query("absolute_tolerance",options.absolute_tolerance);
+    pp.query("relative_tolerance",options.relative_tolerance);
+    pp.query("divergence_tolerance",options.divergence_tolerance);
+    pp.query("pressure_relative_tolerance",options.pressure.relative_tolerance);
+    pp.query("pressure_absolute_tolerance",options.pressure.absolute_tolerance);
     pp.query("audit_energy_budget",options.audit_energy_budget);
     pp.query("pressure_max_iterations", options.pressure.max_iterations);
     std::string pressure_preconditioner = "diagonal";
@@ -379,9 +440,31 @@ void run()
     Vector<std::string> declared_sides;
     bool const has_periodicity = pp.queryarr("periodic", declared_periodicity);
     bool const has_sides = pp.queryarr("velocity_boundary", declared_sides);
-    require((!has_periodicity || declared_periodicity == boundary_periodicity) &&
-            (!has_sides || declared_sides == boundary_sides),
-            "general flow grid boundary mismatch: driver supports x/z periodic and stationary no-slip y walls");
+    if (local_conservation) {
+        if (has_periodicity) boundary_periodicity = declared_periodicity;
+        require(boundary_periodicity.size()==3, "avwis.periodic requires three entries");
+        if (has_sides) {
+            boundary_sides = declared_sides;
+        } else {
+            for (int d=0; d<3; ++d)
+                for (int side=0; side<2; ++side)
+                    boundary_sides[2*d+side] = boundary_periodicity[d] ? "periodic" : "no_slip";
+        }
+        require(boundary_sides.size()==6, "avwis.velocity_boundary requires six entries");
+        for (int d=0; d<3; ++d) {
+            require(boundary_periodicity[d]==0 || boundary_periodicity[d]==1,
+                    "avwis.periodic entries must be 0 or 1");
+            for (int side=0; side<2; ++side) {
+                auto const& kind=boundary_sides[2*d+side];
+                require(boundary_periodicity[d] ? kind=="periodic" : (kind=="slip" || kind=="no_slip"),
+                        "compatible boundaries require periodic axes or stationary slip/no_slip sides");
+            }
+        }
+    } else {
+        require((!has_periodicity || declared_periodicity == boundary_periodicity) &&
+                (!has_sides || declared_sides == boundary_sides),
+                "general flow grid boundary mismatch: driver supports x/z periodic and stationary no-slip y walls");
+    }
     if (!grid_file.empty()) {
         require(has_periodicity && has_sides,
                 "external grid requires explicit periodic and velocity_boundary declarations");
@@ -408,7 +491,7 @@ void run()
             "general flow requires at least three cells in every direction");
     Box const domain(IntVect(0), IntVect(n[0]-1, n[1]-1, n[2]-1));
     RealBox const unit({0, 0, 0}, {1, 1, 1});
-    int const periodic[3]{1, 0, 1};
+    int const* periodic=boundary_periodicity.data();
     Geometry const geometry(domain,&unit,CoordSys::cartesian,periodic);
     BoxArray boxes(domain);
     if (!imported_blocks.empty()) {
@@ -455,19 +538,38 @@ void run()
     sampled_pressure.setVal(0);
 
     GeneralVelocityBoundaryData velocity_bc;
-    velocity_bc.type[2]=GeneralVelocityBoundary::NoSlipWall;
-    velocity_bc.type[3]=GeneralVelocityBoundary::NoSlipWall;
+    Array<std::string,6> boundary_identity;
+    for (int d=0; d<3; ++d) {
+        for (int side=0; side<2; ++side) {
+            int const at=2*d+side;
+            if (periodic[d]) {
+                boundary_identity[at]="periodic";
+            } else {
+                bool const slip=boundary_sides[at]=="slip";
+                velocity_bc.type[at]=slip ? GeneralVelocityBoundary::SlipWall : GeneralVelocityBoundary::NoSlipWall;
+                boundary_identity[at]=slip ? "stationary-slip" : "stationary-no-slip";
+                boundary_identity[at]+=local_conservation ? "/compatible-pressure" : "/derived-neumann";
+            }
+        }
+    }
     GeneralPressureBoundaryData pressure_bc;
     GeneralAdvanceState state{{&flux[0], &flux[1], &flux[2]}, velocity, pressure, 0, 0};
     GeneralAdvanceGeometry grid{geometry, volume, areas, coefficients};
     GeneralCheckpointIdentity const checkpoint_identity{
-        metric.mapping_id(), grid_fingerprint, {n[0], n[1], n[2]}, {1, 0, 1},
-        {"periodic", "periodic", "stationary-no-slip/derived-neumann",
-         "stationary-no-slip/derived-neumann", "periodic", "periodic"},
-        options.dt, options.viscosity, requested_sample_time, options.energy_constraint};
+        metric.mapping_id(), grid_fingerprint, {n[0], n[1], n[2]}, {periodic[0], periodic[1], periodic[2]},
+        boundary_identity, options.dt, options.viscosity, requested_sample_time, options.energy_constraint,
+        local_conservation};
     GeneralPressureSample sample;
+    GeneralAdvanceResult projection;
+    Real unprojected_energy=0;
+    CompatibleAdvanceWorkspace compatible_workspace;
     if (restart_file.empty()) {
         initialize(geometry, areas, flux, velocity);
+        if (local_conservation) {
+            unprojected_energy=kinetic_energy(velocity,volume);
+            projection=project_compatible_flow(state,grid,velocity_bc,options,compatible_workspace);
+            if (!projection.converged) throw std::runtime_error(failure_message(0,projection));
+        }
     } else {
         sample = read_general_checkpoint(restart_file, checkpoint_identity, geometry, state, sampled_pressure);
         require(state.step <= stop_after, "restart step is beyond the requested stop");
@@ -481,14 +583,26 @@ void run()
             sample = {true, state.pressure_time, state.pressure_time};
             MultiFab::Copy(sampled_pressure, pressure, 0, 0, 1, 0);
         }
-        for (auto& face : flux) face.OverrideSync(geometry.periodicity());
+        if (local_conservation) {
+            auto const checked=check_compatible_flow(state,grid,velocity_bc,options,compatible_workspace);
+            if (!checked.converged) throw std::runtime_error(failure_message(state.step,checked));
+        } else {
+            for (auto& face : flux) face.OverrideSync(geometry.periodicity());
+        }
         pressure.FillBoundary(geometry.periodicity());
     }
     fill_general_velocity_boundary(velocity, areas, geometry, velocity_bc,
         {&wall_targets[0], &wall_targets[1], &wall_targets[2]});
-    auto const initial = measure(flux, velocity, pressure, volume, work, n[1], total_volume);
-    require(initial.divergence <= 1e-10 && initial.wall_flux == 0 && initial.energy > 0,
+    auto const initial=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
+    require(initial.divergence <= (local_conservation ? options.divergence_tolerance : 1e-10) &&
+            initial.wall_flux == 0 && initial.energy > 0,
             "invalid initial vortex fluxes");
+    Real const projection_energy_loss = projection.converged ? unprojected_energy-initial.energy : 0;
+    Real const relative_projection_energy_loss = projection.converged ? projection_energy_loss/unprojected_energy : 0;
+    require(!projection.converged ||
+            (std::isfinite(relative_projection_energy_loss) &&
+             relative_projection_energy_loss<=max_initial_projection_energy_loss),
+            "compatible initial projection exceeded avwis.max_initial_projection_energy_loss");
     int const initial_step = state.step;
     if (sample.ready && sample_final_midpoint) sample_time = sample.upper_time;
     Real previous_pressure_time = -1;
@@ -513,6 +627,9 @@ void run()
             << ",\"n_cell\":[" << n[0] << ',' << n[1] << ',' << n[2] << ']'
             << ",\"dt\":" << options.dt << ",\"viscosity\":" << options.viscosity
             << ",\"energy_constraint\":" << (options.energy_constraint ? "true" : "false")
+            << ",\"local_conservation\":" << (local_conservation ? "true" : "false")
+            << ",\"velocity_authority\":\"" << (local_conservation ? "cell" : "integrated_face_flux") << '"'
+            << ",\"pressure_operator\":\"" << (local_conservation ? "compatible_schur" : "general_face") << '"'
             << ",\"pressure_max_iterations\":" << options.pressure.max_iterations
             << ",\"pressure_preconditioner\":\"" << pressure_preconditioner << '"'
             << ",\"steps\":" << steps << ",\"initial_step\":" << initial_step
@@ -530,8 +647,20 @@ void run()
             << ",\"relative_area_closure\":" << metric_checks.maximum_gcl_relative_error
             << ",\"cell_volume_range\":" << volume_range
             << ",\"max_cross_coefficient\":" << max_cross_coefficient
-            << ",\"rollback_verified\":" << (rollback?"true":"false")
-            << ",\"initial\":{";
+            << ",\"rollback_verified\":" << (rollback?"true":"false");
+        if (local_conservation) {
+            report << ",\"initial_projection\":{\"performed\":" << (projection.converged ? "true" : "false");
+            if (projection.converged) {
+                report << ",\"energy_before\":" << unprojected_energy
+                       << ",\"energy_after\":" << initial.energy
+                       << ",\"energy_loss\":" << projection_energy_loss
+                       << ",\"relative_energy_loss\":" << relative_projection_energy_loss
+                       << ",\"pressure_iterations\":" << projection.pressure.iterations
+                       << ",\"pressure_residual_l2\":" << projection.pressure.residual_l2;
+            }
+            report << '}';
+        }
+        report << ",\"initial\":{";
         write_measure(report,initial);
         report << "},\"series\":[";
     }
@@ -541,8 +670,14 @@ void run()
     auto const time_slop=std::min(options.dt/8,
         8*std::numeric_limits<Real>::epsilon()*steps*(steps*options.dt));
     GeneralPressureWorkspace pressure_workspace;
+    auto const advance=[&](GeneralAdvanceOptions const& controls, CompatibleAdvanceDiagnostics* diagnostics) {
+        if (local_conservation)
+            return advance_compatible_flow(state,grid,velocity_bc,controls,compatible_workspace,diagnostics);
+        return advance_general_flow(state,grid,velocity_bc,pressure_bc,controls,{},&pressure_workspace);
+    };
     for (int nstep = initial_step+1; nstep <= stop_after; ++nstep) {
-        auto const update=advance_general_flow(state,grid,velocity_bc,pressure_bc,options,{},&pressure_workspace);
+        CompatibleAdvanceDiagnostics local;
+        auto const update=advance(options,&local);
         if (!update.converged || update.status!=GeneralAdvanceResult::Status::Converged)
             throw std::runtime_error(failure_message(nstep,update));
         require(std::isfinite(update.pressure_time) && std::isfinite(update.fixed_point_error) &&
@@ -570,8 +705,12 @@ void run()
             MultiFab::Copy(preceding_pressure,pressure,0,0,1,0);
             previous_pressure_time=update.pressure_time;
         }
-        if (rollback && nstep == initial_step+1) verify_rollback(state,grid,velocity_bc,pressure_bc,options);
-        auto const diagnostics=measure(flux,velocity,pressure,volume,work,n[1],total_volume);
+        if (rollback && nstep == initial_step+1) {
+            verify_rollback(state,options,[&](GeneralAdvanceOptions const& controls) {
+                return advance(controls,nullptr);
+            });
+        }
+        auto const diagnostics=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
         if (io) {
             if (nstep > initial_step+1) report << ',';
             report << "{\"step\":" << state.step << ",\"time\":" << state.time
@@ -586,7 +725,16 @@ void run()
                 << ",\"pressure_residual_l2\":" << update.pressure.residual_l2
                 << ",\"solver_max_divergence\":" << update.max_divergence
                 << ",\"solver_max_boundary_flux_error\":" << update.max_boundary_flux_error;
-            if (options.energy_constraint || options.audit_energy_budget) {
+            if (local_conservation) {
+                report << ",\"max_momentum_residual\":" << local.max_momentum_residual
+                       << ",\"max_kinetic_residual\":" << local.max_kinetic_residual
+                       << ",\"max_flux_mismatch\":" << local.max_flux_mismatch
+                       << ",\"wall_force\":[" << local.wall_force[0] << ',' << local.wall_force[1]
+                       << ',' << local.wall_force[2] << ']'
+                       << ",\"momentum_rate\":[" << local.momentum_rate[0] << ',' << local.momentum_rate[1]
+                       << ',' << local.momentum_rate[2] << ']';
+            }
+            if (local_conservation || options.energy_constraint || options.audit_energy_budget) {
                 const auto& budget = update.energy;
                 report << ",\"kinetic_energy_rate\":" << budget.kinetic_energy_rate
                        << ",\"convective_power\":" << budget.convective_power

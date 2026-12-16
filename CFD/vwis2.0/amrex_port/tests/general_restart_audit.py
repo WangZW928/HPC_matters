@@ -76,12 +76,86 @@ def write_xyz(path, stretch):
                 stream.write(" ".join(f"{value:.17g}" for value in triplet) + "\n")
 
 
+def check_compatible_report(report, projected):
+    require(report["local_conservation"] is True and report["energy_constraint"] is False
+            and report["velocity_authority"] == "cell"
+            and report["pressure_operator"] == "compatible_schur",
+            "driver selected the wrong advancement scheme")
+    projection = report["initial_projection"]
+    require(projection["performed"] is projected and (report["initial_step"] == 0) is projected,
+            "initial projection ran at the wrong point in the restart sequence")
+    if projected:
+        before, after = projection["energy_before"], projection["energy_after"]
+        loss, relative = projection["energy_loss"], projection["relative_energy_loss"]
+        require(math.isfinite(before) and before > after > 0 and after == report["initial"]["energy"]
+                and 0 < loss < before and 0 < relative < 1,
+                "initial projection energies are invalid or the fixture has zero loss")
+        slop = 16*np.finfo(float).eps*before
+        require(abs(before-after-loss) <= slop and math.isclose(relative, loss/before, rel_tol=1e-14),
+                "initial projection energy loss is inconsistent")
+        require(projection["pressure_iterations"] > 0
+                and math.isfinite(projection["pressure_residual_l2"])
+                and projection["pressure_residual_l2"] >= 0, "missing initial pressure solve")
+    else:
+        require(projection == {"performed": False}, "restart reported a startup projection")
+    for row in report["series"]:
+        require(0 <= row["max_momentum_residual"] <= 2e-8
+                and 0 <= row["max_kinetic_residual"] <= 1e-8
+                and 0 <= row["max_divergence"] <= 2e-9
+                and row["max_wall_flux"] == 0
+                and row["viscous_dissipation"] > 0, "compatible restart lost the local balance")
+        for key in ("wall_force", "momentum_rate"):
+            require(len(row[key]) == 3 and all(map(math.isfinite, row[key])),
+                    f"missing or nonfinite {key} after restart")
+
+
+def compatible_restart(work, reader, writer):
+    mode = ["avwis.local_conservation=1", "avwis.pressure_sample_time=.04",
+            "avwis.verify_rollback=1"]
+    continuous = reader("continuous-compatible", mode)
+    check_compatible_report(continuous[0], projected=True)
+    zero_budget = "avwis.max_initial_projection_energy_loss=0"
+    reader("reject-initial-projection-over-budget", [*mode, zero_budget],
+           "compatible initial projection exceeded avwis.max_initial_projection_energy_loss")
+    reader("reject-compatible-with-global-constraint", [*mode, "avwis.energy_constraint=1"],
+           "avwis.local_conservation requires avwis.energy_constraint=0")
+    results = {}
+    for split in (4, 6):
+        path = work / f"compatible-checkpoint-{split}"
+        written, written_fields = writer(f"write-compatible-{split}", [
+            *mode, f"avwis.stop_after={split}", f"avwis.checkpoint_file={path}"])
+        check_compatible_report(written, projected=True)
+        require(written["status"] == "CHECKPOINTED" and written["pressure_sample_ready"] == (split == 6),
+                "compatible checkpoint missed its pending or ready pressure sample")
+        resumed = reader(f"restart-compatible-{split}", [
+            *mode, zero_budget, f"avwis.restart_file={path}"])
+        check_compatible_report(resumed[0], projected=False)
+        results[f"compatible_split_{split}"] = check_restart(continuous, resumed, split)
+        if split == 6:
+            loaded, loaded_fields = reader("compatible-load-without-advance", [
+                *mode, zero_budget, f"avwis.steps={split}", f"avwis.restart_file={path}"])
+            check_compatible_report(loaded, projected=False)
+            require(loaded["status"] == "COMPLETED" and loaded["initial_step"] == split
+                    and loaded["series"] == [] and loaded["pressure_sample_ready"]
+                    and loaded["pressure_sample_bracket"] == written["pressure_sample_bracket"]
+                    and all(np.array_equal(loaded_fields[key], written_fields[key]) for key in loaded_fields),
+                    "restoring compatible accepted state without advancing changed the fields")
+            reader("reject-compatible-as-legacy", [f"avwis.restart_file={path}"], "contract mismatch")
+
+    path = work / "legacy-checkpoint"
+    writer("write-legacy-for-rejection", ["avwis.stop_after=4", f"avwis.checkpoint_file={path}"])
+    reader("reject-legacy-as-compatible", [*mode, f"avwis.restart_file={path}"], "contract mismatch")
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--mpi-exec")
     parser.add_argument("--ranks", type=int, default=2)
+    parser.add_argument("--local-conservation", action="store_true",
+                        help="audit the compatible cell-authoritative checkpoint contract")
     parser.add_argument("--writer-exe", type=Path)
     parser.add_argument("--writer-mpi-exec")
     parser.add_argument("--writer-ranks", type=int, default=2)
@@ -98,6 +172,12 @@ def main():
         return run(work, name, (args.writer_exe or args.exe).resolve(),
                    args.writer_mpi_exec, args.writer_ranks,
                    ["avwis.max_grid_size=3", *controls], rejection)
+
+    if args.local_conservation:
+        results = compatible_restart(work, reader, writer)
+        (work / "audit.json").write_text(json.dumps({"status": "PASS", "relative_l2": results},
+                                                  indent=2, allow_nan=False) + "\n")
+        return
 
     results = {}
     continuous = reader("continuous-default")

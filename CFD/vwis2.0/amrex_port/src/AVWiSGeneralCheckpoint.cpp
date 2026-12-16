@@ -35,6 +35,7 @@ using amrex::ParallelDescriptor::IOProcessor;
 using amrex::ParallelDescriptor::IOProcessorNumber;
 constexpr char magic[] = "avwis-general-checkpoint-v1";
 constexpr char scheme[] = "general-crank-nicolson-full-midpoint-v1";
+constexpr char compatible_scheme[] = "compatible-cell-implicit-midpoint-v1";
 constexpr amrex::Array<char const*, 6> names{"Fx", "Fy", "Fz", "Ucat", "P", "P_sample"};
 constexpr amrex::Array<int, 6> components{1, 1, 1, 3, 1, 1};
 
@@ -135,7 +136,7 @@ std::string contract(GeneralCheckpointIdentity const& id)
 {
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<Real>::max_digits10)
-        << magic << '\n' << scheme;
+        << magic << '\n' << (id.local_conservation ? compatible_scheme : scheme);
     if (id.energy_constraint) out << "+midpoint-energy-v1";
     out << '\n' << MetricData::discretization_version << '\n'
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real)

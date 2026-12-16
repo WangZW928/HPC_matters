@@ -705,10 +705,16 @@ if (AVWIS_ENABLE_LEGACY_SNES_COMPARISON)
     endif()
 endif()
 
-set(general_advance_sources src/AVWiSGeneralAdvance.cpp src/AVWiSGeneralMomentum.cpp)
+set(general_advance_sources
+    src/AVWiSGeneralAdvance.cpp
+    src/AVWiSGeneralMomentum.cpp
+    src/AVWiSCompatibleAdvance.cpp)
 add_library(avwis_general_advance STATIC ${general_advance_sources})
 target_link_libraries(avwis_general_advance PUBLIC avwis_general_pressure_solve avwis_general_velocity_boundary)
 target_compile_features(avwis_general_advance PUBLIC cxx_std_17)
+if (Eigen3_FOUND AND NOT AMReX_CUDA)
+    target_link_libraries(avwis_general_advance PRIVATE Eigen3::Eigen)
+endif()
 
 set(general_flow_source src/AVWiSGeneralFlow.cpp)
 add_executable(avwis_general_flow ${general_flow_source})
@@ -1006,5 +1012,38 @@ if (BUILD_TESTING)
         set_source_files_properties(${nasa_bump_channel_source} PROPERTIES LANGUAGE CUDA)
         set_target_properties(avwis_nasa_bump_channel PROPERTIES
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+endif()
+
+if (BUILD_TESTING)
+    set(compatible_advance_test tests/curvilinear/CompatibleAdvanceContract.cpp)
+    add_executable(avwis_compatible_advance_contract ${compatible_advance_test})
+    target_link_libraries(avwis_compatible_advance_contract PRIVATE avwis_general_advance avwis_legacy_grid)
+    if (AMReX_CUDA)
+        set_source_files_properties(${compatible_advance_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_compatible_advance_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_compatible_advance_contract
+             COMMAND avwis_compatible_advance_contract test.checkerboard=1 test.rollback=1 test.ranks=1)
+    set_tests_properties(avwis_compatible_advance_contract PROPERTIES TIMEOUT 300)
+    if (AMReX_MPI)
+        add_test(NAME avwis_compatible_advance_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_compatible_advance_contract> ${MPIEXEC_POSTFLAGS}
+                         test.checkerboard=1 test.rollback=1 test.ranks=2)
+        set_tests_properties(avwis_compatible_advance_contract_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
+    endif()
+    if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+        add_test(NAME avwis_compatible_advance_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/compatible_advance_audit.py
+                         --exe $<TARGET_FILE:avwis_compatible_advance_contract>
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/compatible_advance_audit --space)
+        set_tests_properties(avwis_compatible_advance_audit PROPERTIES TIMEOUT 900)
+        add_test(NAME avwis_compatible_restart_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py
+                         --exe $<TARGET_FILE:avwis_general_flow>
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/compatible_restart_audit --local-conservation)
+        set_tests_properties(avwis_compatible_restart_audit PROPERTIES TIMEOUT 300)
     endif()
 endif()
