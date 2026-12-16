@@ -22,7 +22,7 @@ struct GeneralPressureBoundaryData {
     GeneralPressureTangentialStencil tangential = GeneralPressureTangentialStencil::SecondOrder;
 };
 
-enum class GeneralPressurePreconditioner { Diagonal, NormalLDLT, BoomerAMG };
+enum class GeneralPressurePreconditioner { Diagonal, NormalLDLT, BoomerAMG, GeometricMG };
 
 struct GeneralPressureSolveOptions {
     int max_iterations = 500;
@@ -81,6 +81,7 @@ void apply_general_pressure_boundary_operator(
  * NormalLDLT factors a symmetric seven-point normal approximation on one
  * MPI rank, requires Eigen at build time, and is limited to 100,000 cells.
  * BoomerAMG builds a distributed multigrid hierarchy when built with hypre.
+ * GeometricMG uses a distributed geometric hierarchy with device kernels.
  * An optional workspace retains the preconditioner across solves.
  * Starts from zero. The physical cell volume fixes the volume-weighted zero
  * gauge for systems without Dirichlet boundaries. Input fields remain read-only.

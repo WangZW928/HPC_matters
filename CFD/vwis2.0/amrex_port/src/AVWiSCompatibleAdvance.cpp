@@ -1,4 +1,5 @@
 #include "AVWiSCompatibleAdvance.H"
+#include "AVWiSGeneralPressureMG.H"
 
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
@@ -12,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -125,6 +127,236 @@ Areas face_arrays(FaceFields const& areas, MFIter const& mfi)
     return {areas[0].const_array(mfi), areas[1].const_array(mfi), areas[2].const_array(mfi)};
 }
 
+// A principal line of D V^{-1} D^T includes two neighbors in each direction.
+// It retains the cancellation between adjacent face traces that gives the
+// compatible Schur operator a second, near-checkerboard low-frequency branch.
+struct CompatiblePressureLine {
+    enum RowComponent {
+        Center=0, Low=3, High=6, InverseVolume=9, SchurDiagonal=10, RowComponents=11
+    };
+    enum FactorComponent { InversePivot=0, FirstLower=1, SecondLower=2, FactorComponents=3 };
+
+    int axis;
+    MultiFab factor, work;
+
+    CompatiblePressureLine(int direction, Geometry const& geometry,
+                           MultiFab const& inverse_volume, MultiFab const& diagonal,
+                           FaceFields const& area, Mesh mesh)
+        : axis(direction)
+    {
+        setup(geometry,inverse_volume,diagonal,area,mesh);
+    }
+
+    void setup(Geometry const& geometry, MultiFab const& inverse_volume,
+               MultiFab const& diagonal, FaceFields const& area, Mesh mesh)
+    {
+        int const direction = axis;
+        auto const domain = geometry.Domain();
+        auto const& cells = diagonal.boxArray();
+        auto boxes = cells;
+        auto ranks = diagonal.DistributionMap();
+        bool redistribute = false;
+        for (int b=0; b<cells.size(); ++b) {
+            if (cells[b].length(axis)!=domain.length(axis)) {
+                redistribute = true;
+                break;
+            }
+        }
+        if (redistribute) {
+            IntVect tile(8);
+            tile[axis] = domain.length(axis);
+            boxes = BoxArray(domain);
+            boxes.maxSize(tile);
+            // Preserve complete lines while providing a transverse tile for
+            // every rank when the number of distinct lines permits it.
+            while (boxes.size()<ParallelDescriptor::NProcs()) {
+                int split_axis = -1;
+                IntVect const lengths = min(tile,domain.length());
+                for (int d=0; d<3; ++d)
+                    if (d!=axis && lengths[d]>1 && (split_axis<0 || lengths[d]>lengths[split_axis]))
+                        split_axis = d;
+                if (split_axis<0) break;
+                tile[split_axis] = lengths[split_axis]/2;
+                boxes.maxSize(tile);
+            }
+            ranks = DistributionMapping(boxes);
+        }
+        factor.define(boxes,ranks,FactorComponents,0);
+        work.define(boxes,ranks,1,0);
+
+        // Pack the center, lower, and upper coefficients of D^T together
+        // with the inverse volume and exact pressure diagonal.
+        MultiFab cell_rows(cells,diagonal.DistributionMap(),RowComponents,0);
+        for (MFIter mfi(cell_rows,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const sf = face_arrays(area,mfi);
+            auto const iv = inverse_volume.const_array(mfi);
+            auto const diag = diagonal.const_array(mfi);
+            auto const dst = cell_rows.array(mfi);
+            ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                Index const cell{i,j,k};
+                auto const row = gradient_row(cell,mesh,sf);
+                for (int c=0; c<3; ++c) {
+                    dst(i,j,k,Center+c) = row.diagonal[c];
+                    dst(i,j,k,Low+c) = row.neighbor[2*direction][c];
+                    dst(i,j,k,High+c) = row.neighbor[2*direction+1][c];
+                }
+                dst(i,j,k,InverseVolume) = iv(i,j,k);
+                dst(i,j,k,SchurDiagonal) = diag(i,j,k);
+            });
+        }
+
+        MultiFab line_rows;
+        if (redistribute) {
+            line_rows.define(boxes,ranks,RowComponents,0);
+            line_rows.ParallelCopy(cell_rows);
+        }
+        int const lower = domain.smallEnd(axis), upper = domain.bigEnd(axis);
+        constexpr Real shift = 64*std::numeric_limits<Real>::epsilon();
+        for (MFIter mfi(factor); mfi.isValid(); ++mfi) {
+            auto const rows = redistribute ? line_rows.const_array(mfi) : cell_rows.const_array(mfi);
+            auto const out = factor.array(mfi);
+            auto starts = mfi.validbox();
+            starts.setBig(axis,lower);
+            ParallelFor(starts,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                Index cell{i,j,k};
+                Real previous_factor=0, first_entry=0, second_entry=0;
+                Real previous_pivot=1, second_previous_pivot=1;
+                for (int n=lower; n<=upper; ++n) {
+                    cell[direction] = n;
+                    Real const far = second_entry/second_previous_pivot;
+                    Real const near = (first_entry-second_entry*previous_factor)/previous_pivot;
+                    Real const diagonal_entry = (1+shift)*value(rows,cell,SchurDiagonal);
+                    Real const pivot = diagonal_entry-near*near*previous_pivot-far*far*second_previous_pivot;
+                    out(cell[0],cell[1],cell[2],InversePivot) =
+                        pivot>0 ? 1/pivot : std::numeric_limits<Real>::infinity();
+                    out(cell[0],cell[1],cell[2],FirstLower) = near;
+                    out(cell[0],cell[1],cell[2],SecondLower) = far;
+                    Real next_entry=0, next_second_entry=0;
+                    if (n<upper) {
+                        auto next = cell;
+                        ++next[direction];
+                        Real const inv_v = value(rows,cell,InverseVolume);
+                        Real const next_inv_v = value(rows,next,InverseVolume);
+                        for (int c=0; c<3; ++c) {
+                            Real const high = value(rows,cell,High+c);
+                            // The adjacent pair shares two velocity rows.
+                            next_entry += high*value(rows,cell,Center+c)*inv_v +
+                                          value(rows,next,Low+c)*value(rows,next,Center+c)*next_inv_v;
+                            // The pair two cells apart shares this velocity row.
+                            next_second_entry += high*value(rows,cell,Low+c)*inv_v;
+                        }
+                    }
+                    previous_factor = near;
+                    first_entry = next_entry;
+                    second_entry = next_second_entry;
+                    second_previous_pivot = previous_pivot;
+                    previous_pivot = pivot;
+                }
+            });
+        }
+        Gpu::streamSynchronize();
+    }
+
+    void add_correction(MultiFab& destination, MultiFab const& source)
+    {
+        work.ParallelCopy(source);
+        int const direction = axis;
+        for (MFIter mfi(work); mfi.isValid(); ++mfi) {
+            auto const x = work.array(mfi);
+            auto const f = factor.const_array(mfi);
+            auto starts = mfi.validbox();
+            int const lower = starts.smallEnd(axis), upper = starts.bigEnd(axis);
+            starts.setBig(axis,lower);
+            ParallelFor(starts,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                Index cell{i,j,k};
+                Real previous=0, second_previous=0;
+                for (int n=lower; n<=upper; ++n) {
+                    cell[direction] = n;
+                    Real& y = x(cell[0],cell[1],cell[2]);
+                    y -= value(f,cell,FirstLower)*previous+value(f,cell,SecondLower)*second_previous;
+                    second_previous = previous;
+                    previous = y;
+                }
+                Real next=0, second_next=0, next_factor=0, second_next_factor=0, next_far=0;
+                for (int n=upper; n>=lower; --n) {
+                    cell[direction] = n;
+                    Real& y = x(cell[0],cell[1],cell[2]);
+                    y = y*value(f,cell,InversePivot)-next_factor*next-second_next_factor*second_next;
+                    second_next = next;
+                    next = y;
+                    next_factor = value(f,cell,FirstLower);
+                    second_next_factor = next_far;
+                    next_far = value(f,cell,SecondLower);
+                }
+            });
+        }
+        destination.ParallelAdd(work);
+    }
+};
+
+struct CompatiblePressureMG {
+    GeneralPressureMG cycle;
+    std::vector<std::unique_ptr<CompatiblePressureLine>> lines;
+    Real ncells;
+    bool line_setup_valid = true;
+
+    CompatiblePressureMG(MultiFab const& weights, Geometry const& geometry,
+                         MultiFab const& inverse_volume, MultiFab const& diagonal,
+                         FaceFields const& area, Mesh mesh)
+        : cycle(weights,geometry,std::array<bool,6>{},true),
+          ncells(static_cast<Real>(geometry.Domain().numPts()))
+    {
+        setup_lines(weights,geometry,inverse_volume,diagonal,area,mesh);
+    }
+
+    void setup_lines(MultiFab const& weights, Geometry const& geometry,
+                     MultiFab const& inverse_volume, MultiFab const& diagonal,
+                     FaceFields const& area, Mesh mesh)
+    {
+        if (!cycle.ready() || geometry.isAllPeriodic()) return;
+
+        ReduceOps<ReduceOpMax,ReduceOpMax,ReduceOpMax> reduce;
+        ReduceData<Real,Real,Real> data(reduce);
+        using Tuple = typename decltype(data)::Type;
+        for (MFIter mfi(weights,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const w = weights.const_array(mfi);
+            reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
+                Real const x=w(i,j,k,0)+w(i,j,k,1);
+                Real const y=w(i,j,k,2)+w(i,j,k,3);
+                Real const z=w(i,j,k,4)+w(i,j,k,5);
+                Real const total=x+y+z;
+                return {x/total,y/total,z/total};
+            });
+        }
+        auto const maximum = data.value();
+        Real strength[]{amrex::get<0>(maximum),amrex::get<1>(maximum),amrex::get<2>(maximum)};
+        ParallelDescriptor::ReduceRealMax(strength,3);
+        for (int d=0; d<3; ++d) {
+            if (!geometry.isPeriodic(d) && strength[d]>Real(0.8)) {
+                auto line = std::make_unique<CompatiblePressureLine>(
+                    d,geometry,inverse_volume,diagonal,area,mesh);
+                if (!line->factor.is_finite(0,CompatiblePressureLine::FactorComponents,0)) {
+                    line_setup_valid = false;
+                    return;
+                }
+                lines.push_back(std::move(line));
+            }
+        }
+    }
+
+    bool ready() const { return cycle.ready() && line_setup_valid; }
+
+    bool apply(MultiFab& destination, MultiFab const& source)
+    {
+        if (!cycle.apply(destination,source)) return false;
+        // Each line adds the inverse of a positive principal block. Project
+        // their sum back onto the same constant-free space as the V-cycle.
+        for (auto& line : lines) line->add_correction(destination,source);
+        if (!lines.empty()) destination.plus(-destination.sum(0)/ncells,0,1,0);
+        return true;
+    }
+};
+
 Real max_component_norm(MultiFab const& field)
 {
     auto const norms = field.norm0(Vector<int>{0,1,2},0);
@@ -195,6 +427,7 @@ void validate(GeneralAdvanceState const& state, GeneralAdvanceGeometry const& gr
         throw std::invalid_argument("invalid compatible pressure or conservation controls");
     switch (options.pressure.preconditioner) {
     case GeneralPressurePreconditioner::Diagonal:
+    case GeneralPressurePreconditioner::GeometricMG:
         break;
     case GeneralPressurePreconditioner::NormalLDLT:
 #ifdef AVWIS_COMPATIBLE_LDLT
@@ -205,7 +438,7 @@ void validate(GeneralAdvanceState const& state, GeneralAdvanceGeometry const& gr
         throw std::invalid_argument("compatible normal_ldlt requires a CPU build with Eigen3");
 #endif
     default:
-        throw std::invalid_argument("compatible pressure supports diagonal or normal_ldlt");
+        throw std::invalid_argument("compatible pressure supports diagonal, normal_ldlt, or geometric_mg");
     }
 }
 
@@ -216,8 +449,8 @@ public:
     void divergence(MultiFab& velocity, MultiFab& result) const;
     void pressure_gradient(MultiFab& pressure);
     void schur(MultiFab& pressure, MultiFab& result);
-    GeneralPressureSolveResult solve(GeneralAdvanceOptions const& options);
-    void project(MultiFab& velocity, GeneralAdvanceOptions const& options,
+    GeneralPressureSolveResult solve(Geometry const& geometry, GeneralAdvanceOptions const& options);
+    void project(MultiFab& velocity, Geometry const& geometry, GeneralAdvanceOptions const& options,
                  GeneralAdvanceResult& result);
     void check_velocity(MultiFab& velocity, GeneralAdvanceResult& result);
     void publish_velocity(GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
@@ -236,8 +469,10 @@ public:
     Real ncells = 0;
 
     void prepare_diagonal();
+    std::unique_ptr<CompatiblePressureMG> prepare_geometric_mg(Geometry const& geometry) const;
 
 private:
+    std::unique_ptr<CompatiblePressureMG> geometric_mg;
     void precondition(MultiFab& destination, MultiFab const& source,
                       GeneralPressurePreconditioner kind);
 #ifdef AVWIS_COMPATIBLE_LDLT
@@ -436,6 +671,43 @@ void CompatibleStorage::schur(MultiFab& p, MultiFab& result)
     divergence(gradient,result);
 }
 
+std::unique_ptr<CompatiblePressureMG>
+CompatibleStorage::prepare_geometric_mg(Geometry const& geometry) const
+{
+    MultiFab weights(inverse_volume.boxArray(),inverse_volume.DistributionMap(),6,0,
+                     MFInfo().SetArena(The_Device_Arena()));
+    auto const stencil = mesh;
+    for (MFIter mfi(weights,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const inv_v = inverse_volume.const_array(mfi);
+        auto const sf = face_arrays(area,mfi);
+        auto const out = weights.array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            Index const cell{i,j,k};
+            for (int d=0; d<3; ++d) {
+                Real const a = stencil.left_weight[d], b = 1-a;
+                for (int side=0; side<2; ++side) {
+                    Index face = cell;
+                    face[d] += side;
+                    Real weight = 0;
+                    if (!stencil.wall(face,d)) {
+                        Index left = face;
+                        --left[d];
+                        auto const s = vector_at(sf[d],face);
+                        // Keep the face diagonal of the trace mass matrix.
+                        // Both adjacent cells evaluate it in the same orientation.
+                        weight = dot(s,s)*(a*a*value(inv_v,left)+b*b*value(inv_v,face));
+                    }
+                    out(i,j,k,2*d+side) = weight;
+                }
+            }
+        });
+    }
+    auto cycle = std::make_unique<CompatiblePressureMG>(
+        weights,geometry,inverse_volume,diagonal,area,mesh);
+    Gpu::streamSynchronize();
+    return cycle;
+}
+
 #ifdef AVWIS_COMPATIBLE_LDLT
 int CompatibleStorage::cell_number(Index const& i) const
 {
@@ -536,10 +808,13 @@ void CompatibleStorage::precondition(MultiFab& destination, MultiFab const& sour
     destination.plus(-destination.sum(0)/ncells,0,1,0);
 }
 
-GeneralPressureSolveResult CompatibleStorage::solve(GeneralAdvanceOptions const& options)
+GeneralPressureSolveResult CompatibleStorage::solve(Geometry const& geometry,
+                                                    GeneralAdvanceOptions const& options)
 {
     GeneralPressureSolveResult result;
     auto const kind = options.pressure.preconditioner;
+    bool const use_mg = kind == GeneralPressurePreconditioner::GeometricMG;
+    if (use_mg && !options.reuse_pressure_preconditioner) geometric_mg.reset();
     Real const rhs_norm = rhs.norm2();
     Real const threshold = std::max(options.pressure.absolute_tolerance,
                                     options.pressure.relative_tolerance*rhs_norm);
@@ -585,13 +860,39 @@ GeneralPressureSolveResult CompatibleStorage::solve(GeneralAdvanceOptions const&
     }
 #endif
 
+    std::unique_ptr<CompatiblePressureMG> transient_mg;
+    auto& cycle = options.reuse_pressure_preconditioner ? geometric_mg : transient_mg;
+    if (use_mg) {
+        if (cycle) {
+            result.preconditioner_reuses = 1;
+        } else {
+            auto const start = std::chrono::steady_clock::now();
+            auto candidate = prepare_geometric_mg(geometry);
+            if (!candidate->ready()) {
+                result.status = PressureStatus::Breakdown;
+                return result;
+            }
+            cycle = std::move(candidate);
+            result.preconditioner_builds = 1;
+            result.preconditioner_setup_seconds =
+                std::chrono::duration<Real>(std::chrono::steady_clock::now()-start).count();
+        }
+    }
+
     Real rho_old = 0;
     bool restart = true;
     for (int iter=0; iter<options.pressure.max_iterations; ++iter) {
         // Integrated residuals are orthogonal to constants. Remove the sum
         // from the Krylov direction only and test the original residual.
         residual.plus(-residual.sum(0)/ncells,0,1,0);
-        precondition(conditioned,residual,kind);
+        if (use_mg) {
+            if (!cycle->apply(conditioned,residual)) {
+                result.status = PressureStatus::Breakdown;
+                break;
+            }
+        } else {
+            precondition(conditioned,residual,kind);
+        }
         Real const rho = MultiFab::Dot(residual,0,conditioned,0,1,0);
         if (!std::isfinite(rho) || rho<=0) {
             result.status = PressureStatus::Breakdown;
@@ -629,11 +930,11 @@ GeneralPressureSolveResult CompatibleStorage::solve(GeneralAdvanceOptions const&
     return result;
 }
 
-void CompatibleStorage::project(MultiFab& velocity, GeneralAdvanceOptions const& options,
-                                GeneralAdvanceResult& result)
+void CompatibleStorage::project(MultiFab& velocity, Geometry const& geometry,
+                                GeneralAdvanceOptions const& options, GeneralAdvanceResult& result)
 {
     divergence(velocity,rhs);
-    auto pressure_solve = solve(options);
+    auto pressure_solve = solve(geometry,options);
     ++result.pressure_solves;
     pressure_solve.iterations += result.pressure.iterations;
     result.pressure = pressure_solve;
@@ -966,7 +1267,7 @@ GeneralAdvanceResult project_compatible_flow(
     }
     MultiFab::Copy(work.next_velocity,state.velocity,0,0,3,0);
     work.impulse.setVal(0,0,1,0);
-    work.project(work.next_velocity,options,result);
+    work.project(work.next_velocity,grid.geometry,options,result);
     if (result.status == AdvanceStatus::PressureFailure) return result;
     work.check_velocity(work.next_velocity,result);
     if (result.max_divergence > options.divergence_tolerance) {
@@ -1030,7 +1331,7 @@ GeneralAdvanceResult advance_compatible_flow(
         MultiFab::Copy(work.previous_iterate,work.next_velocity,0,0,3,0);
         form_midpoint();
         momentum_predictor(work,state.velocity,options.dt,options.viscosity,slip);
-        work.project(work.next_velocity,options,result);
+        work.project(work.next_velocity,grid.geometry,options,result);
         if (result.status == AdvanceStatus::PressureFailure) return result;
         MultiFab::Subtract(work.previous_iterate,work.next_velocity,0,0,3,0);
         result.fixed_point_error = max_component_norm(work.previous_iterate);

@@ -162,6 +162,8 @@ std::string read_solver_options(ParmParse const& input, GeneralAdvanceOptions& o
     input.query("pressure_preconditioner", preconditioner);
     if (preconditioner == "diagonal") {
         options.pressure.preconditioner = GeneralPressurePreconditioner::Diagonal;
+    } else if (preconditioner == "geometric_mg") {
+        options.pressure.preconditioner = GeneralPressurePreconditioner::GeometricMG;
 #ifdef AVWIS_HAVE_NORMAL_LDLT
     } else if (preconditioner == "normal_ldlt") {
         options.pressure.preconditioner = GeneralPressurePreconditioner::NormalLDLT;

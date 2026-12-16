@@ -1,5 +1,6 @@
 #include "AVWiSGeneralPressureSolve.H"
 #include "AVWiSMappedOperators.H"
+#include "AVWiSGeneralPressureMG.H"
 
 #ifdef AVWIS_HAVE_NORMAL_LDLT
 #include "AVWiSGeneralPressureNormalFactor.H"
@@ -269,7 +270,6 @@ std::array<bool,6> dirichlet_sides(amrex::Geometry const& geometry,
     return dirichlet;
 }
 
-#if defined(AVWIS_HAVE_NORMAL_LDLT) || defined(AVWIS_HAVE_BOOMERAMG)
 void fill_normal_weights(amrex::MultiFab& weights, Coefficients const& coefficients,
                          amrex::GpuArray<Real,3> const& inverse_h)
 {
@@ -289,8 +289,6 @@ void fill_normal_weights(amrex::MultiFab& weights, Coefficients const& coefficie
         });
     }
 }
-
-#endif
 
 #ifdef AVWIS_HAVE_NORMAL_LDLT
 class NormalPressurePreconditioner {
@@ -399,10 +397,16 @@ public:
             break;
         }
 #endif
+        case GeneralPressurePreconditioner::GeometricMG: {
+            amrex::MultiFab weights(cells_,distribution_,6,0);
+            fill_normal_weights(weights,coefficients,geometry.InvCellSizeArray());
+            geometric_ = std::make_unique<GeneralPressureMG>(weights,geometry,dirichlet_,singular);
+            ready_ = geometric_->ready();
+            break;
+        }
         default:
             throw std::logic_error("unavailable general pressure preconditioner");
         }
-        static_cast<void>(singular);
         if (ready_ && retain) {
             for (int d = 0; d < 3; ++d) {
                 snapshots_[d].define(coefficients[d]->boxArray(),distribution_,3,0);
@@ -461,6 +465,7 @@ public:
 #ifdef AVWIS_HAVE_BOOMERAMG
         if (boomer_) return boomer_->apply(dest,source);
 #endif
+        if (geometric_) return geometric_->apply(dest,source);
         amrex::MultiFab::Copy(dest,source,0,0,1,0);
         amrex::MultiFab::Multiply(dest,diagonal_,0,0,1,0);
         return true;
@@ -480,6 +485,7 @@ private:
 #ifdef AVWIS_HAVE_BOOMERAMG
     std::unique_ptr<GeneralPressureBoomerAMG> boomer_;
 #endif
+    std::unique_ptr<GeneralPressureMG> geometric_;
     bool ready_ = true;
 };
 
@@ -539,6 +545,7 @@ GeneralPressureSolveResult solve_general_pressure(
 
     switch (options.preconditioner) {
     case GeneralPressurePreconditioner::Diagonal:
+    case GeneralPressurePreconditioner::GeometricMG:
         break;
     case GeneralPressurePreconditioner::NormalLDLT:
 #ifdef AVWIS_HAVE_NORMAL_LDLT

@@ -189,6 +189,13 @@ Real run(int n, bool periodic, bool exercise_flux,
     amrex::MultiFab::Copy(metric[0],metric_before,0,0,3,0);
     check_workspace(geometry,1,0);
 
+    if (preconditioner == GeneralPressurePreconditioner::GeometricMG) {
+        metric[0].mult(1.25,0,1,0);
+        check_workspace(geometry,1,0);
+        amrex::MultiFab::Copy(metric[0],metric_before,0,0,3,0);
+        check_workspace(geometry,1,0);
+    }
+
     amrex::RealBox larger({0,0,0},{2,1,1});
     amrex::Geometry const stretched(domain,&larger,0,periods.data());
     check_workspace(stretched,1,0);
@@ -234,6 +241,15 @@ Real run(int n, bool periodic, bool exercise_flux,
     auto fail = solve_general_pressure(rhs,volume,coefficients,geometry,boundary,{0,1e-10,0,preconditioner},p);
     check(fail.status == GeneralPressureSolveResult::Status::IterationLimit &&
           p.min(0,2) == 7 && p.max(0,2) == 7,"failed solve changed destination");
+    if (preconditioner == GeneralPressurePreconditioner::GeometricMG) {
+        fail = solve_general_pressure(rhs,volume,coefficients,geometry,boundary,
+                                      {1,1e-14,0,preconditioner},p,&pressure_workspace);
+        check(fail.status == GeneralPressureSolveResult::Status::IterationLimit &&
+              fail.iterations == 1 && fail.preconditioner_reuses == 1 &&
+              p.min(0,2) == 7 && p.max(0,2) == 7,
+              "pressure solve must roll back after an incomplete multigrid-preconditioned iteration");
+        check_workspace(geometry,0,1);
+    }
 
     // Change the low-x boundary to Neumann and derive the discrete projection
     // from a known pressure correction and a target with a prescribed z flow.
@@ -298,11 +314,13 @@ int main(int argc, char** argv)
         amrex::ParmParse pp("avwis");
         std::string name = "diagonal";
         pp.query("pressure_preconditioner",name);
-        check(name == "diagonal" || name == "normal_ldlt" || name == "boomer_amg",
+        check(name == "diagonal" || name == "normal_ldlt" || name == "boomer_amg" ||
+              name == "geometric_mg",
               "unknown pressure preconditioner");
         auto preconditioner = GeneralPressurePreconditioner::Diagonal;
         if (name == "normal_ldlt") preconditioner = GeneralPressurePreconditioner::NormalLDLT;
         if (name == "boomer_amg") preconditioner = GeneralPressurePreconditioner::BoomerAMG;
+        if (name == "geometric_mg") preconditioner = GeneralPressurePreconditioner::GeometricMG;
         Real const periodic = run(12,true,false,preconditioner);
         check(periodic < 0.05,"periodic pressure manufactured solution");
         Real const coarse = run(8,false,true,preconditioner);

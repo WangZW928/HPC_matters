@@ -391,6 +391,16 @@ void check_result(GeneralAdvanceResult const& result, std::string const& context
     }
 }
 
+void check_projection_setup(GeneralAdvanceResult const& result, GeneralAdvanceOptions const& options,
+                            bool previously_projected)
+{
+    if (options.pressure.preconditioner != GeneralPressurePreconditioner::GeometricMG) return;
+    const bool reuse=previously_projected && options.reuse_pressure_preconditioner;
+    require(result.pressure.iterations>0 && result.pressure_preconditioner_builds==int(!reuse) &&
+            result.pressure_preconditioner_reuses==int(reuse),
+            "projection did not use the expected geometric multigrid setup");
+}
+
 Real checkerboard_recovery(GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
                            GeneralVelocityBoundaryData const& boundary, Stencil const& stencil,
                            GeneralAdvanceOptions const& options, CompatibleAdvanceWorkspace& workspace)
@@ -431,8 +441,9 @@ Real checkerboard_recovery(GeneralAdvanceState& state, GeneralAdvanceGeometry co
         Real input=0;
         for (int m=0; m<3; ++m) input=std::max(input,state.velocity.norm0(m));
         require(input>.1,"checkerboard pressure gradient test is degenerate");
-        check_result(project_compatible_flow(state,grid,boundary,options,workspace),
-                     "checkerboard "+std::to_string(mask)+" projection");
+        const auto result=project_compatible_flow(state,grid,boundary,options,workspace);
+        check_result(result,"checkerboard "+std::to_string(mask)+" projection");
+        check_projection_setup(result,options,mask>1);
         for (int m=0; m<3; ++m) maximum_error=std::max(maximum_error,state.velocity.norm0(m)/input);
         require(maximum_error<5.e-9 && state.step==0 && state.time==0 && state.pressure_time==0
                 && state.pressure.min(0,2)==8 && state.pressure.max(0,2)==8,
@@ -500,7 +511,8 @@ void check_rollback(GeneralAdvanceState& state, GeneralAdvanceGeometry const& gr
     // A distinct pressure failure must also preserve the fully published
     // state. Keep the reusable workspace for the following successful step.
     limited=options;
-    limited.pressure.preconditioner=GeneralPressurePreconditioner::Diagonal;
+    if (options.pressure.preconditioner!=GeneralPressurePreconditioner::GeometricMG)
+        limited.pressure.preconditioner=GeneralPressurePreconditioner::Diagonal;
     limited.pressure.max_iterations=1;
     const auto pressure_failed=advance_compatible_flow(state,grid,boundary,limited,workspace);
     require(!pressure_failed.converged && pressure_failed.status==GeneralAdvanceResult::Status::PressureFailure,
@@ -636,7 +648,9 @@ void audit(CoordinateMapping const& mapping, IntVect counts, bool nasa,
 
     const Real unprojected_energy=initial_energy(velocity,volume);
     MultiFab::Copy(last,velocity,0,0,3,0);
-    check_result(project_compatible_flow(state,grid,boundary,options,workspace),"initial vortex projection");
+    const auto projection=project_compatible_flow(state,grid,boundary,options,workspace);
+    check_result(projection,"initial vortex projection");
+    check_projection_setup(projection,options,checkerboard);
     require(state.step==0 && state.time==0 && state.pressure_time==0 &&
             pressure.min(0,2)==8 && pressure.max(0,2)==8,
             "initial projection modified pressure or time metadata");
@@ -684,6 +698,7 @@ void audit(CoordinateMapping const& mapping, IntVect counts, bool nasa,
     Real max_kinetic=0, maximum_wall_force=0, maximum_gauge=0, maximum_pressure=0;
     Real max_convective=0, max_pressure_work=0, max_viscous=0;
     int max_iterations=0, max_pressure_iterations=0;
+    int step_pressure_builds=0, step_pressure_reuses=0;
 
     for (int step=1; step<=steps; ++step) {
         MultiFab::Copy(last,velocity,0,0,3,0);
@@ -696,6 +711,17 @@ void audit(CoordinateMapping const& mapping, IntVect counts, bool nasa,
                 "endpoint or pressure midpoint timestamp");
         max_iterations=std::max(max_iterations,result.iterations);
         max_pressure_iterations=std::max(max_pressure_iterations,result.pressure.iterations);
+        step_pressure_builds+=result.pressure_preconditioner_builds;
+        step_pressure_reuses+=result.pressure_preconditioner_reuses;
+        if (options.pressure.preconditioner==GeneralPressurePreconditioner::GeometricMG) {
+            if (options.reuse_pressure_preconditioner) {
+                require(result.pressure_preconditioner_builds==0 && result.pressure_preconditioner_reuses>0,
+                        "midpoint advance did not reuse geometric multigrid");
+            } else {
+                require(result.pressure_preconditioner_builds>0 && result.pressure_preconditioner_reuses==0,
+                        "midpoint advance did not rebuild geometric multigrid");
+            }
+        }
         audit_mass();
         MultiFab::LinComb(midpoint,.5,last,0,.5,velocity,0,0,3,0);
         midpoint.FillBoundary(geometry.periodicity());
@@ -759,6 +785,10 @@ void audit(CoordinateMapping const& mapping, IntVect counts, bool nasa,
          << ",\"max_pressure\":" << maximum_pressure << ",\"velocity_change\":" << velocity_change
          << ",\"max_nonlinear_iterations\":" << max_iterations
          << ",\"max_pressure_iterations\":" << max_pressure_iterations
+         << ",\"projection_pressure_preconditioner_builds\":" << projection.pressure_preconditioner_builds
+         << ",\"projection_pressure_preconditioner_reuses\":" << projection.pressure_preconditioner_reuses
+         << ",\"step_pressure_preconditioner_builds\":" << step_pressure_builds
+         << ",\"step_pressure_preconditioner_reuses\":" << step_pressure_reuses
          << ",\"max_kinetic_residual\":" << max_kinetic
          << ",\"max_convective_face_work\":" << max_convective
          << ",\"max_pressure_face_work\":" << max_pressure_work
@@ -821,6 +851,7 @@ void run()
     pp.query("checkerboard",checkerboard);
     pp.query("rollback",rollback);
     pp.query("pressure_method",pressure_method);
+    pp.query("reuse_pressure_preconditioner",options.reuse_pressure_preconditioner);
     pp.query("nasa_grid",nasa_grid);
     pp.query("topology",topology);
     pp.query("fields",field_path);
@@ -828,9 +859,12 @@ void run()
     require(n>=4 && steps>=2 && max_grid>=2 && options.dt>0 && options.viscosity>=0 &&
             (field_path.empty() || steps%2==0),"invalid compatible advance fixture controls");
     require(wall=="periodic" || wall=="slip" || wall=="no_slip","unknown fixture wall");
-    require(pressure_method=="diagonal" || pressure_method=="normal-ldlt","unknown pressure method");
     if (pressure_method=="normal-ldlt") {
         options.pressure.preconditioner=GeneralPressurePreconditioner::NormalLDLT;
+    } else if (pressure_method=="geometric-mg" || pressure_method=="geometric_mg") {
+        options.pressure.preconditioner=GeneralPressurePreconditioner::GeometricMG;
+    } else {
+        require(pressure_method=="diagonal","unknown pressure method");
     }
     if (!nasa_grid.empty()) {
         require(wall=="slip" && !topology.empty(),"NASA fixture requires stationary slip and Plot3D topology");

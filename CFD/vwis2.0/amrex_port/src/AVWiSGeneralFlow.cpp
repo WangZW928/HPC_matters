@@ -405,9 +405,11 @@ void run()
 #else
         throw std::invalid_argument("avwis.pressure_preconditioner=boomer_amg requires a hypre build");
 #endif
+    } else if (pressure_preconditioner == "geometric_mg") {
+        options.pressure.preconditioner = GeneralPressurePreconditioner::GeometricMG;
     } else {
         require(pressure_preconditioner == "diagonal",
-                "avwis.pressure_preconditioner must be diagonal, normal_ldlt or boomer_amg");
+                "avwis.pressure_preconditioner must be diagonal, normal_ldlt, boomer_amg or geometric_mg");
     }
     pp.query("max_grid_size",max_grid_size);
     pp.queryarr("n_cell",n);

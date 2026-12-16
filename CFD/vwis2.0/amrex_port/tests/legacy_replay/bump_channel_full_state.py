@@ -20,6 +20,7 @@ INFLOW = 5.0
 KINEMATIC_ROUNDOFF = 64 * np.finfo(np.float64).eps
 NASA_SHAPES = ((5, 45, 21), (9, 89, 41))
 FULL_NASA = "full-nasa"
+PRESSURE_PRECONDITIONERS = ("diagonal", "normal_ldlt", "boomer_amg", "geometric_mg")
 DERIVED_COARSE = "derived-coarse-sensitivity"
 LIMITS = {
     "section_flux": 1e-8, "inlet_face_flux": 1e-12, "divergence": 1e-9,
@@ -162,6 +163,8 @@ def run(args):
         key, separator, value = item.partition("=")
         require(separator and key in solver_options and value and key not in controls,
                 f"invalid or duplicate --solver-arg {item!r}")
+        if key == "pressure_preconditioner":
+            require(value in PRESSURE_PRECONDITIONERS, f"unknown pressure preconditioner {value!r}")
         controls[key] = value
     launcher = [args.mpi_launcher, "-n", str(args.mpi_ranks)] if args.mpi_ranks > 1 else []
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -182,7 +185,8 @@ def run(args):
                     "solver report did not enable requested discrete work")
             if "pressure_preconditioner" in controls:
                 selected = completed["solver_options"]["pressure_preconditioner"]
-                require(selected == controls["pressure_preconditioner"],
+                require(selected == controls["pressure_preconditioner"] and
+                        completed["pressure_preconditioner"] == selected,
                         "solver report disagrees with the requested pressure preconditioner")
         report.hardlink_to(pending)
 
@@ -298,7 +302,7 @@ def read_report(inputs, path):
                 for name in ("max_iterations", "pressure_max_iterations")),
             f"{path}: missing or invalid solver tolerances or iteration limits")
     preconditioner = options["pressure_preconditioner"]
-    require(preconditioner in ("diagonal", "normal_ldlt", "boomer_amg") and
+    require(preconditioner in PRESSURE_PRECONDITIONERS and
             report.get("pressure_preconditioner", preconditioner) == preconditioner,
             f"{path}: inconsistent pressure preconditioner metadata")
     run_path = path.with_suffix(path.suffix + ".run.json")

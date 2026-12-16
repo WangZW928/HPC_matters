@@ -134,6 +134,10 @@ GeneralPressureSolveOptions recovery_options(std::string const& method)
     GeneralPressureSolveOptions options{recovery_iterations, recovery_relative_tolerance,
                                         recovery_absolute_tolerance};
     if (method == "diagonal") return options;
+    if (method == "geometric-mg") {
+        options.preconditioner = GeneralPressurePreconditioner::GeometricMG;
+        return options;
+    }
     if (method == "normal-ldlt") {
 #ifdef AVWIS_HAVE_NORMAL_LDLT
         options.preconditioner = GeneralPressurePreconditioner::NormalLDLT;

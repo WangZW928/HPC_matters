@@ -75,11 +75,14 @@ GeneralAdvanceResult check_compatible_flow(
  * layout, at least three cells in each direction, and a closed metric.
  * Legacy face coefficients are unused. Leave vwis_face_metrics null. If output
  * velocity has halos, supply face metric halos as for the general wall fill.
- * Diagonal pressure PCG is available on all backends. NormalLDLT supplies an
- * optional cached compatible Schur factor on an Eigen CPU build (one rank and
- * at most 100,000 cells). BoomerAMG and the scalar energy constraint are
- * unsupported. The result counts pressure iterations across the whole step
- * and retains the final pressure solve's true integrated residual norm.
+ * Pressure PCG supports diagonal and geometric multigrid on all backends.
+ * GeometricMG combines a symmetric seven-point approximation with compatible
+ * Schur line corrections on strongly coupled nonperiodic axes. NormalLDLT
+ * supplies a compatible Schur factor on an Eigen CPU build (one rank and at
+ * most 100,000 cells). The workspace can retain
+ * either setup across solves. BoomerAMG and the scalar energy constraint
+ * are unsupported. The result counts pressure iterations across the whole
+ * step and retains the final pressure solve's true integrated residual norm.
  */
 GeneralAdvanceResult advance_compatible_flow(
     GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,

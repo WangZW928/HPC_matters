@@ -98,7 +98,10 @@ def audit(exe, source, work, launcher, pressure_recovery=None, compare_diagonal=
     if data["nodes"] != list(shape) or data["blocks"] != 3:
         raise AssertionError(data)
     if pressure_recovery:
-        data["pressure_recovery"] = report(run.stdout, "NASA_PRESSURE")
+        recovery = report(run.stdout, "NASA_PRESSURE")
+        if recovery["method"] != pressure_recovery:
+            raise AssertionError("NASA report disagrees with the requested pressure recovery method")
+        data["pressure_recovery"] = recovery
     if compare_diagonal:
         data["pressure_baseline"] = report(run.stdout, "NASA_PRESSURE_BASELINE")
     if steps:
@@ -126,7 +129,7 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--grid", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--pressure-recovery", choices=("normal-ldlt", "boomer-amg", "diagonal"))
+    parser.add_argument("--pressure-recovery", choices=("normal-ldlt", "boomer-amg", "geometric-mg", "diagonal"))
     parser.add_argument("--compare-diagonal", action="store_true")
     parser.add_argument("--unsteady", action="store_true", help="Run the default three-step audit")
     parser.add_argument("--unsteady-steps", type=int, help="Number of time steps in the unsteady audit")
@@ -137,7 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--unsteady-viscosity", type=float, default=1e-9)
     parser.add_argument("--launcher", nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args()
-    if args.compare_diagonal and args.pressure_recovery not in ("normal-ldlt", "boomer-amg"):
+    if args.compare_diagonal and args.pressure_recovery not in ("normal-ldlt", "boomer-amg", "geometric-mg"):
         parser.error("--compare-diagonal requires an accelerated --pressure-recovery method")
     if (args.unsteady or args.unsteady_steps is not None) and not args.pressure_recovery:
         parser.error("the unsteady audit requires a --pressure-recovery method")

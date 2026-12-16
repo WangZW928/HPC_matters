@@ -569,7 +569,8 @@ if (BUILD_TESTING)
     endif()
 endif()
 
-add_library(avwis_general_pressure_solve STATIC src/AVWiSGeneralPressureSolve.cpp)
+add_library(avwis_general_pressure_solve STATIC
+    src/AVWiSGeneralPressureSolve.cpp src/AVWiSGeneralPressureMG.cpp)
 target_link_libraries(avwis_general_pressure_solve PUBLIC avwis_general_pressure_operator)
 target_compile_features(avwis_general_pressure_solve PUBLIC cxx_std_17)
 find_package(Eigen3 3.3 QUIET CONFIG)
@@ -579,7 +580,8 @@ if (Eigen3_FOUND)
     target_compile_definitions(avwis_general_pressure_solve PUBLIC AVWIS_HAVE_NORMAL_LDLT)
 endif()
 if (AMReX_CUDA)
-    set_source_files_properties(src/AVWiSGeneralPressureSolve.cpp PROPERTIES LANGUAGE CUDA)
+    set_source_files_properties(src/AVWiSGeneralPressureSolve.cpp src/AVWiSGeneralPressureMG.cpp
+                                PROPERTIES LANGUAGE CUDA)
     set_target_properties(avwis_general_pressure_solve PROPERTIES
         CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 endif()
@@ -593,6 +595,21 @@ if (BUILD_TESTING)
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
     endif()
     add_test(NAME avwis_general_pressure_solve_contract COMMAND avwis_general_pressure_solve_contract)
+    add_test(NAME avwis_general_pressure_solve_geometric_mg_contract
+             COMMAND avwis_general_pressure_solve_contract avwis.pressure_preconditioner=geometric_mg)
+    set_tests_properties(avwis_general_pressure_solve_geometric_mg_contract PROPERTIES TIMEOUT 180)
+
+    set(general_pressure_mg_test tests/curvilinear/GeneralPressureMGContract.cpp)
+    add_executable(avwis_general_pressure_geometric_mg_contract ${general_pressure_mg_test})
+    target_link_libraries(avwis_general_pressure_geometric_mg_contract PRIVATE avwis_general_pressure_solve avwis_metric)
+    if (AMReX_CUDA)
+        set_source_files_properties(${general_pressure_mg_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_general_pressure_geometric_mg_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_general_pressure_geometric_mg_contract
+             COMMAND avwis_general_pressure_geometric_mg_contract)
+    set_tests_properties(avwis_general_pressure_geometric_mg_contract PROPERTIES TIMEOUT 180)
     if (Eigen3_FOUND)
         add_test(NAME avwis_general_pressure_solve_normal_ldlt_contract
                  COMMAND avwis_general_pressure_solve_contract avwis.pressure_preconditioner=normal_ldlt)
@@ -603,6 +620,23 @@ if (BUILD_TESTING)
         add_test(NAME avwis_general_pressure_solve_contract_mpi
                  COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
                      $<TARGET_FILE:avwis_general_pressure_solve_contract> ${MPIEXEC_POSTFLAGS})
+        add_test(NAME avwis_general_pressure_solve_geometric_mg_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_pressure_solve_contract> ${MPIEXEC_POSTFLAGS}
+                     avwis.pressure_preconditioner=geometric_mg)
+        set_tests_properties(avwis_general_pressure_solve_geometric_mg_contract_mpi PROPERTIES
+            PROCESSORS 2 TIMEOUT 180)
+        add_test(NAME avwis_general_pressure_geometric_mg_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_pressure_geometric_mg_contract> ${MPIEXEC_POSTFLAGS}
+                     expected_ranks=2)
+        set_tests_properties(avwis_general_pressure_geometric_mg_mpi PROPERTIES PROCESSORS 2 TIMEOUT 180)
+        add_test(NAME avwis_general_pressure_geometric_mg_mpi_empty_rank
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_general_pressure_geometric_mg_contract> ${MPIEXEC_POSTFLAGS}
+                     expected_ranks=4 empty_rank=1)
+        set_tests_properties(avwis_general_pressure_geometric_mg_mpi_empty_rank PROPERTIES
+            PROCESSORS 4 TIMEOUT 180)
         if (Eigen3_FOUND)
             add_test(NAME avwis_general_pressure_solve_normal_ldlt_contract_mpi
                      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
@@ -874,6 +908,11 @@ if (BUILD_TESTING)
              COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py"
                  --exe $<TARGET_FILE:avwis_general_flow> --work "${CMAKE_CURRENT_BINARY_DIR}/general_restart_audit")
     set_tests_properties(avwis_general_restart_audit PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_general_flow_geometric_mg
+             COMMAND avwis_general_flow avwis.steps=2 avwis.pressure_preconditioner=geometric_mg
+                     avwis.verify_rollback=1
+                     avwis.report_file=${CMAKE_CURRENT_BINARY_DIR}/general_flow_geometric_mg.json)
+    set_tests_properties(avwis_general_flow_geometric_mg PROPERTIES TIMEOUT 180)
     if (AMReX_MPI)
         add_test(NAME avwis_general_restart_audit_mpi
                  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py"
@@ -938,6 +977,9 @@ if (BUILD_TESTING)
     endif()
     add_test(NAME avwis_warped_taylor_green COMMAND avwis_warped_taylor_green)
     set_tests_properties(avwis_warped_taylor_green PROPERTIES TIMEOUT 180)
+    add_test(NAME avwis_warped_taylor_green_geometric_mg
+             COMMAND avwis_warped_taylor_green preconditioner=geometric_mg)
+    set_tests_properties(avwis_warped_taylor_green_geometric_mg PROPERTIES TIMEOUT 180)
     if (AMReX_MPI)
         add_test(NAME avwis_warped_taylor_green_mpi
                  COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
@@ -1042,6 +1084,12 @@ if (BUILD_TESTING)
              COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 vwis_stencil=1
                      dt=0.0002 viscosity=0.01 steps=3 box_size=3
                      report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_compact.json)
+    add_test(NAME avwis_nasa_bump_channel_geometric_mg
+             COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 vwis_stencil=1
+                     vwis_incremental=1 pressure_preconditioner=geometric_mg
+                     dt=0.0002 viscosity=0.01 steps=3 box_size=3
+                     report=${CMAKE_CURRENT_BINARY_DIR}/nasa_bump_channel_geometric_mg.json)
+    set_tests_properties(avwis_nasa_bump_channel_geometric_mg PROPERTIES TIMEOUT 180)
     foreach(incremental IN ITEMS 0 1)
         add_test(NAME avwis_nasa_bump_channel_work_${incremental}
                  COMMAND avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 vwis_stencil=1
@@ -1079,12 +1127,25 @@ if (BUILD_TESTING)
     add_test(NAME avwis_compatible_advance_contract
              COMMAND avwis_compatible_advance_contract test.checkerboard=1 test.rollback=1 test.ranks=1)
     set_tests_properties(avwis_compatible_advance_contract PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_compatible_advance_geometric_mg
+             COMMAND avwis_compatible_advance_contract test.pressure_method=geometric_mg
+                     test.checkerboard=1 test.rollback=1 test.ranks=1)
+    add_test(NAME avwis_compatible_advance_geometric_mg_rebuild
+             COMMAND avwis_compatible_advance_contract test.pressure_method=geometric_mg
+                     test.reuse_pressure_preconditioner=0 test.n=6 test.steps=3 test.ranks=1)
+    set_tests_properties(avwis_compatible_advance_geometric_mg avwis_compatible_advance_geometric_mg_rebuild
+                         PROPERTIES TIMEOUT 300)
     if (AMReX_MPI)
         add_test(NAME avwis_compatible_advance_contract_mpi
                  COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
                          $<TARGET_FILE:avwis_compatible_advance_contract> ${MPIEXEC_POSTFLAGS}
                          test.checkerboard=1 test.rollback=1 test.ranks=2)
         set_tests_properties(avwis_compatible_advance_contract_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
+        add_test(NAME avwis_compatible_advance_geometric_mg_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                         $<TARGET_FILE:avwis_compatible_advance_contract> ${MPIEXEC_POSTFLAGS}
+                         test.pressure_method=geometric_mg test.checkerboard=1 test.rollback=1 test.ranks=2)
+        set_tests_properties(avwis_compatible_advance_geometric_mg_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
     endif()
     if (NOT AMReX_MPI AND NOT AMReX_CUDA)
         add_test(NAME avwis_compatible_advance_audit

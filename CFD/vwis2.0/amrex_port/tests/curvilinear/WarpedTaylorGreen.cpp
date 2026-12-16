@@ -203,6 +203,8 @@ FlowErrors run_flow(int n, std::string const& preconditioner)
 #else
         throw std::runtime_error("Taylor–Green normal_ldlt requires a build with the factorization enabled");
 #endif
+    } else if (preconditioner == "geometric_mg") {
+        options.pressure.preconditioner = GeneralPressurePreconditioner::GeometricMG;
     } else if (preconditioner != "diagonal") {
         throw std::runtime_error("Unknown Taylor–Green pressure preconditioner: " + preconditioner);
     }

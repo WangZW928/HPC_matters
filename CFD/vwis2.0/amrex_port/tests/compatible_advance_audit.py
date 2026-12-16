@@ -261,7 +261,7 @@ def main():
     parser.add_argument("--nasa-grid", action="append", default=[], type=Path,
                         help="one or both official single-block bump3dgrid.p3dfmt files")
     parser.add_argument("--steps", type=int, default=1000, help="number of steps on each NASA grid")
-    parser.add_argument("--pressure-method", choices=("diagonal", "normal-ldlt"))
+    parser.add_argument("--pressure-method", choices=("diagonal", "normal-ldlt", "geometric-mg"))
     args = parser.parse_args()
     require(not (args.short and args.space), "--short excludes --space")
     require(args.max_grid >= 2 and args.steps >= 2 and args.ranks >= 1 and args.timeout > 0,

@@ -1263,7 +1263,7 @@ ctest --test-dir build/c3-20261011-cpu -R '^avwis_m2_pressure_increment$' --outp
 
 强拉伸网格可在 Eigen3 构建中指定 `avwis.pressure_preconditioner=normal_ldlt`。支持最多 100000 个单元，稀疏分解和三角求解在一个主机进程上执行。默认仍为 `diagonal`。扭曲周期涡、NASA 三块网格非零压力恢复与无外力局部涡的复跑命令见[编译与运行](../_Docs/04_编译与运行.md)。
 
-生产驱动跨 Picard 迭代和时间步复用压力工作区。CPU MPI 可用 `-DAVWIS_ENABLE_BOOMERAMG=ON` 构建并选择 `avwis.pressure_preconditioner=boomer_amg`。NASA 长程测试支持 `--unsteady-steps`、`--unsteady-dt` 和 `--unsteady-preconditioner-rebuild`。详见[复跑说明](../_Docs/04_编译与运行.md)。
+生产驱动跨 Picard 迭代和时间步复用压力工作区。`avwis.pressure_preconditioner=geometric_mg` 在 CPU、MPI、CUDA 和 MPI+CUDA 上启用分布式几何多重网格，无需 Eigen 或 HYPRE。完整通道程序用 `pressure_preconditioner=geometric_mg`。多块及封闭域审计脚本分别传 `--pressure-recovery geometric-mg` 和 `--pressure-method geometric-mg`。见[构建与核验](../_Docs/04_编译与运行.md#分布式几何多重网格)。CPU MPI 可用 `-DAVWIS_ENABLE_BOOMERAMG=ON` 构建并选择 `avwis.pressure_preconditioner=boomer_amg`。NASA 长程测试支持 `--unsteady-steps`、`--unsteady-dt` 和 `--unsteady-preconditioner-rebuild`。详见[复跑说明](../_Docs/04_编译与运行.md)。
 
 [入口出口通道](tests/legacy_replay/README.md)使用 NASA 凸起网格。原 VWiS 投影在配对工况发散，测试同时保存原投影和修正 J 向度量后的独立结果，配对面度量后末步压降相对差为 0.0468%。详见[物理量对照](../_Docs/04_编译与运行.md)。
 
