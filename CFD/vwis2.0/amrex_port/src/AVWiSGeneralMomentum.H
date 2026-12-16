@@ -1,7 +1,7 @@
 #ifndef AVWIS_GENERAL_MOMENTUM_H
 #define AVWIS_GENERAL_MOMENTUM_H
 
-#include "AVWiSGeneralVelocityBoundary.H"
+#include "AVWiSLES.H"
 
 struct VWiSFaceMetrics;
 
@@ -38,6 +38,9 @@ amrex::Real general_viscous_dissipation(
 // VWiS metrics select the original two-point traction and the transfer of
 // integrated cell forces with the face dual-volume Jacobian. Optional native
 // boundary data hold the inlet Cartesian ghost value across the predictor.
+// An enabled LES workspace is frozen by the old-state call with
+// evaluate_les_at_old_state=true. All trial evaluations consume the same
+// eddy viscosity and recompute the face gradient from the trial velocity.
 void compute_general_momentum(
     amrex::Array<amrex::MultiFab const*,3> const& flux,
     amrex::Array<amrex::MultiFab const*,3> const& face_area,
@@ -48,6 +51,7 @@ void compute_general_momentum(
     amrex::Array<amrex::MultiFab*,3> const& rate,
     GeneralMomentumWorkspace* workspace = nullptr,
     VWiSFaceMetrics const* vwis_face_metrics = nullptr,
-    VWiSMomentumBoundaryData const* vwis_boundary = nullptr);
+    VWiSMomentumBoundaryData const* vwis_boundary = nullptr,
+    LESWorkspace* les = nullptr, bool evaluate_les_at_old_state = false);
 
 #endif

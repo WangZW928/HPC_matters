@@ -332,3 +332,135 @@ Repeat with `scheme=vwis_bdf2` and with the second step size, selecting
 the corresponding archive and a new output directory each time. Expected
 positive snapshots are steps 1, 4, 8, 12, 16, 20 and 21. The field at zero
 is the seed. All 21 advances have scalar comparisons.
+
+### Native LES and SGS traction replay
+
+Use the complete 45 × 21 type-4 NASA channel with its five span nodes.
+The LES replay uses native `-use_les true -les 1` or `-use_les true -les 2`
+with boundary codes `7 7 1 1 5 4`. Keep the retained native CN and BDF2
+builds from the time replay above. The LES observer rebuilds only the
+affected translation units in a fresh directory and keeps the exact
+patch, input and executable hashes, compiler commands, native solver
+log, and PETSc stage files. The original checkout stays read-only.
+
+~~~bash
+source /data/avwis-env/p6/petsc/activate.sh
+r=tests/legacy_replay
+python3 -B "$r/native_les_build.py" --base "$build/cn-full/vwis_cn_projected_inlet_stage_trace" \
+  --build "$build/les-cn" --jobs 2
+python3 -B "$r/native_les_build.py" --base "$build/bdf2-full/vwis_bdf2_projected_inlet_diagnostic_stage_trace" \
+  --build "$build/les-bdf2" --jobs 2
+
+python3 -B "$r/native_time.py" run --native "$build/les-cn/vwis_cn_projected_inlet_stage_trace_les" \
+  --grid "$grid" --inputs "$inputs" --work "$runs/les-cn-smagorinsky" \
+  --time-scheme vwis_cn --les-model smagorinsky --advances 5 --dt 1e-5 \
+  --native-les-mffd-error 1e-9 --native-pressure-absolute-target 1e-11 \
+  --native-pressure-relative-target 2e-12
+
+python3 -B "$r/native_time.py" run --native "$build/les-bdf2/vwis_bdf2_projected_inlet_diagnostic_stage_trace_les" \
+  --grid "$grid" --inputs "$inputs" --work "$runs/les-bdf2-dynamic-3d" \
+  --time-scheme vwis_bdf2 --les-model dynamic --les-3d-seed --advances 5 --dt 4e-5 \
+  --native-les-mffd-error 1e-9 --native-pressure-absolute-target 1e-11 \
+  --native-pressure-relative-target 2e-12
+
+python3 -B "$r/native_time.py" audit --work "$runs/les-bdf2-dynamic-3d" \
+  --amrex "$amrex_build/avwis_nasa_bump_channel" --output "$runs/les-bdf2-dynamic-3d-cpu" \
+  --backend cpu --ranks 1 --extra pressure_preconditioner=geometric_mg
+~~~
+
+Repeat `audit` against the CN archive to compare fixed-coefficient LES.
+For time refinement, all three archives must use identical LES settings
+and starting fields, including the PETSc coefficient seed. The refinement
+report records the shared model and native solver controls, the seed hash,
+and the comparison of the physical flow states across resolutions.
+Use the complete report with `native_time.py audit` for LES.
+The compact snapshot audit accepts runs with LES disabled.
+At `dt=2e-5` the five-step 45 × 21 BDF2 dynamic case passed with
+`--extra box_size=8`. The default layout stopped on step 3 at the existing
+pressure-residual gate. At `dt=4e-5` the default layout passed all five steps.
+The 21-step BDF2 dynamic replay at `dt=2e-5` also passed with
+`box_size=8`. For this trajectory build the base and invoke `run` with
+`--project-neumann-rhs`, and keep the pressure targets in the example.
+For the dynamic model, `--les-max-cs2`, `--les-epsilon`,
+`--les-filter full|ik` and `--les-average local|i|j|k|ik` select
+identical native and candidate settings. The default is full test filtering,
+local averaging, an upper bound of 0.5 and an epsilon of 1e-7. The constant
+model stores the square of the coefficient as 0.01. The three-dimensional
+seed adds the signed curl of two edge circulations to the channel
+streamfunction flux. It preserves the original boundary fluxes and the
+discrete cell balance, with a peak Cartesian velocity perturbation of 0.02
+in the channel's units. Both solvers start from the same integrated face
+flux. Native primitive velocities are supplied in the original restart
+format for the first step.
+
+The observer captures the actual Cₛ² vector read from the restart file
+before native `WriteCs` overwrites index zero. The seed is archived
+separately and its bytes must agree with the vector read by PETSc. Each step
+also checks the written native coefficient file against the field observed
+while the old-state coefficient is frozen. Dynamic LM and MM come from the
+original code before averaging. The native build removes the dead
+`sum_weight` update that otherwise reads a weight before initialization
+and initializes the dormant point-probe pointers used by the destructor.
+The full-domain type-4 branch uses the original K-only second average, so
+the original uppercase/lowercase J-boundary typo in the unused weight
+does not affect these runs. The existing J-face projection correction,
+physical inlet, HYPRE coarse-grid relaxation, and optional Neumann
+roundoff projection are inherited from the selected time build. BDF2
+uses that build's CN-started coefficient diagnostic.
+
+The LES fixture sets the native SNES absolute, relative and step tolerances
+to 1e-9, 1e-13 and 1e-15. Use `--native-les-snes-absolute-target 1e-10`
+and `--native-les-snes-relative-target 1e-14` on `run` to tighten the
+absolute and relative stops independently. The relative target sets
+the native `-imp_tol` used for SNES and the initial Krylov tolerance.
+Each target must be positive, finite and at most its default value, and
+requires active LES. The archive
+records both targets and checks them with the native model and the other
+LES solver controls against `control.dat` on reload.
+The selected MFFD function error changes the finite-difference perturbation in PETSc's
+original Newton trust-region solver. The original solver-type,
+iteration-count, absolute rate-residual, true HYPRE residual, mass,
+CFL, pressure, velocity, flux, and stage gates still apply. The first
+Smagorinsky experiments using the earlier SNES tolerances returned
+successful convergence codes at rate residuals above the existing
+1e-8 gate. Some uncentered HYPRE solves and trajectories with the default MFFD
+perturbation also fail these gates. The run and audit reports retain those failures
+with their step numbers and measured residuals.
+
+Both solver reports measure the frozen model at the old velocity time
+tₙ, including the restart step. The old fields include Cₛ², the eddy
+viscosity νₜ, the strain magnitude `sqrt(2 S:S)`, and the positive
+momentum stress `2 νₜ S`. Viscosity uses the filter width `cbrt(1/Aj)`, with the native
+cell Jacobian inverse observed separately. Tensor components are
+`xx,xy,xz,yy,yz,zz`. The three native SGS traction vectors are the
+actual Cartesian momentum fluxes before molecular viscosity is added.
+The comparison includes both logical endpoints in each direction, with
+positive oriented I, J and K axes. The I seam is normalized to the
+physical high-side face that the original RHS uses on both sides of
+the periodic cut. Arrays in the AMReX report are ordered by component,
+then flattened with I fastest, followed by J and K. The audit provides
+absolute Linf and L2 errors, reference norms, and component errors.
+The reported L2 and Linf errors for each complete field must meet
+1e-8 of the corresponding native norms.
+
+The Cartesian divergence of the traced SGS traction provides the
+integrated cell force. The audit independently applies the native
+cell-area projection and face Jacobian to the SGS force and to the
+recorded advection and viscous forces. It checks closure against the
+actual old momentum vector, then compares the separate SGS rate and
+the advection-plus-molecular remainder. That rate comparison uses the
+three physical directions jointly. The native low-I momentum vector
+slot is padding and the high-I slot stores the shared seam equation.
+For SGS power, the discrete work is the sum of cell velocity dotted with
+the integrated SGS force. Boundary work uses the average of the cell
+and its native ghost velocity dotted with the outward traction. Interior
+work is the oriented velocity-jump sum plus the cell-to-face remainder
+at the physical boundary. The outlet contribution is reported separately.
+The power balance closes to a roundoff-scaled absolute limit. Modeled
+dissipation is the independent integral of `νₜ |S|²` against the
+geometric cell volumes.
+
+Run the replay unit tests from `amrex_port` with
+`python3 -B -m unittest discover -s tests/legacy_replay -p '*_test.py'`.
+The tests use small PETSc-format field files and require no native or
+AMReX executable.

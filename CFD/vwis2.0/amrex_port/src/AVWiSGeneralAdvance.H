@@ -1,8 +1,11 @@
 #ifndef VWIS_GENERAL_ADVANCE_H_
 #define VWIS_GENERAL_ADVANCE_H_
 
+#include "AVWiSLES.H"
 #include "AVWiSGeneralPressureSolve.H"
 #include "AVWiSGeneralVelocityBoundary.H"
+
+#include <optional>
 
 struct VWiSFaceMetrics;
 
@@ -43,6 +46,7 @@ struct GeneralAdvanceOptions {
     GeneralNonlinearSolver nonlinear_solver = GeneralNonlinearSolver::Picard;
     int krylov_restart = 20;
     int max_linear_iterations = 200;
+    LESOptions les;
 };
 
 // All powers are signed rates of reconstructed kinetic energy per unit density.
@@ -56,6 +60,12 @@ struct GeneralEnergyBudget {
     amrex::Real kinetic_energy_rate = 0;
     amrex::Real budget_residual = 0;
     amrex::Real multiplier = 0;
+};
+
+// Statistics of the single LES evaluation at the incoming velocity endpoint.
+struct GeneralLESStep {
+    amrex::Real time;
+    LESStatistics statistics;
 };
 
 struct GeneralAdvanceResult {
@@ -88,6 +98,7 @@ struct GeneralAdvanceResult {
     amrex::Real final_residual_l2 = 0;
     amrex::Real cfl_dt = 0;
     amrex::Real min_spacing = 0;
+    std::optional<GeneralLESStep> les;
 };
 
 /** Advance an authoritative integrated face flux by coupled Crank–Nicolson.
@@ -104,6 +115,9 @@ struct GeneralAdvanceResult {
  * the integrated viscous dissipation. The constraint and the power audit
  * require unforced flow with periodic or homogeneous stationary walls.
  * The scalar correction can change total linear momentum on periodic grids.
+ * With LES, the incoming reconstructed velocity determines the coefficients
+ * once, and all momentum evaluations in this step use that eddy viscosity.
+ * An optional LES snapshot receives valid old-endpoint fields only on success.
  * A supplied pressure workspace also retains setup across time steps.
  */
 GeneralAdvanceResult advance_general_flow(
@@ -112,7 +126,8 @@ GeneralAdvanceResult advance_general_flow(
     GeneralPressureBoundaryData const& pressure_boundary,
     GeneralAdvanceOptions const& options,
     amrex::Array<amrex::MultiFab const*,3> const& source = {},
-    GeneralPressureWorkspace* pressure_workspace = nullptr);
+    GeneralPressureWorkspace* pressure_workspace = nullptr,
+    LESDiagnostics* les_diagnostics = nullptr);
 
 struct VWiSIncrementalAdvanceResult : GeneralAdvanceResult {
     amrex::Real inlet_flux = 0;
@@ -170,7 +185,8 @@ struct VWiSIncrementalDiagnostics {
  * with inlets requires a separate copy of the previous velocity endpoint in
  * history. State, history, and diagnostics remain intact on failure. A
  * pressure workspace can retain setup across steps and retries independently
- * of checkpoint data.
+ * of checkpoint data. LES also uses the old momentum boundary data and
+ * retains those coefficients throughout the predictor, including BDF2.
  */
 VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
@@ -178,6 +194,7 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     GeneralAdvanceOptions const& options, VWiSIncrementalHistory& history,
     amrex::Array<amrex::MultiFab const*,3> const& source = {},
     GeneralPressureWorkspace* pressure_workspace = nullptr,
-    VWiSIncrementalDiagnostics* diagnostics = nullptr);
+    VWiSIncrementalDiagnostics* diagnostics = nullptr,
+    LESDiagnostics* les_diagnostics = nullptr);
 
 #endif

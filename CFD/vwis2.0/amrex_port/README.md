@@ -1347,3 +1347,40 @@ python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work t
 ```
 
 `--levels 3` 仅计算前三档。CPU 默认使用 `normal_ldlt`；无 Eigen 时可选 `--preconditioner geometric_mg`。CUDA 可用 `--backend cuda`，MPI 可用 `--mpi-exec mpiexec --ranks 2`。前三档的执行型 CTest 仅在纯 CPU、非 MPI 且具备 Eigen 与 NumPy 的配置注册。
+
+## Smagorinsky 与动态 LES
+
+在积分面通量推进器中，可对 `coupled_cn`、`vwis_cn` 或 `vwis_bdf2` 启用单相常密度 LES。`avwis_general_flow` 使用 `avwis.` 前缀，`avwis_nasa_bump_channel` 使用无前缀的同名选项。
+
+| 选项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `les_model` | `none` | `smagorinsky` 对应原 `-les 1`，`dynamic` 对应原 `-les 2`。 |
+| `les_cs2` | `0.01` | 常系数模型直接使用的无量纲 Cₛ²。 |
+| `les_max_cs2` | `0.5` | 动态 Cₛ² 的无量纲上界，下界为零。 |
+| `les_epsilon` | `1e-7` | 动态系数分母中的正则项，与 Germano 张量自收缩 M:M 同量纲。 |
+| `les_filter` | `full` | `full` 使用三维 Simpson 测试滤波。`ik` 使用 I–K 平面滤波，网格滤波宽度为 $\Delta$ 时，测试滤波宽度为 $\sqrt[3]{5}\,\Delta$。 |
+| `les_average` | `local` | `local` 使用邻域统计，原生高 K 四号出口使用 K 向三点统计。`i`、`j`、`k` 和 `ik` 分别对指定逻辑方向等权汇总原始 Germano 收缩。 |
+
+`les_cs2` 和 `les_max_cs2` 须为有限非负数，`les_epsilon` 须为有限正数。仅 `smagorinsky` 接受非默认的 `les_cs2`，仅 `dynamic` 接受非默认的上限、正则项、滤波和平均选项。动态滤波与平均方向可独立选择。时间平均、Lagrangian 模型、IBM 和壁函数超出此实现范围。相容单元中点、全域动能约束、`audit_energy_budget` 和旧通道 `audit_discrete_work` 与 LES 互斥。
+
+每一步从已接受的旧积分面通量重构笛卡尔速度，采用该时间层的物理边界和重启填充值，再计算 `eddy_viscosity`。VWiS 模板按原程序的面向量表达式重构速度，并用 VWiS 单元度量的 Jacobian 体积计算滤波宽度。标准格式使用物理单元体积。该涡黏性在整个隐式步内固定，每次动量求值使用对应速度的梯度。原生 BDF2 的首步按 CN 启动，随后仍在每步旧端点计算模型。LES 检查点记录模型及全部参数，接受改变分盒和进程数的续算，并要求 LES 配置一致。LES 检查点同时记录 VWiS 面向量重构约定，代数模型在续算首步从已存状态及历史重建。关闭 LES 的检查点沿用原格式。
+
+```sh
+./avwis_general_flow avwis.time_scheme=coupled_cn avwis.nonlinear_solver=anderson \
+  avwis.les_model=dynamic avwis.les_filter=full avwis.les_average=i \
+  avwis.steps=4 avwis.report_file=les.json
+
+./avwis_nasa_bump_channel analytic_fixture=1 time_scheme=vwis_bdf2 \
+  dt=2e-4 viscosity=0.01 steps=3 les_model=smagorinsky les_cs2=0.01 \
+  pressure_preconditioner=geometric_mg report=channel-les.json
+```
+
+启用时，报告顶层的 `les` 保存实际配置。每个已接收步的 `les.time` 为模型求值的入步速度时刻。`cs2_min/max` 和 `eddy_viscosity_min/max` 汇总有效单元。`modeled_dissipation` 是物理体积积分 Σ V νₜ |S|²。`discrete_work` 是旧速度与保守 SGS 面牵引散度的离散收缩，等于 `interior_work + boundary_work`，舍入闭合误差记录为 `work_residual`。`interior_work` 含物理边界的半单元修正，`boundary_work` 用单元和虚单元的面平均速度计算，`outlet_work` 是其中的出口贡献。耗散和功均按常密度归一化，采用输入网格和速度的单位。
+
+生产驱动可用 `avwis.les_statistics=0` 关闭逐步 LES 标量。NASA 紧凑报告保留逐步 LES 标量及常规流动快照。`wall_viscous_force` 和 `wall_shear_force` 只计分子黏性，亚格子面力另读完整报告的 `les.traction_j`。完整报告还提供旧端点单元场 `cs2`、`eddy_viscosity`、`strain_magnitude`、`stress` 和三个方向的 `traction_i/j/k`，动态模型另有未平均的 `lm`、`mm`。`stress` 为正的动量应力 2 νₜ S，分量顺序为 `xx,xy,xz,yy,yz,zz`。面牵引按正逻辑方向积分，每方向包含两端面。所有字段以分量为最外层，空间按 K、J、I 排列，I 最快。失败步的状态、历史和 LES 诊断保持在最近已接收的版本。
+
+```sh
+ctest --test-dir build -R avwis_les_flow_audit --output-on-failure
+```
+
+[运行手册](../_Docs/04_编译与运行.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/04_编译与运行.md#原生-les-逐场对照)、[时间加密](../_Docs/04_编译与运行.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/04_编译与运行.md#真实曲线网格的-les-重启)。旧时刻涡黏性在隐式步内冻结，启用 LES 后该测试的速度、面通量和压力观测阶趋近一阶。

@@ -10,6 +10,7 @@ import unittest
 
 import numpy as np
 
+from vwis_les_restart import les_field_sizes, restart_les_configuration
 from vwis_time_physical_restart import (
     Launch, OPTIONS, check_report, compare_reports, field_sizes, reuse_continuous, save,
 )
@@ -112,6 +113,93 @@ class PhysicalRestartTest(unittest.TestCase):
         header["series"][0]["phi"].pop()
         with self.assertRaisesRegex(RuntimeError, "incomplete or nonfinite field phi"):
             check_report(header, args, fixture, launch, "writer", 0, 1)
+
+    def test_reject_any_les_in_no_les_restart_audit(self):
+        header, args, fixture, launch = self.report_fixture()
+        for location in ("header", "step"):
+            report = deepcopy(header)
+            selected = report if location == "header" else report["series"][0]
+            selected["les"] = {}
+            with self.subTest(location=location), self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+                check_report(report, args, fixture, launch, "reader", 0, 1)
+
+    def les_report_fixture(self, model):
+        report, args, geometry, launch = self.report_fixture()
+        args.les_model = model
+        report["les"] = restart_les_configuration(args)
+        row = report["series"][0]
+        sizes = les_field_sizes(report["shape"], report["les"])
+        fields = {key: np.zeros(size) for key, size in sizes.items()}
+        fields["cs2"][:] = .01
+        fields["eddy_viscosity"][:] = .03
+        fields["strain_magnitude"][:] = 2
+        fields["stress"].reshape(6, -1)[0] = .12/np.sqrt(2)
+        fields["traction_k"].reshape(3, 3, 2, 2)[0, -1] = .25
+        velocity = np.full(3*geometry.volume.size, .5)
+        row["les"] = dict(time=0, cs2_min=.01, cs2_max=.01, eddy_viscosity_min=.03, eddy_viscosity_max=.03,
+                          modeled_dissipation=.96, discrete_work=.5, boundary_work=0,
+                          interior_work=.5, outlet_work=0, work_residual=0,
+                          **{key: field.tolist() for key, field in fields.items()})
+        return report, args, geometry, launch, velocity
+
+    def test_full_restart_les_uses_old_velocity_and_all_fields(self):
+        for model in ("smagorinsky", "dynamic"):
+            report, args, geometry, launch, velocity = self.les_report_fixture(model)
+            check_report(deepcopy(report), args, geometry, launch, "writer", 0, 1, old_velocity=velocity)
+            for mutate, message in (
+                (lambda d: d["les"].pop("traction_k"), "missing or unexpected full LES fields"),
+                (lambda d: d["les"]["stress"].pop(), "incomplete or nonfinite LES field stress"),
+                (lambda d: d["les"].update(time=.125), "incoming velocity endpoint"),
+                (lambda d: d["les"].update(modeled_dissipation=.95), "modeled dissipation"),
+                (lambda d: d["les"].update(work_residual=.01), "SGS interior and boundary work"),
+                (lambda d: d["les"]["cs2"].__setitem__(0, .6), "cs2 disagrees"),
+                (lambda d: d["les"]["traction_i"].__setitem__(0, .1), "periodic SGS traction copies"),
+            ):
+                altered = deepcopy(report)
+                mutate(altered["series"][0])
+                with self.subTest(model=model, message=message), self.assertRaisesRegex(RuntimeError, message):
+                    check_report(altered, args, geometry, launch, "writer", 0, 1, old_velocity=velocity)
+            with self.assertRaisesRegex(RuntimeError, "old velocity"):
+                check_report(report, args, geometry, launch, "writer", 0, 1, old_velocity=np.zeros_like(velocity))
+
+    def test_compare_les_fields_and_scalars(self):
+        report, _, _, _, _ = self.les_report_fixture("dynamic")
+        resumed = deepcopy(report)
+        first = resumed["series"][0]["les"]
+        first["mm"][0] = .001
+        first["eddy_viscosity_max"] += .002
+        metrics, failures = compare_reports(report, resumed, 0, False, "dynamic")
+        self.assertEqual({item["field"] for item in failures}, {"les.mm", "les.eddy_viscosity_max"})
+        self.assertEqual(metrics["les.discrete_work"]["worst_relative"]["denominator"], .5)
+        self.assertEqual(metrics["les.traction_j"]["tolerance"], 1e-9)
+        with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+            compare_reports(report, resumed, 0, False)
+        first["time"] = .125
+        with self.assertRaisesRegex(RuntimeError, "different LES evaluation clocks"):
+            compare_reports(report, resumed, 0, False, "dynamic")
+
+    def test_les_controls_and_seed_in_reuse_contract(self):
+        config = restart_les_configuration(Namespace(les_model="dynamic", les_filter="ik", les_average="i"))
+        self.assertEqual((config["filter"], config["average"], config["cs2"]), ("ik", "i", .01))
+        for args in (Namespace(les_model="smagorinsky", les_filter="ik"),
+                     Namespace(les_model="dynamic", les_cs2=.02),
+                     Namespace(les_model="none", les_epsilon=1e-7)):
+            with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "LES"):
+                restart_les_configuration(args)
+        launch = Launch(Path("cpu"), "sha", (), 1, 16)
+        contract = {"grid_sha256": "grid", "initial_faces_sha256": "curl", "les": config}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "report.json"
+            save(path, {})
+            save(folder / "run-status.json", {"role": "continuous", "returncode": 0, "run_contract": contract,
+                                             "launch": launch.identity(), "report_sha256": checksum(path)})
+            self.assertTrue(reuse_continuous(path, launch, contract)["reused"])
+            for new_contract in ({**contract, "initial_faces_sha256": "different"},
+                                 {**contract, "les": {**config, "average": "local"}},
+                                 {"grid_sha256": "grid", "initial_faces_sha256": "curl"}):
+                with self.subTest(contract=new_contract), self.assertRaisesRegex(RuntimeError, "provenance"):
+                    reuse_continuous(path, launch, new_contract)
 
     def test_cuda_and_cpu_report_identity(self):
         header, args, fixture, cpu = self.report_fixture()

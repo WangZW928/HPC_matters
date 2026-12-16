@@ -89,6 +89,11 @@ private:
     bool m_built = false;
 };
 
+// Native CurvGrid face vectors for Cartesian reconstruction and LES center
+// cofactors. Storage matches the metric's integrated area fields, including
+// halo depth and synchronized duplicate and periodic faces.
+amrex::Array<amrex::MultiFab,3> build_vwis_reconstruction_areas(MetricData const& metric);
+
 // Original VWiS face-centroid metrics for mapped momentum and pressure.
 // Built from the same mesh and logical spacing as the conservative MetricData.
 struct VWiSFaceMetrics {

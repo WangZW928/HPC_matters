@@ -14,6 +14,16 @@ GeneralTimeMethod read_general_time_options(amrex::ParmParse const& input,
                                            GeneralAdvanceOptions& options,
                                            bool accept_legacy_incremental = false);
 
+LESOptions read_general_les_options(amrex::ParmParse const& input);
+char const* les_model_name(LESModel model);
+char const* les_filter_name(LESFilter filter);
+char const* les_average_name(LESAverage average);
+
+// The options are a top-level report field; the statistics are the contents
+// of a step's LES object, to which a full report can append field arrays.
+void write_les_options(std::ostream& out, LESOptions const& options);
+void write_les_statistics(std::ostream& out, GeneralLESStep const& les);
+
 char const* time_method_name(GeneralTimeMethod method);
 char const* nonlinear_solver_name(GeneralNonlinearSolver solver);
 char const* advance_status(GeneralAdvanceResult::Status status);

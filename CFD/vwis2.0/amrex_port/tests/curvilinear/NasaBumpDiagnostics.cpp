@@ -271,6 +271,11 @@ void write_step(std::ostream& out, GeneralAdvanceState const& state,
     write_array(out, values.wall[1].shear_force);
     out << ']';
     if (update) write_time_diagnostics(out, time_method, solver);
+    if (solver.les) {
+        out << ",\"les\":{";
+        write_les_statistics(out, *solver.les);
+        out << '}';
+    }
     if (incremental) {
         Real const residual = incremental->time_coefficient*incremental->momentum_defect/dt;
         if (!std::isfinite(incremental->outlet_area) ||

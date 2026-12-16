@@ -4,6 +4,7 @@
 import argparse
 from dataclasses import dataclass
 import hashlib
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -15,7 +16,12 @@ import time
 import numpy as np
 
 from vwis_time_restart_audit import CHANNEL_RESTART_FIELDS, channel_step_differences, require, time_rows
-from vwis_time_series_audit import LIMITS, PRESSURE_PRECONDITIONERS, VISCOSITY, audit_geometry, checksum
+from vwis_les_restart import check_full_les, les_field_sizes, les_step_differences, restart_les_configuration
+from vwis_time_series_audit import (
+    LES_MODELS, LIMITS, PRESSURE_PRECONDITIONERS, VISCOSITY, audit_geometry, checksum, full_initial_fields,
+    les_configuration, read_les_seed, recover_velocity, require_no_les, staged_flux, validate_les_seed,
+    vwis_reconstruction_geometry,
+)
 
 
 OPTIONS = {
@@ -67,6 +73,7 @@ def run_case(work, name, launch, args, identity, extra):
     run_dir = work / name
     run_dir.mkdir()
     report = run_dir / "report.json"
+    les_controls = [f"les_{key}={value}" for key, value in identity.get("les", {}).items()]
     command = [
         *launch.mpi, str(launch.executable), f"grid={args.inputs / 'grid.dat'}",
         f"box_size={launch.box_size}", f"time_scheme={args.scheme}", "nonlinear_solver=newton_gmres",
@@ -74,7 +81,7 @@ def run_case(work, name, launch, args, identity, extra):
         f"pressure_preconditioner={launch.preconditioner}", "vwis_stencil=1", "vwis_incremental=1",
         "vwis_zero_padded_restart=0", "vwis_zero_padded_outlet_corners=1", "compact_report=0",
         *[f"{key}={value}" for key, value in OPTIONS.items() if key != "divergence_tolerance"],
-        *extra, f"report={report}",
+        *les_controls, *extra, f"report={report}",
     ]
     receipt = {"role": name, "command": command, "report": str(report), "returncode": None,
                "run_contract": identity, "launch": launch.identity()}
@@ -83,9 +90,14 @@ def run_case(work, name, launch, args, identity, extra):
         try:
             require(checksum(launch.executable) == launch.executable_sha256,
                     f"{name} executable changed before launch")
+            if les_controls:
+                check_les_input_files(args, identity)
             receipt["returncode"] = subprocess.run(command, cwd=run_dir, stdout=log,
                                                   stderr=subprocess.STDOUT, timeout=args.timeout).returncode
+            if les_controls:
+                check_les_input_files(args, identity)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as failure:
+            receipt["returncode"] = None
             receipt["launch_error"] = str(failure)
     receipt["elapsed_seconds"] = time.monotonic()-started
     if report.is_file():
@@ -94,11 +106,18 @@ def run_case(work, name, launch, args, identity, extra):
     return receipt
 
 
+def check_les_input_files(args, identity):
+    require(checksum(args.inputs / "grid.dat") == identity["grid_sha256"] and
+            checksum(args.les_seed) == identity["initial_faces_sha256"],
+            "LES grid or seed changed after validation")
+
+
 def reuse_continuous(path, launch, identity):
     path = path.resolve(strict=True)
     receipt = json.loads(path.with_name("run-status.json").read_text())
     recorded_launch = receipt["launch"]
-    if "backend" not in recorded_launch and "pressure_preconditioner" not in recorded_launch:
+    if ("les" not in receipt["run_contract"] and "backend" not in recorded_launch and
+            "pressure_preconditioner" not in recorded_launch):
         # Receipts from the original CPU-only runner recorded the pressure
         # implementation in the run contract. Check the report backend again
         # during audit, including when reading these earlier receipts.
@@ -136,7 +155,17 @@ def load_report(receipt):
     return json.loads(payload, parse_constant=invalid_constant)
 
 
-def check_report(report, args, geometry, launch, role, first, last):
+def check_report(report, args, geometry, launch, role, first, last, old_time=None, old_velocity=None):
+    expected_les = restart_les_configuration(args)
+    if expected_les is None:
+        require_no_les(report, role)
+    else:
+        configuration = les_configuration(report, expected_les["model"])
+        require(configuration == expected_les, f"{role}: report uses unexpected LES controls")
+        old_time = 0 if first == 0 else old_time
+        require(type(old_time) in (int, float) and math.isclose(old_time, first*args.dt, abs_tol=1e-16) and
+                np.shape(old_velocity) == (3*geometry.volume.size,) and np.isfinite(old_velocity).all(),
+                f"{role}: missing accepted incoming LES velocity or time")
     shape = list(geometry.volume.shape[::-1])
     expected_boxes = math.prod((n+launch.box_size-1)//launch.box_size for n in shape)
     require(report["backend"] == launch.backend,
@@ -157,6 +186,8 @@ def check_report(report, args, geometry, launch, role, first, last):
     require(report["solver_options"] == {**OPTIONS, "pressure_preconditioner": launch.preconditioner},
             f"{role}: wrong solver controls")
     for row in report["series"]:
+        if expected_les is None:
+            require_no_les(row, f"{role} step {row['step']}")
         for key in ("pressure_residual_l2", "initial_residual_l2", "final_residual_l2", "momentum_defect"):
             value = row[key]
             require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
@@ -171,6 +202,7 @@ def check_report(report, args, geometry, launch, role, first, last):
     require(geometry.diagnostics(volume.reshape(geometry.volume.shape))["reported_volume_max_relative_difference"] <= 1e-9,
             f"{role}: cell volumes disagree with the complete NASA mesh")
     sizes = field_sizes(shape)
+    les_sizes = None if expected_les is None else les_field_sizes(shape, expected_les)
     for row in report["series"]:
         label = f"{role} step {row['step']}"
         require(type(row["step"]) is int and all(math.isfinite(val) for val in row.values()
@@ -192,14 +224,27 @@ def check_report(report, args, geometry, launch, role, first, last):
             require(values.shape == (count,) and np.issubdtype(values.dtype, np.number) and
                     np.isfinite(values).all(), f"{label}: incomplete or nonfinite field {field}")
             row[field] = values
+        if les_sizes is not None:
+            check_full_les(row, expected_les, les_sizes, old_time, old_velocity,
+                           volume.reshape(geometry.volume.shape), label)
+            old_time, old_velocity = row["velocity_time"], row["velocity"]
 
 
-def compare_reports(direct, resumed, split, same_layout):
+def compare_reports(direct, resumed, split, same_layout, les_model="none"):
     for original, continued in zip(direct["series"][split:], resumed["series"]):
         require(all(original[key] == continued[key] for key in ("velocity_time", "pressure_time")),
                 "continuous and resumed records use different accepted clocks")
+    configuration = les_configuration(direct, les_model)
+    require(configuration == les_configuration(resumed, les_model), "continuation has different LES controls")
+    comparisons = channel_step_differences(direct, resumed, split, same_layout)
+    if configuration is not None:
+        comparisons = chain(comparisons, les_step_differences(direct, resumed, split, same_layout, configuration))
+    else:
+        for report in (direct, resumed):
+            for row in report["series"]:
+                require_no_les(row, f"step {row['step']}")
     fields, failures = {}, []
-    for field, step, label, tolerance, difference in channel_step_differences(direct, resumed, split, same_layout):
+    for field, step, label, tolerance, difference in comparisons:
         values = {"step": step, **difference}
         record = fields.setdefault(field, {"tolerance": tolerance, "compared_steps": 0, "failed_steps": [],
                                            "worst_relative": values, "worst_absolute": values})
@@ -214,9 +259,27 @@ def compare_reports(direct, resumed, split, same_layout):
     return fields, failures
 
 
+def prepare_les_restart_seed(args, inputs, geometry):
+    prepared, _ = full_initial_fields(geometry.nodes, geometry.areas, inputs["outlet"])
+    require(all(np.array_equal(a, b) for a, b in zip(prepared, staged_flux(args.inputs, geometry.areas))),
+            "staged flux does not match the independently regenerated seed")
+    flux, digest = read_les_seed(args.les_seed, geometry)
+    recovery, differences = vwis_reconstruction_geometry(geometry)
+    checks = validate_les_seed(flux, prepared, recovery)
+    velocity = recover_velocity(flux, recovery.areas)
+    return velocity.transpose(3, 0, 1, 2).ravel(), {
+        "path": str(args.les_seed), "sha256": digest, "prepared_faces_sha256": inputs["initial_faces_sha256"],
+        "reconstruction_area_differences": differences, **checks,
+    }
+
+
 def audit(args, work):
     inputs, geometry = audit_geometry(args.inputs)
     require(inputs["outlet"] == "type4", "expected a complete NASA type-4 input")
+    configuration = restart_les_configuration(args)
+    seed_file = getattr(args, "les_seed", None)
+    require((seed_file is not None) == (configuration is not None),
+            "--les-seed and an enabled --les-model are required together")
     reader = Launch.build(args.reader_exe, args.mpi_exec, args.mpi_args, args.ranks, args.box_size,
                           args.backend, args.preconditioner)
     writer_ranks = args.writer_ranks if args.writer_ranks is not None else reader.ranks
@@ -234,31 +297,52 @@ def audit(args, work):
                     "nonlinear_solver": "newton_gmres", "dt": args.dt, "steps": args.steps, "viscosity": VISCOSITY,
                     "pressure_preconditioner": reader.preconditioner, "solver_options": OPTIONS,
                     "zero_padded_outlet_corners": True}
+    seed_velocity = None
+    seed = None
+    if configuration is not None:
+        seed_velocity, seed = prepare_les_restart_seed(args, inputs, geometry)
+        run_contract.update(les=configuration, initial_faces_sha256=seed["sha256"])
     writer_contract = {**run_contract, "pressure_preconditioner": writer.preconditioner}
     same_layout = writer.layout() == reader.layout()
     strict_comparison = writer.comparison_configuration() == reader.comparison_configuration()
     if args.continuous_report:
         continuous = reuse_continuous(args.continuous_report, reader, run_contract)
-    initial = f"initial_faces={args.inputs / 'initial_faces.dat'}"
+    seed_path = seed_file if seed_file is not None else args.inputs / "initial_faces.dat"
+    initial = f"initial_faces={seed_path}"
     checkpoint = work / "checkpoint"
     summary = {"status": "FAIL", "same_layout": same_layout, "strict_comparison": strict_comparison,
                "input_contract": run_contract, "split": args.split, "runs": []}
+    if seed is not None:
+        summary["les_seed"] = seed
     try:
         written = run_case(work, "writer", writer, args, writer_contract,
                            [initial, f"checkpoint_file={checkpoint}", f"stop_after={args.split}"])
         summary["runs"].append(written)
-        check_report(load_report(written), args, geometry, writer, "writer", 0, args.split)
+        writer_report = load_report(written)
+        check_report(writer_report, args, geometry, writer, "writer", 0, args.split, old_velocity=seed_velocity)
         require(checkpoint.is_dir(), "writer did not publish a checkpoint")
+        if configuration is not None:
+            with (checkpoint / "Header").open() as header:
+                require(header.readline().strip() == "avwis-general-checkpoint-v3", "missing LES checkpoint contract")
+            summary["checkpoint_manifest_sha256"] = checksum(checkpoint / "Manifest")
         resumed = run_case(work, "reader", reader, args, run_contract, [f"restart_file={checkpoint}"])
         summary["runs"].append(resumed)
         continued = load_report(resumed)
-        check_report(continued, args, geometry, reader, "reader", args.split, args.steps)
+        saved_endpoint = writer_report["series"][-1]
+        check_report(continued, args, geometry, reader, "reader", args.split, args.steps,
+                     saved_endpoint["velocity_time"], saved_endpoint["velocity"])
         if not args.continuous_report:
             continuous = run_case(work, "continuous", reader, args, run_contract, [initial])
         summary["runs"].append(continuous)
         direct = load_report(continuous)
-        check_report(direct, args, geometry, reader, "continuous", 0, args.steps)
-        fields, failures = compare_reports(direct, continued, args.split, strict_comparison)
+        check_report(direct, args, geometry, reader, "continuous", 0, args.steps, old_velocity=seed_velocity)
+        model = "none" if configuration is None else configuration["model"]
+        fields, failures = compare_reports(direct, continued, args.split, strict_comparison, model)
+        if configuration is not None:
+            prefix = {**direct, "series": direct["series"][:args.split]}
+            writer_fields, writer_failures = compare_reports(prefix, writer_report, 0, strict_comparison, model)
+            summary.update(writer_fields=writer_fields, writer_failed_comparisons=writer_failures)
+            failures.extend(writer_failures)
         summary.update(fields=fields, failed_comparisons=failures, status="FAIL" if failures else "PASS")
     except (RuntimeError, OSError, KeyError, TypeError, ValueError) as failure:
         summary["error"] = str(failure)
@@ -290,10 +374,24 @@ def main():
     parser.add_argument("--writer-mpi-args")
     parser.add_argument("--timeout", type=int, default=600, help="process timeout in seconds")
     parser.add_argument("--continuous-report", type=Path, help="reuse a report produced by this script with matching run-status.json")
+    parser.add_argument("--les-model", choices=LES_MODELS, default="none")
+    parser.add_argument("--les-seed", type=Path, help="three-dimensional initial face flux file for LES")
+    parser.add_argument("--les-filter", choices=("full", "ik"))
+    parser.add_argument("--les-average", choices=("local", "i", "j", "k", "ik"))
+    for field in ("cs2", "max_cs2", "epsilon"):
+        parser.add_argument("--les-" + field.replace("_", "-"), type=float)
     args = parser.parse_args()
     if not (0 < args.split < args.steps and 0 < args.dt < math.inf and args.timeout > 0):
         parser.error("use a finite positive dt, a positive timeout, and a split strictly inside the requested run")
+    if (args.les_seed is not None) != (args.les_model != "none"):
+        parser.error("--les-seed and an enabled --les-model are required together")
+    try:
+        restart_les_configuration(args)
+    except RuntimeError as failure:
+        parser.error(str(failure))
     args.inputs = args.inputs.resolve()
+    if args.les_seed is not None:
+        args.les_seed = args.les_seed.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{args.scheme}-", dir=args.work.resolve()))
     print(f"NASA restart audit artifacts: {work}", flush=True)

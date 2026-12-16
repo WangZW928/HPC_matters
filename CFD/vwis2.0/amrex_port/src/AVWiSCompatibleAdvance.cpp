@@ -376,6 +376,9 @@ bool aliases(MultiFab const& a, MultiFab const& b)
 void validate(GeneralAdvanceState const& state, GeneralAdvanceGeometry const& grid,
               GeneralVelocityBoundaryData const& boundary, GeneralAdvanceOptions const& options)
 {
+    if (options.les.model != LESModel::None) {
+        throw std::invalid_argument("LES requires face-authoritative momentum advance");
+    }
     auto const& boxes = state.velocity.boxArray();
     auto const& dm = state.velocity.DistributionMap();
     auto const& domain = grid.geometry.Domain();

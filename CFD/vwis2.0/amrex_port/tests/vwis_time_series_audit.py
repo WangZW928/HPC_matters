@@ -2,6 +2,7 @@
 """Audit a complete, uninterrupted NASA bump channel compact time series."""
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import numpy as np
 # The P0 readers and geometry checks remain shared and keep their own CN guard.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy_replay"))
 from audit import require
+from bump_channel import signed_net_flux
 from bump_channel_full_audit import (
     discrete_work_sample, independent_pressure_work, kinematic_increment, snapshot_physics,
     vwis_pressure_coefficients,
@@ -21,7 +23,7 @@ from bump_channel_full_audit import (
 from bump_channel_full_state import (
     FULL_NASA, Geometry, INFLOW, KINEMATIC_ROUNDOFF, LIMITS, PRESSURE_PRECONDITIONERS,
     VISCOSITY, checksum, full_initial_fields, linf, load_inputs, read_full_grid,
-    read_snapshot, staged_flux, write_json,
+    read_snapshot, recover_velocity, staged_flux, write_json,
 )
 
 
@@ -36,6 +38,113 @@ COUNTS = ("iterations", "pressure_iterations", "pressure_solves",
           "pressure_preconditioner_builds", "pressure_preconditioner_reuses")
 SOLVER_METRICS = ("pressure_residual_l2", "initial_residual_l2", "final_residual_l2",
                   "cfl_dt", "min_spacing", "linear_iterations", "nonlinear_evaluations", "rejected_steps")
+
+
+LES_MODELS = ("none", "smagorinsky", "dynamic")
+LES_STATISTICS = ("time", "cs2_min", "cs2_max", "eddy_viscosity_min", "eddy_viscosity_max",
+                  "modeled_dissipation", "discrete_work", "boundary_work", "outlet_work",
+                  "interior_work", "work_residual")
+LES_WORK_RTOL = 2e-11
+
+
+def require_no_les(record, label):
+    require("les" not in record, f"{label}: unexpected LES data")
+
+
+def les_configuration(report, model):
+    if model == "none":
+        require_no_les(report, "report")
+        return None
+    les = report.get("les")
+    require(isinstance(les, dict) and les.get("model") == model, f"report: expected LES model {model}")
+    require(set(les) == {"model", "filter", "average", "cs2", "max_cs2", "epsilon"} and
+            les["filter"] in ("full", "ik") and les["average"] in ("local", "i", "j", "k", "ik") and
+            all(type(les[key]) in (int, float) and math.isfinite(les[key])
+                for key in ("cs2", "max_cs2", "epsilon")) and
+            les["cs2"] >= 0 and les["max_cs2"] >= 0 and les["epsilon"] > 0, "invalid LES configuration")
+    require(les["cs2"] == .01 if model == "dynamic" else
+            (les["filter"], les["average"], les["max_cs2"], les["epsilon"]) == ("full", "local", .5, 1e-7),
+            "LES options are incompatible with the selected model")
+    return les
+
+
+def check_les_step(row, configuration, old_time):
+    label = f"step {row['step']}"
+    if configuration is None or old_time is None:
+        require_no_les(row, label)
+        return None
+    les = row.get("les")
+    require(isinstance(les, dict) and set(les) == set(LES_STATISTICS) and
+            all(type(les[key]) in (int, float) and math.isfinite(les[key]) for key in LES_STATISTICS),
+            f"{label}: missing, unexpected or nonfinite compact LES statistics")
+    require(les["time"] == old_time, f"{label}: LES time differs from the incoming velocity endpoint")
+    require(0 <= les["cs2_min"] <= les["cs2_max"] and
+            0 <= les["eddy_viscosity_min"] <= les["eddy_viscosity_max"] and
+            les["modeled_dissipation"] >= 0, f"{label}: invalid LES extrema or modeled dissipation")
+    if configuration["model"] == "smagorinsky":
+        require(les["cs2_min"] == les["cs2_max"] == configuration["cs2"],
+                f"{label}: constant Smagorinsky coefficient changed")
+    else:
+        require(les["cs2_max"] <= configuration["max_cs2"], f"{label}: dynamic coefficient exceeds its bound")
+    if les["cs2_max"] == 0:
+        require(les["eddy_viscosity_max"] == les["modeled_dissipation"] == 0,
+                f"{label}: zero LES coefficient produced eddy viscosity or dissipation")
+    work = [les[key] for key in ("discrete_work", "boundary_work", "interior_work")]
+    closure = work[0] - (work[1] + work[2])
+    tolerance = LES_WORK_RTOL * max(1e-14, *map(abs, work))
+    require(max(abs(closure), abs(les["work_residual"])) <= tolerance and
+            abs(les["work_residual"] - closure) <= tolerance,
+            f"{label}: SGS interior and boundary work do not close")
+    return les
+
+
+def vwis_reconstruction_geometry(geometry):
+    """Recompute the four-point VWiS vectors in their original floating-point order."""
+    areas, differences = [], []
+    for d, reference in enumerate(geometry.areas):
+        axes = (2-d, 2-(d+2)%3, 2-(d+1)%3, 3)
+        points = geometry.nodes.transpose(axes)
+        p0, p1, p2, p3 = (points[:, :-1, :-1], points[:, :-1, 1:],
+                         points[:, 1:, 1:], points[:, 1:, :-1])
+        a = .5 * ((p2 + p1) - p3 - p0)
+        b = .5 * ((p3 + p2) - p0 - p1) if d == 0 else .5 * ((p2 + p3) - p1 - p0)
+        area = np.cross(a, b).transpose(np.argsort(axes))
+        reference_norm = np.linalg.norm(reference, axis=-1)
+        require(np.isfinite(area).all() and np.all(reference_norm > 0),
+                "invalid VWiS reconstruction face vector")
+        error = np.linalg.norm(area - reference, axis=-1)
+        relative = linf(error / reference_norm)
+        require(relative <= 1e-9, "VWiS reconstruction area disagrees with the conservative face geometry")
+        areas.append(area)
+        differences.append({"max_absolute_difference": linf(error), "max_relative_difference": relative})
+    return replace(geometry, areas=areas), dict(zip("ijk", differences))
+
+
+def read_les_seed(path, geometry):
+    payload = path.read_bytes()
+    values = np.asarray(payload.split(), dtype=float)
+    shapes = [area.shape[:3] for area in geometry.areas]
+    sizes = [math.prod(shape) for shape in shapes]
+    require(values.size == sum(sizes) and np.isfinite(values).all(), "invalid LES seed face data")
+    fields = [field.reshape(shape) for field, shape in zip(np.split(values, np.cumsum(sizes)[:-1]), shapes)]
+    return fields, hashlib.sha256(payload).hexdigest()
+
+
+def validate_les_seed(flux, base_flux, geometry):
+    require(np.array_equal(flux[0][..., 0], flux[0][..., -1]), "LES seed periodic face copies differ")
+    require(np.array_equal(flux[1][:, [0, -1]], base_flux[1][:, [0, -1]]) and
+            np.array_equal(flux[2][[0, -1]], base_flux[2][[0, -1]]),
+            "LES seed changed a physical boundary face flux")
+    section_error = linf(flux[2].sum(axis=(1, 2)) - INFLOW)
+    net = signed_net_flux(flux)
+    divergence = linf(net / geometry.volume)
+    require(section_error <= 1e-13 and linf(net) < 1e-13 and divergence < LIMITS["divergence"],
+            "LES seed does not preserve section flux and cell continuity")
+    velocity = recover_velocity(flux, geometry.areas)
+    span_variation = np.ptp(velocity, axis=2).max(axis=(0, 1))
+    require(np.all(span_variation > 1e-3), "LES seed lacks three-dimensional velocity variation")
+    return {"section_flux_linf_error": section_error, "divergence_linf": divergence,
+            "span_velocity_variation": span_variation.tolist()}
 
 
 def audit_geometry(directory):
@@ -95,8 +204,11 @@ def check_header(report, args, inputs, fingerprint):
             report["pressure_preconditioner"] == options["pressure_preconditioner"],
             "invalid pressure preconditioner")
     work = report["audit_discrete_work"]
-    require(type(work) is bool and (not work or (args.scheme != "vwis_bdf2" and report["discretization"] == "vwis")),
-            "CN discrete work is incompatible with the report")
+    configuration = les_configuration(report, getattr(args, "les_model", "none"))
+    require(type(work) is bool and
+            (not work or (configuration is None and args.scheme != "vwis_bdf2" and
+                          report["discretization"] == "vwis")), "CN discrete work is incompatible with the report")
+    return configuration
 
 
 def check_clock(row, step, dt, scheme):
@@ -188,9 +300,10 @@ def check_physics(row, section_count, native):
     return limits
 
 
-def check_snapshot(snapshot, row, geometry, outlet):
+def check_snapshot(snapshot, row, geometry, outlet, recovery_geometry=None):
     step = row["step"]
-    state = read_snapshot(snapshot, row, geometry)
+    require_no_les(snapshot, f"snapshot {step}")
+    state = read_snapshot(snapshot, row, recovery_geometry or geometry)
     u, p, flux, _ = state
     physics = snapshot_physics(u, p, flux, geometry, outlet)
     ghosts = np.asarray(snapshot["wall_ghost_velocity"]).reshape(2, 3, u.shape[0], u.shape[2]).transpose(2, 0, 3, 1)
@@ -220,7 +333,7 @@ def audit(args):
     report_sha256 = hashlib.sha256(payload).hexdigest()
     report = json.loads(payload)
     del payload
-    check_header(report, args, inputs, geometry.fingerprint())
+    configuration = check_header(report, args, inputs, geometry.fingerprint())
     native = args.scheme != "coupled_cn"
     volume = np.asarray(report["volume"]).reshape(geometry.volume.shape)
     require(np.isfinite(volume).all() and np.min(volume) > 0, "invalid reported cell volume")
@@ -230,6 +343,19 @@ def audit(args):
     seed_flux, seed_u = full_initial_fields(geometry.nodes, geometry.areas, outlet)
     require(all(np.array_equal(a, b) for a, b in zip(seed_flux, staged_flux(args.inputs, geometry.areas))),
             "staged flux does not match the independently regenerated seed")
+    recovery_geometry, area_differences = geometry, None
+    seed_sha = inputs["initial_faces_sha256"]
+    seed_path = getattr(args, "les_seed", None)
+    seed_checks = None
+    require(seed_path is None or configuration is not None, "--les-seed requires an enabled LES model")
+    if configuration is not None:
+        if report["discretization"] == "vwis":
+            recovery_geometry, area_differences = vwis_reconstruction_geometry(geometry)
+        if seed_path is not None:
+            explicit_seed, seed_sha = read_les_seed(seed_path, geometry)
+            seed_checks = validate_les_seed(explicit_seed, seed_flux, recovery_geometry)
+            seed_flux = explicit_seed
+        seed_u = recover_velocity(seed_flux, recovery_geometry.areas)
 
     series = report["series"]
     interval = report["snapshot_interval"]
@@ -248,8 +374,12 @@ def audit(args):
     physics_max = {}
     previous = None
     previous_step = -1
+    les_steps = []
     for step, row in enumerate(series):
         check_clock(row, step, args.dt, args.scheme)
+        les = check_les_step(row, configuration, series[step-1]["velocity_time"] if step else None)
+        if les is not None:
+            les_steps.append(les)
         check_solver(row, report["solver_options"], args.solver, native, builds)
         errors = check_physics(row, geometry.nodes.shape[0], native)
         errors.update((key, abs(row[key])) for key in extra_maxima)
@@ -261,7 +391,7 @@ def audit(args):
         work = discrete_work_sample(row, step in work_steps, outlet, volume.size)
         if step not in snapshots:
             continue
-        state, measured = check_snapshot(snapshots[step], row, geometry, outlet)
+        state, measured = check_snapshot(snapshots[step], row, geometry, outlet, recovery_geometry)
         for key, value in measured.items():
             physics_max[key] = max(physics_max.get(key, 0.0), value)
         u, p, flux, _ = state
@@ -270,7 +400,7 @@ def audit(args):
                     max(linf(a-b) for a, b in zip(flux, seed_flux)) < 1e-13,
                     "published initial snapshot does not match the seed")
         if previous is not None:
-            increment = kinematic_increment(previous, state, geometry)
+            increment = kinematic_increment(previous, state, recovery_geometry)
             if work is not None and previous_step+1 == step:
                 expected = increment["kinetic_energy"]["actual"]
                 tolerance = 2*KINEMATIC_ROUNDOFF*max(1.0, row["kinetic_energy"], series[step-1]["kinetic_energy"])
@@ -294,10 +424,10 @@ def audit(args):
     for key in (*SOLVER_METRICS, "iterations", "pressure_iterations"):
         values = [row[key] for row in series[1:]]
         stats[key] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
-    return {
+    result = {
         "status": "PASS", "report": str(args.report), "report_sha256": report_sha256,
         "inputs": str(args.inputs), "grid_sha256": inputs["grid_sha256"],
-        "initial_faces_sha256": inputs["initial_faces_sha256"], "mesh_shape": report["shape"], "outlet": outlet,
+        "initial_faces_sha256": seed_sha, "mesh_shape": report["shape"], "outlet": outlet,
         "backend": report["backend"], "nprocs": report["nprocs"], "time_scheme": args.scheme, "solver": args.solver,
         "solver_options": report["solver_options"], "zero_padded_outlet_corners": args.expect_zero_outlet_corners,
         "steps": args.steps, "dt": args.dt, "final_time": final["velocity_time"], "final_pressure_time": final["pressure_time"],
@@ -310,6 +440,19 @@ def audit(args):
                            "relative_drift": (energy[-1]-energy[0])/energy[0]},
         "final_velocity_change_linf": change,
     }
+    if configuration is not None:
+        result["les"] = {
+            "configuration": configuration,
+            "seed": {"path": str(seed_path if seed_path is not None else args.inputs / "initial_faces.dat"),
+                     "sha256": seed_sha, "prepared_faces_sha256": inputs["initial_faces_sha256"],
+                     "three_dimensional_seed_checks": seed_checks},
+            "step_extrema": {key: {"min": min(row[key] for row in les_steps),
+                                   "max": max(row[key] for row in les_steps)}
+                             for key in LES_STATISTICS},
+            "reconstruction_area_differences": area_differences,
+            "wall_viscous_force_scope": "molecular_stress_estimate",
+        }
+    return result
 
 
 def main():
@@ -324,6 +467,10 @@ def main():
     parser.add_argument("--ranks", type=int)
     parser.add_argument("--backend", choices=("cpu", "cuda"))
     parser.add_argument("--expect-zero-outlet-corners", action="store_true")
+    parser.add_argument("--les-model", choices=LES_MODELS, default="none",
+                        help="expected LES model in the report (default: none)")
+    parser.add_argument("--les-seed", type=Path,
+                        help="explicit three-dimensional face flux file for an enabled LES run")
     args = parser.parse_args()
     if not (args.steps >= 2 and math.isfinite(args.dt) and args.dt > 0 and (args.ranks is None or args.ranks > 0)):
         parser.error("use at least two steps, a finite positive dt, and a positive rank count")

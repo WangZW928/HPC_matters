@@ -35,6 +35,7 @@ using amrex::ParallelDescriptor::IOProcessor;
 using amrex::ParallelDescriptor::IOProcessorNumber;
 constexpr char magic_v1[] = "avwis-general-checkpoint-v1";
 constexpr char magic_v2[] = "avwis-general-checkpoint-v2";
+constexpr char magic_v3[] = "avwis-general-checkpoint-v3";
 constexpr char scheme[] = "general-crank-nicolson-full-midpoint-v1";
 constexpr char compatible_scheme[] = "compatible-cell-implicit-midpoint-v1";
 constexpr char const* flux_names[]{"Fx", "Fy", "Fz"};
@@ -47,7 +48,8 @@ bool native(GeneralCheckpointIdentity const& id)
 
 bool use_v1(GeneralCheckpointIdentity const& id)
 {
-    return !native(id) && !id.vwis_stencil && id.stores_pressure_sample;
+    return id.les.model == LESModel::None && !native(id) && !id.vwis_stencil &&
+           id.stores_pressure_sample;
 }
 
 template<class Field>
@@ -175,7 +177,7 @@ std::string contract(GeneralCheckpointIdentity const& id)
 {
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<Real>::max_digits10)
-        << (use_v1(id) ? magic_v1 : magic_v2) << '\n';
+        << (id.les.model != LESModel::None ? magic_v3 : use_v1(id) ? magic_v1 : magic_v2) << '\n';
     if (use_v1(id)) {
         out << (id.local_conservation ? compatible_scheme : scheme);
         if (id.energy_constraint) out << "+midpoint-energy-v1";
@@ -183,6 +185,13 @@ std::string contract(GeneralCheckpointIdentity const& id)
         out << time_method_name(id.time_method) << ' ' << id.vwis_stencil << ' '
             << id.inlet_history << ' ' << id.zero_padded_restart << ' ' << id.stores_pressure_sample
             << ' ' << id.zero_padded_outlet_corners;
+    }
+    if (id.les.model != LESModel::None) {
+        out << '\n' << les_model_name(id.les.model) << ' ' << les_filter_name(id.les.filter) << ' '
+            << les_average_name(id.les.average) << ' ' << id.les.cs2 << ' ' << id.les.max_cs2
+            << ' ' << id.les.epsilon;
+        // Ucat and inlet history were reconstructed with this face arithmetic.
+        if (id.vwis_stencil) out << " vwis-reconstruction-area-v1";
     }
     out << '\n' << MetricData::discretization_version << '\n'
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real)
@@ -235,6 +244,9 @@ void check_timestamps(GeneralCheckpointIdentity const& identity, int step, Real 
 void check_history_contract(GeneralCheckpointIdentity const& id,
                             VWiSIncrementalHistory const* history)
 {
+    validate_les_options(id.les);
+    require(id.les.model == LESModel::None || !(id.local_conservation || id.energy_constraint),
+            "invalid LES advance contract");
     require(bool(history) == native(id) && (!id.inlet_history || history) &&
             (!id.zero_padded_outlet_corners || (history && !id.zero_padded_restart)) &&
             (!history || (history->zero_padded_restart == id.zero_padded_restart &&
@@ -333,8 +345,12 @@ GeneralPressureSample read_general_checkpoint(
         return read_text(root / "Header");
     });
     auto const prefix = contract(id);
-    require(header.compare(0, prefix.size(), prefix) == 0,
-            "geometry, boundary, precision, or advance contract mismatch");
+    if (header.compare(0, prefix.size(), prefix) != 0) {
+        bool const les_contract = id.les.model != LESModel::None || header.rfind(magic_v3, 0) == 0;
+        require(false, les_contract ?
+                "geometry, boundary, precision, or advance contract mismatch (including LES controls)" :
+                "geometry, boundary, precision, or advance contract mismatch");
+    }
     std::istringstream data(header.substr(prefix.size()));
     int step = 0;
     Real time = 0, pressure_time = 0;

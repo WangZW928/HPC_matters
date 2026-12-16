@@ -8,7 +8,9 @@ import unittest
 
 import numpy as np
 
-from vwis_time_refinement import SOLVER_CONTROLS, check_report, read_fields, second_order
+from vwis_time_refinement import (
+    LES_LEVEL_STEPS, SOLVER_CONTROLS, check_report, les_first_order, read_fields, refinement_steps, second_order,
+)
 
 
 def trajectory(scheme):
@@ -76,6 +78,87 @@ class NativeRefinementTest(unittest.TestCase):
             report["series"][2][key] = value
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "invalid residual"):
                 check_report(report, "vwis_cn", 8, "cpu", 1, "normal_ldlt")
+
+    def test_les_requires_explicit_consistent_configuration(self):
+        for model in ("smagorinsky", "dynamic"):
+            report = trajectory("vwis_bdf2")
+            report["les"] = dict(model=model, filter="full", average="local", cs2=.01, max_cs2=.5, epsilon=1e-7)
+            old_time = 0
+            for row in report["series"]:
+                row["les"] = dict(time=old_time, cs2_min=.01, cs2_max=.01, eddy_viscosity_min=.005,
+                                  eddy_viscosity_max=.006, modeled_dissipation=.125 + row["step"]*.001,
+                                  discrete_work=-.5, boundary_work=0, interior_work=-.5,
+                                  outlet_work=0, work_residual=0)
+                old_time = row["time"]
+
+            def checked(other, requested=model):
+                return check_report(other, "vwis_bdf2", 8, "cpu", 1, "normal_ldlt", requested)
+
+            with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+                checked(report, "none")
+            with self.assertRaisesRegex(RuntimeError, "expected LES model"):
+                checked(trajectory("vwis_bdf2"))
+            self.assertEqual(checked(report)["les"]["configuration"], report["les"])
+            for mutation, reason in (
+                (lambda r: r["series"][3].pop("les"), "missing.*statistics"),
+                (lambda r: r["series"][1]["les"].update(time=.01), "incoming velocity endpoint"),
+                (lambda r: r["series"][7]["les"].update(modeled_dissipation=-1), "invalid LES extrema"),
+                (lambda r: r["series"][4]["les"].update(work_residual=.001), "work do not close"),
+                (lambda r: r["series"][4]["les"].update(outlet_work=.001), "closed channel"),
+            ):
+                other = deepcopy(report)
+                mutation(other)
+                with self.subTest(model=model, reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                    checked(other)
+            stagnant = deepcopy(report)
+            for row in stagnant["series"]:
+                row["les"]["modeled_dissipation"] = .125
+            with self.assertRaisesRegex(RuntimeError, "nontrivial evolving dissipation"):
+                checked(stagnant)
+        without_les = trajectory("vwis_bdf2")
+        without_les["series"][0]["les"] = None
+        with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+            check_report(without_les, "vwis_bdf2", 8, "cpu", 1, "normal_ldlt")
+
+    def test_les_levels_are_fixed(self):
+        self.assertEqual(refinement_steps("none", None), (8, 16, 32, 64, 128))
+        self.assertEqual(refinement_steps("none", 3), (8, 16, 32))
+        for model in ("dynamic", "smagorinsky"):
+            self.assertEqual(refinement_steps(model, None), LES_LEVEL_STEPS)
+            self.assertEqual(refinement_steps(model, 9), LES_LEVEL_STEPS)
+            with self.assertRaisesRegex(RuntimeError, "all nine fixed levels"):
+                refinement_steps(model, 5)
+        with self.assertRaisesRegex(RuntimeError, "3 or 5 levels"):
+            refinement_steps("none", 9)
+
+    def test_les_refinement_uses_the_finest_triplet_and_field_scale(self):
+        fields = []
+        for steps in LES_LEVEL_STEPS:
+            # The early levels are dominated by a quadratic term. Only the
+            # finest triplet is used to test the asymptotic linear signal.
+            error = 1e-6*(1/steps + 48/steps**2)
+            fields.append({key: np.array([scale*(1+error), scale*(2+error)])
+                           for key, scale in (("F", 1e-4), ("Ucat", 1), ("P", .1))})
+        result = les_first_order(fields, LES_LEVEL_STEPS)
+        self.assertLess(result["F"]["successive_differences_rms"][-1], 1e-13)
+        self.assertGreater(result["F"]["observed_orders"][0], 1.2)
+        self.assertEqual(result["F"]["triples"][-1]["steps"], [512, 1024, 2048])
+
+        with self.assertRaisesRegex(RuntimeError, "all nine fixed levels"):
+            les_first_order(fields[:-1], LES_LEVEL_STEPS[:-1])
+        unresolved = deepcopy(fields)
+        unresolved[-1]["F"] = unresolved[-2]["F"].copy()
+        with self.assertRaisesRegex(RuntimeError, "F:.*unresolved"):
+            les_first_order(unresolved, LES_LEVEL_STEPS)
+        out_of_order = deepcopy(fields)
+        out_of_order[1]["Ucat"], out_of_order[2]["Ucat"] = out_of_order[2]["Ucat"], out_of_order[1]["Ucat"]
+        with self.assertRaisesRegex(RuntimeError, "Ucat:.*must decrease"):
+            les_first_order(out_of_order, LES_LEVEL_STEPS)
+        quadratic = deepcopy(fields)
+        for row, steps in zip(quadratic, LES_LEVEL_STEPS):
+            row["P"] = np.array([1.+steps**-2, 2.+steps**-2])
+        with self.assertRaisesRegex(RuntimeError, "P:.*finest LES order"):
+            les_first_order(quadratic, LES_LEVEL_STEPS)
 
     def test_field_header_indices_continuity_and_pressure_gauge(self):
         grid = 4

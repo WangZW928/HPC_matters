@@ -73,6 +73,92 @@ GeneralTimeMethod read_general_time_options(amrex::ParmParse const& input,
     return selected;
 }
 
+LESOptions read_general_les_options(amrex::ParmParse const& input)
+{
+    LESOptions options;
+    std::string model = "none", filter = "full", average = "local";
+    input.query("les_model", model);
+    input.query("les_filter", filter);
+    input.query("les_average", average);
+    if (model == "smagorinsky") options.model = LESModel::Smagorinsky;
+    else if (model == "dynamic") options.model = LESModel::Dynamic;
+    else if (model != "none") {
+        throw std::invalid_argument("les_model must be none, smagorinsky or dynamic");
+    }
+    if (filter == "ik") options.filter = LESFilter::IK;
+    else if (filter != "full") {
+        throw std::invalid_argument("les_filter must be full or ik");
+    }
+    if (average == "i") options.average = LESAverage::I;
+    else if (average == "j") options.average = LESAverage::J;
+    else if (average == "k") options.average = LESAverage::K;
+    else if (average == "ik") options.average = LESAverage::IK;
+    else if (average != "local") {
+        throw std::invalid_argument("les_average must be local, i, j, k or ik");
+    }
+    input.query("les_cs2", options.cs2);
+    input.query("les_max_cs2", options.max_cs2);
+    input.query("les_epsilon", options.epsilon);
+    validate_les_options(options);
+    return options;
+}
+
+char const* les_model_name(LESModel model)
+{
+    switch (model) {
+    case LESModel::None: return "none";
+    case LESModel::Smagorinsky: return "smagorinsky";
+    case LESModel::Dynamic: return "dynamic";
+    }
+    throw std::invalid_argument("unknown LES model");
+}
+
+char const* les_filter_name(LESFilter filter)
+{
+    switch (filter) {
+    case LESFilter::Full: return "full";
+    case LESFilter::IK: return "ik";
+    }
+    throw std::invalid_argument("unknown LES filter");
+}
+
+char const* les_average_name(LESAverage average)
+{
+    switch (average) {
+    case LESAverage::Local: return "local";
+    case LESAverage::I: return "i";
+    case LESAverage::J: return "j";
+    case LESAverage::K: return "k";
+    case LESAverage::IK: return "ik";
+    }
+    throw std::invalid_argument("unknown LES average");
+}
+
+void write_les_options(std::ostream& out, LESOptions const& options)
+{
+    if (options.model == LESModel::None) return;
+    out << ",\"les\":{\"model\":\"" << les_model_name(options.model)
+        << "\",\"filter\":\"" << les_filter_name(options.filter)
+        << "\",\"average\":\"" << les_average_name(options.average) << '"'
+        << ",\"cs2\":" << options.cs2 << ",\"max_cs2\":" << options.max_cs2
+        << ",\"epsilon\":" << options.epsilon << '}';
+}
+
+void write_les_statistics(std::ostream& out, GeneralLESStep const& les)
+{
+    auto const& stats = les.statistics;
+    out << "\"time\":" << les.time
+        << ",\"cs2_min\":" << stats.cs2_min << ",\"cs2_max\":" << stats.cs2_max
+        << ",\"eddy_viscosity_min\":" << stats.eddy_viscosity_min
+        << ",\"eddy_viscosity_max\":" << stats.eddy_viscosity_max
+        << ",\"modeled_dissipation\":" << stats.modeled_dissipation
+        << ",\"discrete_work\":" << stats.discrete_work
+        << ",\"boundary_work\":" << stats.boundary_work
+        << ",\"outlet_work\":" << stats.outlet_work
+        << ",\"interior_work\":" << stats.interior_work
+        << ",\"work_residual\":" << stats.work_residual;
+}
+
 char const* time_method_name(GeneralTimeMethod method)
 {
     switch (method) {
@@ -137,6 +223,16 @@ void validate_accepted_time_step(GeneralTimeMethod method, GeneralAdvanceState c
     if (result.time_coefficient != coefficient || state.pressure_time != result.pressure_time ||
         std::abs(state.pressure_time - expected) > slop) {
         throw std::runtime_error("inconsistent accepted pressure time or integration coefficient");
+    }
+    if (result.les) {
+        auto const& les = *result.les;
+        auto const& stats = les.statistics;
+        if (les.time + dt != state.time) throw std::runtime_error("inconsistent LES evaluation time");
+        for (Real const value : {les.time, stats.cs2_min, stats.cs2_max, stats.eddy_viscosity_min,
+                                 stats.eddy_viscosity_max, stats.modeled_dissipation, stats.discrete_work,
+                                 stats.boundary_work, stats.outlet_work, stats.interior_work, stats.work_residual}) {
+            if (!std::isfinite(value)) throw std::runtime_error("nonfinite LES diagnostics");
+        }
     }
     for (Real const value : {state.time, state.pressure_time, result.fixed_point_error,
                             result.momentum_defect, result.pressure.residual_l2,

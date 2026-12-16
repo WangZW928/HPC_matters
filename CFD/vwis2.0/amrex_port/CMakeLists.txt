@@ -743,6 +743,7 @@ set(general_advance_sources
     src/AVWiSGeneralAdvance.cpp
     src/AVWiSFaceNonlinear.cpp
     src/AVWiSGeneralMomentum.cpp
+    src/AVWiSLES.cpp
     src/AVWiSCompatibleAdvance.cpp)
 add_library(avwis_general_advance STATIC ${general_advance_sources})
 target_link_libraries(avwis_general_advance PUBLIC avwis_general_pressure_solve avwis_general_velocity_boundary)
@@ -769,6 +770,21 @@ if (BUILD_TESTING)
         set_source_files_properties(${general_momentum_test} PROPERTIES LANGUAGE CUDA)
         set_target_properties(avwis_general_momentum_contract PROPERTIES
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    set(les_test tests/curvilinear/LESContract.cpp)
+    add_executable(avwis_les_contract ${les_test})
+    target_link_libraries(avwis_les_contract PRIVATE avwis_general_advance avwis_metric)
+    if (AMReX_CUDA)
+        set_source_files_properties(${les_test} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_les_contract PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    add_test(NAME avwis_les_contract COMMAND avwis_les_contract)
+    if (AMReX_MPI)
+        add_test(NAME avwis_les_contract_mpi
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_les_contract> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(avwis_les_contract_mpi PROPERTIES PROCESSORS 2)
     endif()
     add_test(NAME avwis_general_momentum_contract COMMAND avwis_general_momentum_contract)
     add_test(NAME avwis_general_flow_audit
@@ -1105,6 +1121,19 @@ if (BUILD_TESTING)
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_test.py")
         add_test(NAME avwis_native_time_oracle_snapshots_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_snapshots_test.py")
+    endif()
+    add_test(NAME avwis_les_flow_audit
+             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/les_flow_audit.py"
+                 --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                 --work "${CMAKE_CURRENT_BINARY_DIR}/les_flow_audit")
+    set_tests_properties(avwis_les_flow_audit PROPERTIES TIMEOUT 180)
+    if (AMReX_MPI)
+        add_test(NAME avwis_les_flow_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/les_flow_audit.py"
+                     --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                     --work "${CMAKE_CURRENT_BINARY_DIR}/les_flow_audit_mpi"
+                     --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
+        set_tests_properties(avwis_les_flow_audit_mpi PROPERTIES TIMEOUT 180 PROCESSORS 2)
     endif()
     add_test(NAME avwis_vwis_time_restart_audit
              COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_restart_audit.py"

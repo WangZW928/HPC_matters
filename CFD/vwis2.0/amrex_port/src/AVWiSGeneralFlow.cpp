@@ -271,36 +271,38 @@ void write_fields(std::string const& path, Box const& domain, Faces const& flux,
     check_io(ok);
 }
 
-bool unchanged(MultiFab const& current, MultiFab const& original)
+bool unchanged(MultiFab const& current, MultiFab const& original, bool with_halos = true)
 {
-    MultiFab difference(current.boxArray(),current.DistributionMap(),current.nComp(),current.nGrow());
-    MultiFab::Copy(difference,current,0,0,current.nComp(),current.nGrow());
-    MultiFab::Subtract(difference,original,0,0,current.nComp(),current.nGrow());
+    int const ghosts = with_halos ? current.nGrow() : 0;
+    MultiFab difference(current.boxArray(),current.DistributionMap(),current.nComp(),ghosts);
+    MultiFab::Copy(difference,current,0,0,current.nComp(),ghosts);
+    MultiFab::Subtract(difference,original,0,0,current.nComp(),ghosts);
     for (int c=0; c<current.nComp(); ++c)
-        if (difference.norm0(c,current.nGrow())!=0) return false;
+        if (difference.norm0(c,ghosts)!=0) return false;
     return true;
 }
 
-MultiFab snapshot(MultiFab const& field)
+MultiFab snapshot(MultiFab const& field, bool with_halos = true)
 {
     if (!field.isDefined()) return {};
     MultiFab copy(field.boxArray(),field.DistributionMap(),field.nComp(),field.nGrow());
-    MultiFab::Copy(copy,field,0,0,field.nComp(),field.nGrow());
+    MultiFab::Copy(copy,field,0,0,field.nComp(),with_halos ? field.nGrow() : 0);
     return copy;
 }
 
-bool same_history_field(MultiFab const& current, MultiFab const& previous)
+bool same_snapshot_field(MultiFab const& current, MultiFab const& previous, bool with_halos = true)
 {
     return current.isDefined() == previous.isDefined() &&
            (!current.isDefined() || (current.boxArray() == previous.boxArray() &&
            current.DistributionMap() == previous.DistributionMap() &&
            current.nGrowVect() == previous.nGrowVect() &&
-           current.nComp() == previous.nComp() && unchanged(current, previous)));
+           current.nComp() == previous.nComp() && unchanged(current, previous, with_halos)));
 }
 
 template<class Step>
 void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
-                     VWiSIncrementalHistory const* history, Step const& advance)
+                     VWiSIncrementalHistory const* history, LESDiagnostics const* les,
+                     Step const& advance)
 {
     auto const old_p=snapshot(state.pressure), old_u=snapshot(state.velocity);
     Faces const old_f{snapshot(*state.flux[0]),snapshot(*state.flux[1]),snapshot(*state.flux[2])};
@@ -317,6 +319,19 @@ void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
     if (history) {
         for (int d = 0; d < 3; ++d) old_history[d] = snapshot(history->previous_flux[d]);
     }
+    auto const les_fields = [](LESDiagnostics const& output) {
+        return Array<MultiFab const*,9>{&output.cs2, &output.eddy_viscosity, &output.strain_magnitude,
+            &output.stress, &output.traction[0], &output.traction[1], &output.traction[2],
+            &output.lm, &output.mm};
+    };
+    std::optional<Array<MultiFab,9>> old_les;
+    if (les) {
+        old_les.emplace();
+        auto const fields = les_fields(*les);
+        // Only valid LES fields are published. The eddy-viscosity scratch
+        // halo can contain unused exterior cells.
+        for (std::size_t i = 0; i < fields.size(); ++i) (*old_les)[i] = snapshot(*fields[i], false);
+    }
     options.max_iterations=1;
     options.absolute_tolerance=1e-30;
     options.relative_tolerance=1e-30;
@@ -327,7 +342,8 @@ void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
     bool const newton_failure = newton &&
         (failed.status == Status::LinearFailure || failed.status == Status::LineSearchFailure);
     Real const offset = options.vwis_time_scheme == VWiSTimeScheme::BDF2 && step > 0 ? 1 : .5;
-    if (failed.converged || !(met_limit || newton_failure) || failed.pressure_time != time+offset*options.dt)
+    if (failed.converged || failed.les || !(met_limit || newton_failure) ||
+        failed.pressure_time != time+offset*options.dt)
         throw std::runtime_error("rollback did not reach its nonlinear rejection: "+
                                  advance_failure_message(step+1,failed));
     require(state.time==time && state.step==step && state.pressure_time==pressure_time &&
@@ -335,14 +351,20 @@ void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
             "general-flow failed step changed pressure, velocity, time, or step");
     for (int d=0; d<3; ++d)
         require(unchanged(*state.flux[d],old_f[d]), "general-flow failed step changed flux");
+    if (les) {
+        auto const fields = les_fields(*les);
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            require(same_snapshot_field(*fields[i],(*old_les)[i],false), "failed step changed accepted LES fields");
+        }
+    }
     if (history) {
-        require(same_history_field(history->previous_velocity,old_inlet) &&
+        require(same_snapshot_field(history->previous_velocity,old_inlet) &&
                 history->previous_step == previous_step && history->previous_time == previous_time &&
                 history->previous_dt == previous_dt && history->zero_padded_restart == zero_padding &&
                 history->zero_padded_outlet_corners == zero_padded_outlet_corners,
                 "general-flow failed step changed native history");
         for (int d = 0; d < 3; ++d)
-            require(same_history_field(history->previous_flux[d],old_history[d]),
+            require(same_snapshot_field(history->previous_flux[d],old_history[d]),
                     "general-flow failed step changed flux history");
     }
 }
@@ -357,6 +379,7 @@ void run()
     std::string report_path="general_flow.json", field_path;
     Real sample_time=-1, max_initial_projection_energy_loss=1;
     bool rollback=false, local_conservation=false, zero_padded_restart=false;
+    bool les_statistics = true;
     GeneralAdvanceOptions options;
     options.dt=.01;
     options.viscosity=.01;
@@ -378,6 +401,8 @@ void run()
     pp.query("energy_constraint",options.energy_constraint);
     pp.query("local_conservation",local_conservation);
     auto const time_method = read_general_time_options(pp, options);
+    options.les = read_general_les_options(pp);
+    pp.query("les_statistics",les_statistics);
     bool const native = time_method != GeneralTimeMethod::CoupledCN;
     pp.query("vwis_zero_padded_restart",zero_padded_restart);
     require(!zero_padded_restart || native, "vwis_zero_padded_restart requires a native time_scheme");
@@ -397,6 +422,9 @@ void run()
     pp.query("pressure_absolute_tolerance",options.pressure.absolute_tolerance);
     pp.query("audit_energy_budget",options.audit_energy_budget);
     pp.query("pressure_max_iterations", options.pressure.max_iterations);
+    require(options.les.model == LESModel::None ||
+            !(local_conservation || options.energy_constraint || options.audit_energy_budget),
+            "LES requires face-authoritative flow without the coupled energy constraint or power audit");
     require(!native || !(local_conservation || options.energy_constraint || options.audit_energy_budget),
             "native time_scheme requires face-authoritative flow without the coupled energy accounting");
     require(!local_conservation || options.nonlinear_solver == GeneralNonlinearSolver::Picard,
@@ -531,11 +559,17 @@ void run()
     Real const total_volume=volume.sum(0);
     auto const volume_range=volume.max(0)-volume.min(0);
 
+    // Use the native face arithmetic for reconstruction and LES when the
+    // momentum stencil is native. Keep MetricData for conservative metrics.
+    std::optional<Faces> native_areas;
+    if (native && options.les.model != LESModel::None) {
+        native_areas.emplace(build_vwis_reconstruction_areas(metric));
+    }
     FaceView areas{}, coefficients{};
     Faces flux, wall_targets;
     Real max_cross_coefficient=0;
     for (int d=0; d<3; ++d) {
-        areas[d]=&metric.face_area_vector_fc(d);
+        areas[d]=native_areas ? &(*native_areas)[d] : &metric.face_area_vector_fc(d);
         coefficients[d]=&metric.face_gradient_metric_fc(d);
         flux[d].define(areas[d]->boxArray(),distribution,1,0);
         wall_targets[d].define(areas[d]->boxArray(),distribution,1,0);
@@ -577,7 +611,7 @@ void run()
     GeneralCheckpointIdentity const checkpoint_identity{
         metric.mapping_id(), grid_fingerprint, {n[0], n[1], n[2]}, {periodic[0], periodic[1], periodic[2]},
         boundary_identity, options.dt, options.viscosity, requested_sample_time, options.energy_constraint,
-        local_conservation, time_method, native, false, zero_padded_restart};
+        local_conservation, time_method, native, false, zero_padded_restart, true, false, options.les};
     GeneralPressureSample sample;
     GeneralAdvanceResult projection;
     Real unprojected_energy=0;
@@ -695,6 +729,7 @@ void run()
                    << ",\"max_linear_iterations\":" << options.max_linear_iterations;
         if (options.nonlinear_solver == GeneralNonlinearSolver::Anderson)
             report << ",\"anderson_depth\":" << options.krylov_restart;
+        write_les_options(report,options.les);
         report << ",\"initial\":{";
         write_measure(report,initial);
         report << "},\"series\":[";
@@ -705,17 +740,24 @@ void run()
     auto const time_slop=std::min(options.dt/8,
         8*std::numeric_limits<Real>::epsilon()*steps*(steps*options.dt));
     GeneralPressureWorkspace pressure_workspace;
-    auto const advance=[&](GeneralAdvanceOptions const& controls, CompatibleAdvanceDiagnostics* diagnostics) {
+    auto const advance=[&](GeneralAdvanceOptions const& controls, CompatibleAdvanceDiagnostics* diagnostics,
+                           LESDiagnostics* les_diagnostics) {
         if (local_conservation)
             return advance_compatible_flow(state,grid,velocity_bc,controls,compatible_workspace,diagnostics);
         if (history)
             return GeneralAdvanceResult(advance_vwis_incremental_flow(
-                state,grid,velocity_bc,controls,*history,{},&pressure_workspace));
-        return advance_general_flow(state,grid,velocity_bc,pressure_bc,controls,{},&pressure_workspace);
+                state,grid,velocity_bc,controls,*history,{},&pressure_workspace,nullptr,les_diagnostics));
+        return advance_general_flow(state,grid,velocity_bc,pressure_bc,controls,
+                                    {},&pressure_workspace,les_diagnostics);
     };
     for (int nstep = initial_step+1; nstep <= stop_after; ++nstep) {
         CompatibleAdvanceDiagnostics local;
-        auto const update=advance(options,&local);
+        std::optional<LESDiagnostics> les_probe;
+        if (rollback && nstep == initial_step+1 && options.les.model != LESModel::None) {
+            les_probe.emplace();
+        }
+        auto* les_diagnostics = les_probe ? &*les_probe : nullptr;
+        auto const update=advance(options,&local,les_diagnostics);
         if (!update.converged || update.status!=GeneralAdvanceResult::Status::Converged)
             throw std::runtime_error(advance_failure_message(nstep,update));
         validate_accepted_time_step(time_method,state,update,options.dt);
@@ -741,8 +783,8 @@ void run()
             previous_pressure_time=update.pressure_time;
         }
         if (rollback && nstep == initial_step+1) {
-            verify_rollback(state,options,history,[&](GeneralAdvanceOptions const& controls) {
-                return advance(controls,nullptr);
+            verify_rollback(state,options,history,les_diagnostics,[&](GeneralAdvanceOptions const& controls) {
+                return advance(controls,nullptr,les_diagnostics);
             });
         }
         auto const diagnostics=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
@@ -761,6 +803,11 @@ void run()
                 << ",\"solver_max_divergence\":" << update.max_divergence
                 << ",\"solver_max_boundary_flux_error\":" << update.max_boundary_flux_error;
             write_time_diagnostics(report,time_method,update);
+            if (les_statistics && update.les) {
+                report << ",\"les\":{";
+                write_les_statistics(report,*update.les);
+                report << '}';
+            }
             if (local_conservation) {
                 report << ",\"max_momentum_residual\":" << local.max_momentum_residual
                        << ",\"max_kinetic_residual\":" << local.max_kinetic_residual

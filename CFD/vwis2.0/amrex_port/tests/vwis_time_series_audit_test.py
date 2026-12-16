@@ -3,9 +3,17 @@
 
 from argparse import Namespace
 from copy import deepcopy
+from pathlib import Path
+import tempfile
 import unittest
 
-from vwis_time_series_audit import check_clock, check_header, check_physics, check_solver
+import numpy as np
+
+from vwis_time_series_audit import (
+    Geometry, check_clock, check_header, check_les_step, check_physics, check_solver,
+    checksum, read_les_seed, validate_les_seed, vwis_reconstruction_geometry,
+)
+from vwis_les_seed import curl_seed
 
 
 class TimeSeriesAuditTest(unittest.TestCase):
@@ -65,6 +73,105 @@ class TimeSeriesAuditTest(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, message):
                 check_header({**self.report, **change}, self.args, self.inputs, "example")
+
+    def test_les_model_is_explicit(self):
+        configuration = dict(model="dynamic", filter="ik", average="i", cs2=.01, max_cs2=.5, epsilon=1e-7)
+        with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+            check_header({**self.report, "les": configuration}, self.args, self.inputs, "example")
+        self.args.les_model = "dynamic"
+        with self.assertRaisesRegex(RuntimeError, "expected LES model dynamic"):
+            check_header(self.report, self.args, self.inputs, "example")
+        report = {**self.report, "les": configuration}
+        self.assertEqual(check_header(report, self.args, self.inputs, "example"), configuration)
+        for change, reason in (
+            ({"model": "smagorinsky"}, "expected LES model dynamic"),
+            ({"epsilon": 0}, "invalid LES configuration"),
+            ({"cs2": float("nan")}, "invalid LES configuration"),
+            ({"max_cs2": -1}, "invalid LES configuration"),
+            ({"average": "ij"}, "invalid LES configuration"),
+            ({"cs2": .02}, "incompatible with the selected model"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, reason):
+                check_header({**report, "les": {**configuration, **change}}, self.args, self.inputs, "example")
+        with self.assertRaisesRegex(RuntimeError, "CN discrete work"):
+            check_header({**report, "audit_discrete_work": True}, self.args, self.inputs, "example")
+
+    def test_les_old_clock_and_work(self):
+        configuration = dict(model="dynamic", cs2=.01, max_cs2=.5)
+        les = dict(time=0, cs2_min=0, cs2_max=.1, eddy_viscosity_min=0, eddy_viscosity_max=.02,
+                   modeled_dissipation=.125, discrete_work=-.5, boundary_work=.25, interior_work=-.75,
+                   outlet_work=.125, work_residual=0)
+        row = {**self.row, "les": les}
+        self.assertIs(check_les_step(row, configuration, 0), les)
+        self.assertIsNone(check_les_step({"step": 0}, configuration, None))
+        self.assertIsNone(check_les_step(self.row, None, 0))
+        for model, old_time in ((None, 0), (configuration, None)):
+            with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+                check_les_step(row, model, old_time)
+        with self.assertRaisesRegex(RuntimeError, "missing.*statistics"):
+            check_les_step(self.row, configuration, 0)
+        for change, reason in (
+            ({"time": self.row["velocity_time"]}, "incoming velocity endpoint"),
+            ({"cs2_max": .50001}, "coefficient exceeds its bound"),
+            ({"cs2_max": 0}, "zero LES coefficient"),
+            ({"cs2_min": .2}, "invalid LES extrema"),
+            ({"eddy_viscosity_min": .2}, "invalid LES extrema"),
+            ({"modeled_dissipation": -.1}, "invalid LES extrema"),
+            ({"outlet_work": float("inf")}, "nonfinite compact LES"),
+            ({"interior_work": True}, "nonfinite compact LES"),
+            ({"discrete_work": -.625}, "work do not close"),
+            ({"work_residual": 1e-7}, "work do not close"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, reason):
+                check_les_step({**row, "les": {**les, **change}}, configuration, 0)
+        constant = {**configuration, "model": "smagorinsky", "cs2": .1}
+        check_les_step({**row, "les": {**les, "cs2_min": .1}}, constant, 0)
+        with self.assertRaisesRegex(RuntimeError, "constant Smagorinsky coefficient"):
+            check_les_step(row, constant, 0)
+
+    def test_seed_keeps_boundary_and_integrated_fluxes(self):
+        z, y, x = np.meshgrid(np.linspace(-1, 4, 9), np.linspace(0, 1, 5), np.linspace(-2.5, 2.5, 9),
+                              indexing="ij")
+        geometry = Geometry.from_nodes(np.stack((x, y, z), axis=-1))
+        base = [np.zeros(a.shape[:3]) for a in geometry.areas]
+        base[2] = geometry.areas[2][..., 2].copy()
+        seed = curl_seed(geometry.nodes, base)
+        summary = validate_les_seed(seed, base, geometry)
+        self.assertLess(summary["section_flux_linf_error"], 1e-13)
+        self.assertGreater(min(summary["span_velocity_variation"]), 1e-3)
+        for d, index, message in (
+            (0, (0, 0, -1), "periodic face copies"),
+            (1, (0, 0, 0), "physical boundary"),
+            (2, (1, 0, 0), "section flux and cell continuity"),
+        ):
+            changed = [field.copy() for field in seed]
+            changed[d][index] += .001
+            with self.subTest(direction=d), self.assertRaisesRegex(RuntimeError, message):
+                validate_les_seed(changed, base, geometry)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "faces.dat"
+            with path.open("w") as output:
+                for field in seed:
+                    np.savetxt(output, field.reshape(-1, field.shape[-1]), fmt="%.17g")
+            fields, sha = read_les_seed(path, geometry)
+            self.assertEqual(sha, checksum(path))
+            for field, expected in zip(fields, seed):
+                np.testing.assert_array_equal(field, expected)
+            with path.open("a") as output:
+                output.write("nan\n")
+            with self.assertRaisesRegex(RuntimeError, "invalid LES seed"):
+                read_les_seed(path, geometry)
+
+    def test_vwis_four_point_areas_match_warped_conservative_geometry(self):
+        z, y, x = np.meshgrid(np.linspace(0, 1, 4), np.linspace(0, 1, 4), np.linspace(0, 1, 5),
+                              indexing="ij")
+        geometry = Geometry.from_nodes(np.stack((x, y+.2*x*z, z), axis=-1))
+        recovered, differences = vwis_reconstruction_geometry(geometry)
+        self.assertIs(recovered.volume, geometry.volume)
+        self.assertEqual(set(differences), set("ijk"))
+        for d, (actual, expected) in enumerate(zip(recovered.areas, geometry.areas)):
+            with self.subTest(axis=d):
+                np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=1e-14)
 
     def test_pressure_clocks(self):
         check_clock(self.row, 1, self.args.dt, self.args.scheme)

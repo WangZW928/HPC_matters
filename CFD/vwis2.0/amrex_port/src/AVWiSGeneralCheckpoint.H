@@ -24,6 +24,7 @@ struct GeneralCheckpointIdentity {
     bool zero_padded_restart = false;
     bool stores_pressure_sample = true;
     bool zero_padded_outlet_corners = false;
+    LESOptions les;
 };
 
 struct GeneralPressureSample {
@@ -36,6 +37,8 @@ struct GeneralPressureSample {
 // flux endpoint when the native step needs it. Destination halos are rebuilt
 // after loading. The saved layouts and MPI rank count may differ from the
 // destination. The state and history are published together after validation.
+// Algebraic LES fields are regenerated from that state and history; the
+// checkpoint records the LES configuration used to advance them.
 void write_general_checkpoint(
     std::string const& path, GeneralCheckpointIdentity const& identity,
     GeneralAdvanceState const& state, GeneralPressureSample const& sample,

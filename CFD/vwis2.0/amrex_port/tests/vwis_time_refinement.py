@@ -12,6 +12,7 @@ import tempfile
 import numpy as np
 
 from general_flow_audit import DIVERGENCE_LIMIT, WALL_FLUX_LIMIT, check_measures, require, time_orders
+from vwis_time_series_audit import LES_MODELS, check_les_step, les_configuration, require_no_les
 
 
 GRID = 12
@@ -22,6 +23,9 @@ VISCOSITY = .01
 METHODS = ("vwis_cn", "vwis_bdf2")
 LEVEL_STEPS = (8, 16, 32, 64, 128)
 ORDER_RANGE = (1.90, 2.10)
+LES_LEVEL_STEPS = (*LEVEL_STEPS, 256, 512, 1024, 2048)
+LES_ORDER_RANGE = (0.8, 1.2)
+LES_RELATIVE_RMS_FLOOR = 512 * np.finfo(np.float64).eps
 CLOCK_TOLERANCE = 2e-15
 SOLVER_CONTROLS = {
     "relative_tolerance": 1e-13, "absolute_tolerance": 1e-15, "max_iterations": 40,
@@ -84,7 +88,7 @@ def check_step(row, scheme, step, dt):
             f"step {step}: invalid residual, pressure solve, boundary flux or CFL diagnostics")
 
 
-def check_report(report, scheme, steps, backend, ranks, preconditioner):
+def check_report(report, scheme, steps, backend, ranks, preconditioner, les_model="none"):
     dt = FINAL_TIME/steps
     expected_schema = "avwis-general-flow-v2" if scheme == "vwis_bdf2" else "avwis-general-flow-v1"
     require(report["schema"] == expected_schema and report["status"] == "COMPLETED" and
@@ -106,22 +110,50 @@ def check_report(report, scheme, steps, backend, ranks, preconditioner):
     require(0 <= report["relative_area_closure"] <= 1e-12 and
             all(0 < report[key] < math.inf for key in ("cell_volume_range", "max_cross_coefficient")),
             "missing nonorthogonality, volume variation or metric closure")
+    configuration = les_configuration(report, les_model)
+    if configuration is not None:
+        require(configuration == {"model": les_model, "filter": "full", "average": "local",
+                                  "cs2": .01, "max_cs2": .5, "epsilon": 1e-7},
+                "wrong LES controls for the fixed refinement fixture")
     initial = report["initial"]
+    require_no_les(initial, "initial")
     check_measures(initial, "initial")
     require(initial["energy"] > 0 and initial["pressure_rms"] == 0, "wrong initial vortex or pressure")
+    old_time = 0
+    les_steps = []
     for step, row in enumerate(report["series"], 1):
         check_step(row, scheme, step, dt)
+        les = check_les_step(row, configuration, old_time)
+        if les is not None:
+            require(les["boundary_work"] == les["outlet_work"] == 0,
+                    f"step {step}: stationary closed channel has SGS boundary work")
+            les_steps.append(les)
+        old_time = row["time"]
     final = report["series"][-1]
     require(close_time(final["time"], FINAL_TIME) and report["accepted_time"] == final["time"] and
             report["accepted_pressure_time"] == final["pressure_time"] and
             0 < final["energy"] < initial["energy"] and final["pressure_rms"] > 1e-8,
             "wrong final state, accepted clock, or missing pressure response")
     check_pressure_sample(report, scheme, steps)
-    return {"pressure_bracket": report["pressure_sample_bracket"],
-            "accepted_time": final["time"], "accepted_pressure_time": final["pressure_time"],
-            "initial_energy": initial["energy"], "final_energy": final["energy"],
-            "max_divergence": max(row["max_divergence"] for row in report["series"]),
-            "max_nonlinear_residual_l2": max(row["final_residual_l2"] for row in report["series"])}
+    measures = {"pressure_bracket": report["pressure_sample_bracket"],
+                "accepted_time": final["time"], "accepted_pressure_time": final["pressure_time"],
+                "initial_energy": initial["energy"], "final_energy": final["energy"],
+                "max_divergence": max(row["max_divergence"] for row in report["series"]),
+                "max_nonlinear_residual_l2": max(row["final_residual_l2"] for row in report["series"])}
+    if configuration is not None:
+        dissipation = [row["modeled_dissipation"] for row in les_steps]
+        max_viscosity = max(row["eddy_viscosity_max"] for row in les_steps)
+        require(max_viscosity > 0 and min(dissipation) < max(dissipation),
+                "LES model did not produce nontrivial evolving dissipation")
+        measures["pressure_sample_time"] = report["pressure_sample_time"]
+        measures["les"] = {
+            "configuration": configuration,
+            "first_model_time": les_steps[0]["time"], "last_model_time": les_steps[-1]["time"],
+            "max_eddy_viscosity": max_viscosity,
+            "modeled_dissipation_min": min(dissipation), "modeled_dissipation_max": max(dissipation),
+            "max_abs_work_residual": max(abs(row["work_residual"]) for row in les_steps),
+        }
+    return measures
 
 
 def read_fields(path, scheme, grid=GRID):
@@ -173,6 +205,40 @@ def second_order(fields, steps):
     return orders
 
 
+def les_first_order(fields, steps):
+    require(len(fields) == len(LES_LEVEL_STEPS) and tuple(steps) == LES_LEVEL_STEPS,
+            "LES refinement requires all nine fixed levels from 8 to 2048 steps")
+    result = {}
+    for field in ("F", "Ucat", "P"):
+        reference_rms = float(np.sqrt(np.mean(fields[0][field]**2)))
+        # A field-level roundoff scale avoids an absolute floor that would
+        # treat the area-integrated flux like velocity or pressure.
+        floor = LES_RELATIVE_RMS_FLOOR * reference_rms
+        jumps = [float(np.sqrt(np.mean((coarse[field] - fine[field])**2)))
+                 for coarse, fine in zip(fields, fields[1:])]
+        require(0 < floor < math.inf and all(floor < jump < math.inf for jump in jumps),
+                f"{field}: LES time refinement signal is unresolved")
+        require(all(coarse > fine for coarse, fine in zip(jumps, jumps[1:])),
+                f"{field}: successive LES refinement differences must decrease")
+        orders = [math.log2(coarse / fine) for coarse, fine in zip(jumps, jumps[1:])]
+        require(LES_ORDER_RANGE[0] <= orders[-1] <= LES_ORDER_RANGE[1],
+                f"{field}: finest LES order {orders[-1]:.6g} falls outside {LES_ORDER_RANGE}")
+        result[field] = {
+            "successive_differences_rms": jumps, "observed_orders": orders,
+            "coarsest_field_rms": reference_rms, "signal_floor_rms": floor,
+            "triples": [{"steps": list(steps[n:n+3]), "order": order} for n, order in enumerate(orders)],
+        }
+    return result
+
+
+def refinement_steps(les_model, level_count):
+    if les_model == "none":
+        require(level_count in (None, 3, 5), "refinement without LES uses 3 or 5 levels")
+        return LEVEL_STEPS[:(level_count or len(LEVEL_STEPS))]
+    require(level_count in (None, 9), "LES refinement uses all nine fixed levels")
+    return LES_LEVEL_STEPS
+
+
 def save(path, data):
     with path.open("x") as stream:
         json.dump(data, stream, allow_nan=False, indent=2)
@@ -190,6 +256,9 @@ def run_case(args, work, scheme, steps, binary_sha):
         "avwis.report_file=run.json", "avwis.field_file=fields.csv",
         *[f"avwis.{key}={value}" for key, value in {**SOLVER_CONTROLS, **PRESSURE_CONTROLS}.items()],
     ]
+    les_model = getattr(args, "les_model", "none")
+    if les_model != "none":
+        command.append(f"avwis.les_model={les_model}")
     save(directory / "command.json", command)
     outcome = {"returncode": None, "executable_sha256": binary_sha}
     with (directory / "run.log").open("w") as log:
@@ -203,7 +272,7 @@ def run_case(args, work, scheme, steps, binary_sha):
     require(outcome["returncode"] == 0, f"{directory}: process failure, see run.log and run-status.json")
     report, path = directory / "run.json", directory / "fields.csv"
     measures = check_report(json.loads(report.read_text()), scheme, steps, args.backend, args.ranks,
-                            args.preconditioner)
+                            args.preconditioner, les_model)
     fields, volume_metrics = read_fields(path, scheme)
     return fields, {"directory": str(directory), "steps": steps, "dt": FINAL_TIME/steps,
                     "report_sha256": checksum(report), "fields_sha256": checksum(path), **measures, **volume_metrics}
@@ -217,21 +286,29 @@ def main():
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--mpi-exec")
     parser.add_argument("--preconditioner", choices=PRECONDITIONERS,
-                        help="defaults to normal_ldlt on CPU and geometric_mg on CUDA")
-    parser.add_argument("--levels", type=int, choices=(3, 5), default=5)
+                        help="defaults to geometric_mg for LES or CUDA, and normal_ldlt for CPU without LES")
+    parser.add_argument("--levels", type=int, choices=(3, 5, 9), help="default: 5 without LES, 9 with LES")
+    parser.add_argument("--les-model", choices=LES_MODELS, default="none")
     parser.add_argument("--timeout", type=int, default=180, help="per-run timeout in seconds")
     args = parser.parse_args()
     if args.ranks < 1 or (args.ranks > 1 and not args.mpi_exec) or args.timeout <= 0:
         parser.error("use a positive rank count and timeout, with an MPI launcher for multiple ranks")
+    try:
+        levels = refinement_steps(args.les_model, args.levels)
+    except RuntimeError as failure:
+        parser.error(str(failure))
     args.exe = args.exe.resolve()
-    args.preconditioner = args.preconditioner or ("normal_ldlt" if args.backend == "cpu" else "geometric_mg")
+    use_les = args.les_model != "none"
+    args.preconditioner = args.preconditioner or ("geometric_mg" if use_les or args.backend == "cuda" else "normal_ldlt")
     args.work.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="native-refinement-", dir=args.work.resolve()))
     print(f"VWiS temporal refinement artifacts: {work}", flush=True)
-    levels = LEVEL_STEPS[:args.levels]
     summary = {"status": "FAIL", "backend": args.backend, "ranks": args.ranks, "preconditioner": args.preconditioner,
                "grid": [GRID]*3, "final_time": FINAL_TIME, "pressure_sample_time": PRESSURE_TIME,
-               "order_range": ORDER_RANGE, "methods": {}}
+               "order_range": LES_ORDER_RANGE if use_les else ORDER_RANGE, "methods": {}}
+    if use_les:
+        summary["les_model"] = args.les_model
+        summary["accepted_order_triplet"] = list(levels[-3:])
     try:
         binary_sha = checksum(args.exe)
         summary["executable_sha256"] = binary_sha
@@ -242,7 +319,7 @@ def main():
                 data, run = run_case(args, work, scheme, steps, binary_sha)
                 record["runs"].append(run)
                 fields.append(data)
-            record["fields"] = second_order(fields, levels)
+            record["fields"] = les_first_order(fields, levels) if use_les else second_order(fields, levels)
         summary["status"] = "PASS"
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as failure:
         summary["error"] = str(failure)

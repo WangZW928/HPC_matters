@@ -168,6 +168,58 @@ void bind_workspace(GeneralMomentumWorkspace& work, MultiFab const& cells)
         work.momentum_flux[d] = MultiFab(convert(boxes,IntVect::TheDimensionVector(d)),dm,3,0);
     }
 }
+template<bool ApplyLES, bool RecordLES>
+void compute_face_fluxes(
+    Grid const& grid, Periodicity const& period,
+    Array<MultiFab const*,3> const& flux, Array<MultiFab const*,3> const& face_area,
+    Array<MultiFab const*,3> const& face_coefficients, MultiFab const& cell_volume,
+    MultiFab const& velocity, Array<MultiFab*,3> const& target_flux,
+    GeneralMomentumWorkspace& work, VWiSFaceMetrics const* vwis_face_metrics,
+    Real viscosity, LESWorkspace* les)
+{
+    const bool vwis_stencil = vwis_face_metrics != nullptr;
+    for (int d = 0; d < 3; ++d) {
+        for (MFIter mfi(work.momentum_flux[d]); mfi.isValid(); ++mfi) {
+            const auto result = work.momentum_flux[d].array(mfi);
+            const auto u = velocity.const_array(mfi), volume = cell_volume.const_array(mfi);
+            const auto f = flux[d]->const_array(mfi), q = face_coefficients[d]->const_array(mfi);
+            const auto target = target_flux[d]->const_array(mfi);
+            const auto vwis_metric = vwis_stencil ? vwis_face_metrics->traction[d].const_array(mfi) : Field{};
+            Field eddy{};
+            Array4<Real> sgs_flux{};
+            if constexpr (ApplyLES) eddy = les->diagnostics.eddy_viscosity.const_array(mfi);
+            if constexpr (RecordLES) sgs_flux = les->diagnostics.traction[d].array(mfi);
+            Fields area{};
+            for (int m = 0; m < 3; ++m) area[m] = face_area[m]->const_array(mfi);
+            ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                Index const right{i,j,k};
+                auto const left = shift(right,d,-1);
+                auto const left_u = load(u,left), right_u = load(u,right);
+                const int side = exterior_side(grid,right,d);
+                const bool prescribed = side >= 0 && grid.type[side] != GeneralVelocityBoundary::Outflow;
+                const Real flow = prescribed ? value(target,right) : value(f,right);
+                Real nut = 0;
+                if (ApplyLES) {
+                    // The boundary face uses the adjacent interior cell.
+                    if (side < 0) nut = 0.5*value(eddy,left)+0.5*value(eddy,right);
+                    else nut = value(eddy,side%2 == 0 ? right : left);
+                }
+                PhysicalVector stress{};
+                if (viscosity > 0 || nut > 0) stress = traction(u,area,q,volume,grid,right,d,side,vwis_metric);
+                for (int c = 0; c < 3; ++c) {
+                    result(i,j,k,c) = -0.5*flow*(left_u[c]+right_u[c])+viscosity*stress[c];
+                    if (ApplyLES) {
+                        const Real turbulent = nut*stress[c];
+                        result(i,j,k,c) += turbulent;
+                        if (RecordLES) sgs_flux(i,j,k,c) = turbulent;
+                    }
+                }
+            });
+        }
+        work.momentum_flux[d].OverrideSync(period);
+        if constexpr (RecordLES) les->diagnostics.traction[d].OverrideSync(period);
+    }
+}
 }
 
 void reconstruct_general_cell_velocity(
@@ -261,7 +313,8 @@ void compute_general_momentum(
     amrex::MultiFab& velocity, amrex::Array<amrex::MultiFab*,3> const& target_flux,
     amrex::Array<amrex::MultiFab*,3> const& rate, GeneralMomentumWorkspace* workspace,
     VWiSFaceMetrics const* vwis_face_metrics,
-    VWiSMomentumBoundaryData const* vwis_boundary)
+    VWiSMomentumBoundaryData const* vwis_boundary, LESWorkspace* les,
+    bool evaluate_les_at_old_state)
 {
     using namespace amrex;
     auto const& cells = velocity.boxArray();
@@ -299,6 +352,16 @@ void compute_general_momentum(
     }
 
     const bool vwis_stencil = vwis_face_metrics != nullptr;
+    const bool use_les = les && les->options.model != LESModel::None;
+    if ((evaluate_les_at_old_state && !use_les) ||
+        (use_les && les->frozen == evaluate_les_at_old_state)) {
+        throw std::invalid_argument("LES momentum requires one old-state evaluation before trials");
+    }
+    if (use_les && !evaluate_les_at_old_state &&
+        (les->diagnostics.eddy_viscosity.boxArray() != cells ||
+         les->diagnostics.eddy_viscosity.DistributionMap() != dm)) {
+        throw std::invalid_argument("LES trials require the frozen old-state layout");
+    }
     GeneralMomentumWorkspace local_work;
     auto& work = workspace ? *workspace : local_work;
     bind_workspace(work,velocity);
@@ -307,29 +370,27 @@ void compute_general_momentum(
     reconstruct_general_cell_velocity(flux,face_area,velocity);
     fill_general_velocity_boundary(velocity,face_area,geometry,boundary,target_flux,vwis_boundary);
 
-    for (int d = 0; d < 3; ++d) {
-        for (MFIter mfi(work.momentum_flux[d]); mfi.isValid(); ++mfi) {
-            const auto result = work.momentum_flux[d].array(mfi);
-            const auto u = velocity.const_array(mfi), volume = cell_volume.const_array(mfi);
-            const auto f = flux[d]->const_array(mfi), q = face_coefficients[d]->const_array(mfi);
-            const auto target = target_flux[d]->const_array(mfi);
-            const auto vwis_metric = vwis_stencil ? vwis_face_metrics->traction[d].const_array(mfi) : Field{};
-            Fields area{};
-            for (int m = 0; m < 3; ++m) area[m] = face_area[m]->const_array(mfi);
-            ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                Index const right{i,j,k};
-                auto const left_u = load(u,shift(right,d,-1)), right_u = load(u,right);
-                const int side = exterior_side(grid,right,d);
-                const bool prescribed = side >= 0 && grid.type[side] != GeneralVelocityBoundary::Outflow;
-                const Real flow = prescribed ? value(target,right) : value(f,right);
-                PhysicalVector stress{};
-                if (viscosity > 0) stress = traction(u,area,q,volume,grid,right,d,side,vwis_metric);
-                for (int c = 0; c < 3; ++c) {
-                    result(i,j,k,c) = -0.5*flow*(left_u[c]+right_u[c])+viscosity*stress[c];
-                }
-            });
+    if (evaluate_les_at_old_state) {
+        if (les->native_type4_outlet && boundary.type[5] != GeneralVelocityBoundary::Outflow) {
+            throw std::invalid_argument("LES type-4 averaging requires a high K outflow");
         }
-        work.momentum_flux[d].OverrideSync(period);
+        auto const* jacobian = vwis_stencil ? &vwis_face_metrics->cell_jacobian_volume : nullptr;
+        freeze_les_model(velocity,face_area,cell_volume,geometry,jacobian,*les);
+        for (int d = 0; d < 3; ++d) {
+            les->diagnostics.traction[d].define(work.momentum_flux[d].boxArray(),dm,3,0);
+        }
+    }
+
+    if (!use_les) {
+        compute_face_fluxes<false,false>(grid,period,flux,face_area,face_coefficients,cell_volume,
+            velocity,target_flux,work,vwis_face_metrics,viscosity,nullptr);
+    } else if (evaluate_les_at_old_state) {
+        compute_face_fluxes<true,true>(grid,period,flux,face_area,face_coefficients,cell_volume,
+            velocity,target_flux,work,vwis_face_metrics,viscosity,les);
+        measure_les_work(velocity,geometry,boundary,*les);
+    } else {
+        compute_face_fluxes<true,false>(grid,period,flux,face_area,face_coefficients,cell_volume,
+            velocity,target_flux,work,vwis_face_metrics,viscosity,les);
     }
 
     for (MFIter mfi(work.acceleration); mfi.isValid(); ++mfi) {

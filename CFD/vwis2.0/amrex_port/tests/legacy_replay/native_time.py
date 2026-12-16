@@ -13,6 +13,8 @@ import struct
 
 import numpy as np
 
+import native_les_fields as les_fields
+
 from audit import PHYSICAL, PRESSURE_LIMIT, require
 from bump_channel import (
     DT as SMALL_DT, VISCOSITY as SMALL_VISCOSITY, PRESSURE_ABSOLUTE_LIMIT,
@@ -20,6 +22,7 @@ from bump_channel import (
     read_amrex_state, read_grid, seed, signed_net_flux, verify_native_solver,
 )
 from bump_channel_full_state import PRESSURE_PRECONDITIONERS, Geometry, staged_flux, write_json
+from bump_channel_full import read_full_grid
 from bump_channel_pressure import geometry
 from bump_channel_full_compare import compare_fields
 from full_native import (
@@ -76,13 +79,12 @@ def archived_state(directory, shape, step):
 
 def geometry_and_seed(args):
     if args.inputs:
-        nodes, areas, flux, velocity, volume = read_inputs(args.grid, args.inputs, True)
+        nodes, areas, flux, velocity, _ = read_inputs(args.grid, args.inputs, True)
     else:
         nodes = channel_subset(read_grid(args.grid))
         areas = face_areas(nodes)
         flux, velocity = initial_fields(nodes, areas)
-        volume, _, _ = geometry(nodes)
-    _, centers, station = geometry(nodes)
+    volume, centers, station = geometry(nodes)
     section_areas = np.linalg.norm(areas[2][[0, -1]], axis=-1)
     return flux, velocity, volume, centers, station, section_areas
 
@@ -115,8 +117,17 @@ def validate_build(native, scheme, full, project_neumann_rhs):
                 diagnostic["neumann_rhs_header_sha256"] == sha256(build / "native_neumann_rhs.H"),
                 "projected Neumann RHS diagnostic header or pressure solver differs from build metadata")
     sources = provenance(native, corrected=True, allow_bdf2=True, allow_projected_rhs=projected_rhs)
-    return {"original_source_sha256": sources, "patch_sha256": sha256(build / "compat.patch"),
-            "time": time, "full_grid": diagnostic}
+    result = {"original_source_sha256": sources, "patch_sha256": sha256(build / "compat.patch"),
+              "time": time, "full_grid": diagnostic}
+    les_manifest = build / "native_les.json"
+    if les_manifest.is_file():
+        les = json.loads(les_manifest.read_text())
+        require(isinstance(les, dict) and les.get("schema") == 1 and les.get("executable_sha256") == sha256(native) and
+                les.get("patch_sha256") == result["patch_sha256"] and
+                les.get("header_sha256") == sha256(build / "native_les.H") and "les-observed/LESModel.C" in patch,
+                "LES executable, header or source patch differs from the trace manifest")
+        result["les_trace"] = les
+    return result
 
 
 def verify_rhs_projection(directory, ti, count, observations, pressure, dt, coefficient):
@@ -173,6 +184,10 @@ def native_series(directory, config, volume, flux, problems):
         problems.append("native log contains an abort or PETSc error")
     time_rows = parse_trace(log.read_text(), "REPLAY_TIME")
     work_rows = parse_trace(log.read_text(), "REPLAY_SNES_WORK")
+    les = config.get("les")
+    les_rows = parse_trace(log.read_text(), "REPLAY_LES")
+    require(len(les_rows) == (advances if les else 0), "native LES activation or old-stage trace is incomplete")
+    les_volume = les_fields.volume_from_trace(directory, config["shape"]) if les else None
     projection_rows = parse_trace(log.read_text(), "REPLAY_NEUMANN_RHS")
     projected_rhs = config["project_neumann_rhs"]
     expected_traces = advances if projected_rhs else 0
@@ -237,6 +252,8 @@ def native_series(directory, config, volume, flux, problems):
         # stored rate residual in either mode is multiplied by dt for flux units.
         row["snes"]["saved_flux_residual_l2"] = config["dt"] * function_norm
         row["native_file_index"] = None if step == 1 else ti
+        if les:
+            row["les"] = les_fields.native_diagnostics(directory, config, ti, les_rows[ti], volume, les_volume)
         if step > 1:
             for field, stage_name in (("p", "pressure"), ("u", "velocity-corrected"), ("v", "flux-corrected")):
                 require(sha256(stage_path(directory, stage_name, ti)) ==
@@ -252,6 +269,9 @@ def run_native(args):
     full = args.inputs is not None
     build = validate_build(args.native, args.time_scheme, full, args.project_neumann_rhs)
     flux, velocity, volume, _, _, _ = geometry_and_seed(args)
+    les = les_fields.options(args, build.get("les_trace")) if hasattr(args, "les_model") else None
+    if les and les["seed"] == "interior_discrete_curl":
+        flux, velocity = les_fields.perturbed_seed(read_full_grid(args.grid), flux, velocity)
     fine = full and volume.shape[0] in (88, 176)
     dt = args.dt if args.dt is not None else (DT if full else SMALL_DT)
     pressure_solver = build["full_grid"]["pressure_solver"] if full else "native_hypre_gmres"
@@ -279,7 +299,12 @@ def run_native(args):
     if full:
         seed_native(directory, args.inputs / "grid.dat", flux, velocity, args.advances, False,
                     abs_target, rel_target, True, dt=dt)
-        shutil.copyfile(args.inputs / "initial_faces.dat", directory / "initial_faces.dat")
+        if les and les["seed"] == "interior_discrete_curl":
+            with (directory / "initial_faces.dat").open("w") as output:
+                for faces in flux:
+                    np.savetxt(output, faces.reshape(-1, faces.shape[-1]), fmt="%.17g")
+        else:
+            shutil.copyfile(args.inputs / "initial_faces.dat", directory / "initial_faces.dat")
     else:
         directory.mkdir()
         seed(directory, args.grid, dt, args.advances, pressure_absolute_target=abs_target,
@@ -288,6 +313,10 @@ def run_native(args):
         with (directory / "control.dat").open("a") as control:
             control.write("-replay_project_neumann_rhs true\n")
     file_names = (*SEED_FILES, "initial_faces.dat")
+    if les:
+        config["les"] = les
+        les_fields.write_controls(directory, config["shape"], les)
+        file_names += (les_fields.CS_RESTART,)
     config["seed_sha256"] = {name: sha256(directory / name) for name in file_names}
     outcome = run_logged([str(args.native)], directory, "original.log", args.timeout)
     problems = []
@@ -329,8 +358,13 @@ def load_archive(work):
     require(config["time_scheme"] in SCHEMES and config["nonlinear_solver"] == NATIVE_SOLVER and
             config["passed"] and not config["problems"] and config["native_run"]["returncode"] == 0 and
             not config["native_run"]["timed_out"] and len(config["series"]) == config["advances"], "the native archive did not pass its solver checks")
-    require(set(config["seed_sha256"]) == {*SEED_FILES, "initial_faces.dat"},
-            "the archived native seed hash list is incomplete")
+    seed_files = {*SEED_FILES, "initial_faces.dat"}
+    les = config.get("les")
+    if "les" in config:
+        les_fields.model_settings(les)
+        require(full and config["native_build"].get("les_trace"), "LES archive lacks the staged native observer")
+        seed_files.add(les_fields.CS_RESTART)
+    require(set(config["seed_sha256"]) == seed_files, "the archived native seed hash list is incomplete")
     stage_hashes = config["stage_sha256"]
     for step, row in enumerate(config["series"], start=1):
         scheme, coefficient, pressure_time = timing(config["time_scheme"], step, config["dt"])
@@ -338,6 +372,8 @@ def load_archive(work):
                 close(row["pressure_time"], pressure_time) and close(row["velocity_time"], step * config["dt"]),
                 f"archived advance {step}: time scheme or sample clock is inconsistent")
         stages = (*TRACE, "flux-older") if coefficient == 1.5 else TRACE
+        if les:
+            stages = (*stages, *les_fields.stage_fields(step, les))
         projection = row.get("neumann_rhs_projection")
         require((projection is not None) == projected_rhs, f"native advance {step}: unexpected RHS projection trace")
         if projected_rhs:
@@ -351,6 +387,8 @@ def load_archive(work):
                          "original.log": config["native_log_sha256"]}.items():
         require(Path(name).name == name and sha256(directory / name) == digest,
                 f"archive digest mismatch for {name}")
+    if les:
+        les_fields.validate_controls(directory, les)
     shape = tuple(config["shape"])
     nx, ny, nz = (n + 1 for n in shape)
     raw = np.fromstring((directory / "grid.dat").read_text(), sep=" ")
@@ -396,6 +434,7 @@ def validate_candidate(report, config, volume, backend=None, ranks=None):
     require(report["initial_step"] == 0 and report["status"] == "COMPLETED" and
             report["steps"] == report["stop_after"] == len(report["series"]) == config["advances"],
             "expected all AMReX advances in one report starting at step zero")
+    les_fields.compare_options(report, config.get("les"))
     require(report["accepted_time"] == report["series"][-1]["velocity_time"] and
             report["accepted_pressure_time"] == report["series"][-1]["pressure_time"],
             "AMReX accepted velocity or pressure time differs from the last advance")
@@ -469,6 +508,9 @@ def compare_series(work, config, data, report, backend, ranks, problems, series)
     dt = config["dt"]
     shape = volume.shape[::-1]
     options = validate_candidate(report, config, volume, backend, ranks)
+    les = config.get("les")
+    if les:
+        les_metrics = les_fields.projection_metrics(directory, shape)
     first_spacing = report["series"][0]["min_spacing"]
     old_pressure = np.zeros_like(volume)
     for step, (native_row, row) in enumerate(zip(config["series"], report["series"]), start=1):
@@ -583,6 +625,8 @@ def compare_series(work, config, data, report, backend, ranks, problems, series)
                        "cfl_comparison": cfl,
                        "native_physics": native_physics, "amrex_physics": candidate_physics,
                        "difference": delta, "stage_metrics": stages, "stage_difference": stage_errors})
+        if les:
+            series[-1]["les"] = les_fields.compare_fields(directory, config, row, native_row, les_metrics, problems)
 
 
 def run_amrex(args):
@@ -605,6 +649,8 @@ def run_amrex(args):
                f"vwis_zero_padded_restart={int(config['zero_padded_restart'])}"]
     if config["zero_padded_outlet_corners"]:
         command.append("vwis_zero_padded_outlet_corners=1")
+    if config.get("les"):
+        command.extend(les_fields.candidate_controls(config["les"]))
     command.extend(args.extra)
     executable_hash = sha256(args.amrex)
     outcome = run_logged(command, output, "amrex.log", args.timeout)
@@ -620,7 +666,7 @@ def run_amrex(args):
             report = json.loads(raw.read_text())
             execution = candidate_execution(report)
             compare_series(args.work, config, data, report, args.backend, args.ranks, problems, observations)
-        except (OSError, KeyError, ValueError, RuntimeError) as error:
+        except (OSError, KeyError, TypeError, OverflowError, ValueError, RuntimeError) as error:
             problems.append(str(error))
     peak_cfl = max((row["cfl_comparison"] for row in observations), key=lambda row: row["value"], default=None)
     write_json(output / "audit.json", {
@@ -635,6 +681,12 @@ def run_amrex(args):
         "stage_limits": BUFFERED_STAGE_LIMITS if config["dataset"] == "buffered_nasa" else FULL_STAGE_LIMITS,
         "cfl_comparison": {"relative_error_limit": CFL_DT_RELATIVE_LIMIT, "maximum": peak_cfl},
         "series": observations,
+        **({"les": {**config["les"], "field_relative_l2_limit": les_fields.FIELD_RELATIVE_L2_LIMIT,
+                    "field_linf_scale_limit": les_fields.FIELD_LINF_SCALE_LIMIT,
+                    "cell_stress_components": les_fields.STRESS_COMPONENTS,
+                    "face_traction_components": les_fields.FACE_COMPONENTS,
+                    "ordering": "component-major storage with I, J, K increasing stride"}}
+           if config.get("les") else {}),
     })
     print(f"{output / 'audit.json'}: {len(observations)} paired advances, {len(problems)} failures", flush=True)
     return int(bool(problems))
@@ -707,15 +759,19 @@ def refine(args):
     coarse = configs[0]
     require(all(close(coarse["dt"], config["dt"] * 2**level)
                 for level, config in enumerate(configs)), "expected dt, dt/2 and dt/4 in that order")
+    les = coarse.get("les")
+    seeds = tuple(name for name in (*SEED_FILES, "initial_faces.dat") if name != "control.dat")
+    if les:
+        seeds += (les_fields.CS_RESTART,)
     for config in configs[1:]:
+        require(config.get("les") == les, "refinement changed the native LES settings")
         for name in ("shape", "dataset", "time_scheme", "viscosity", "nasa_source_sha256", "native_build",
                      "project_neumann_rhs", "zero_padded_restart", "zero_padded_outlet_corners", "metric_fingerprint",
                      "native_pressure_absolute_target", "native_pressure_relative_target"):
             require(config[name] == coarse[name], f"refinement changed the native {name}")
-        for name in (*SEED_FILES, "initial_faces.dat"):
-            if name != "control.dat":
-                require(config["seed_sha256"][name] == coarse["seed_sha256"][name],
-                        f"refinement changed the {name} seed")
+        for name in seeds:
+            require(config["seed_sha256"][name] == coarse["seed_sha256"][name],
+                    f"refinement changed the {name} seed")
     default_step = coarse["advances"] - (coarse["time_scheme"] == "vwis_cn")
     time = args.time if args.time is not None else default_step * coarse["dt"]
     require(math.isfinite(time) and time > 0, "refinement time must be positive")
@@ -733,6 +789,8 @@ def refine(args):
                     for config, work, (step, pressure) in zip(configs, args.work, plans)],
         "native": refinement_errors(native_states, volume),
     }
+    if les:
+        result["les"] = {**les, "cs_restart_sha256": coarse["seed_sha256"][les_fields.CS_RESTART]}
     if args.audits:
         candidate_states = []
         execution = None
@@ -772,6 +830,19 @@ def main():
                         help="use the explicitly staged full-grid roundoff-projected Neumann RHS diagnostic")
     native.add_argument("--native-pressure-absolute-target", type=float)
     native.add_argument("--native-pressure-relative-target", type=float)
+    native.add_argument("--les-model", choices=les_fields.MODELS, default="none")
+    native.add_argument("--les-filter", choices=les_fields.FILTERS, default="full")
+    native.add_argument("--les-average", choices=les_fields.AVERAGES, default="local")
+    native.add_argument("--les-max-cs2", type=float, default=0.5)
+    native.add_argument("--les-epsilon", type=float, default=1e-7)
+    native.add_argument("--native-les-snes-absolute-target", type=float,
+                        help="tighten the native LES SNES absolute stop from its default of 1e-9")
+    native.add_argument("--native-les-snes-relative-target", type=float,
+                        help="tighten the native LES SNES relative stop from its default of 1e-13")
+    native.add_argument("--native-les-mffd-error", type=float,
+                        help="positive PETSc MFFD function error for a stiff LES diagnostic")
+    native.add_argument("--les-3d-seed", action="store_true",
+                        help="add a three-dimensional conservative interior curl to the full channel seed")
     amrex = commands.add_parser("audit", help="run AMReX against an archived native trajectory")
     for name in ("amrex", "work"):
         amrex.add_argument(f"--{name}", type=Path, required=True)

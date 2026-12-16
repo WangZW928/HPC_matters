@@ -246,6 +246,10 @@ void validate(GeneralAdvanceState const& state, GeneralAdvanceGeometry const& gr
         state.step < 0 || state.step == max_count) {
         throw std::invalid_argument("invalid general advance options or time metadata");
     }
+    validate_les_options(options.les, &grid.geometry);
+    if (options.les.model != LESModel::None && (options.energy_constraint || options.audit_energy_budget)) {
+        throw std::invalid_argument("LES is incompatible with the coupled energy constraint and power audit");
+    }
     if (vwis_incremental && (!grid.vwis_face_metrics || options.energy_constraint ||
                              options.audit_energy_budget || !std::isfinite(state.pressure_time))) {
         throw std::invalid_argument("VWiS incremental advance requires VWiS metrics and finite pressure time");
@@ -338,7 +342,7 @@ GeneralAdvanceResult advance_general_flow(
     GeneralVelocityBoundaryData const& velocity_boundary,
     GeneralPressureBoundaryData const& pressure_boundary,
     GeneralAdvanceOptions const& options, FaceView const& source,
-    GeneralPressureWorkspace* pressure_workspace)
+    GeneralPressureWorkspace* pressure_workspace, LESDiagnostics* les_diagnostics)
 {
     validate(state,grid,velocity_boundary,pressure_boundary,options,source);
     auto const& geometry = grid.geometry;
@@ -407,12 +411,15 @@ GeneralAdvanceResult advance_general_flow(
         }
     }
     GeneralMomentumWorkspace workspace;
-    auto const momentum = [&](Faces const& flux, Faces& rate) {
+    std::optional<LESWorkspace> les;
+    if (options.les.model != LESModel::None) les.emplace(options.les);
+    auto* les_work = les ? &*les : nullptr;
+    auto const momentum = [&](Faces const& flux, Faces& rate, bool old_endpoint = false) {
         compute_general_momentum(read(flux),grid.face_area,pressure_coefficients,grid.cell_volume,
             geometry,velocity_boundary,options.viscosity,velocity,write(target),write(rate),&workspace,
-            grid.vwis_face_metrics);
+            grid.vwis_face_metrics,nullptr,les_work,old_endpoint);
     };
-    momentum(old,old_rate);
+    momentum(old,old_rate,les.has_value());
     report.max_boundary_flux_error = boundary_error(old,target,geometry,velocity_boundary);
     // The constraint direction must have homogeneous normal boundary flux.
     Real const initial_boundary_tolerance = options.energy_constraint ? 0 : options.absolute_tolerance;
@@ -420,6 +427,8 @@ GeneralAdvanceResult advance_general_flow(
         report.status = GeneralAdvanceResult::Status::InvalidInitialState;
         return report;
     }
+
+    if (les && !les_diagnostics) les->release_snapshot();
 
     Real const dt = options.dt;
     Real old_velocity_squared = 0;
@@ -583,6 +592,10 @@ GeneralAdvanceResult advance_general_flow(
             for (int d = 0; d < 3; ++d) copy(*state.flux[d],candidate[d]);
             copy(state.velocity,velocity,2);
             copy(state.pressure,pressure);
+            if (les) {
+                report.les = GeneralLESStep{state.time,les->statistics};
+                if (les_diagnostics) *les_diagnostics = std::move(les->diagnostics);
+            }
             state.time += dt;
             ++state.step;
             state.pressure_time = report.pressure_time;
@@ -953,7 +966,7 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
     GeneralVelocityBoundaryData const& velocity_boundary, GeneralAdvanceOptions const& options,
     VWiSIncrementalHistory& history, FaceView const& source, GeneralPressureWorkspace* pressure_workspace,
-    VWiSIncrementalDiagnostics* diagnostics)
+    VWiSIncrementalDiagnostics* diagnostics, LESDiagnostics* les_diagnostics)
 {
     GeneralPressureBoundaryData pressure_boundary;
     pressure_boundary.tangential = GeneralPressureTangentialStencil::VWiS;
@@ -1046,21 +1059,32 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     diagnose_cfl(old,grid,report);
 
     GeneralMomentumWorkspace work;
-    auto const momentum = [&](Faces const& flux, Faces& flux_rate, VWiSMomentumBoundaryData const& boundary) {
+    std::optional<LESWorkspace> les;
+    if (options.les.model != LESModel::None) {
+        les.emplace(options.les);
+        les->native_type4_outlet = outlet;
+    }
+    auto* les_work = les ? &*les : nullptr;
+    auto const momentum = [&](Faces const& flux, Faces& flux_rate,
+                              VWiSMomentumBoundaryData const& boundary, bool old_endpoint = false) {
         compute_general_momentum(read(flux),grid.face_area,coefficients,grid.cell_volume,
             geometry,velocity_boundary,options.viscosity,velocity,write(target),write(flux_rate),&work,
-            grid.vwis_face_metrics,&boundary);
+            grid.vwis_face_metrics,&boundary,les_work,old_endpoint);
     };
     VWiSMomentumBoundaryData const old_boundary{
         inlet_reference.isDefined() ? &inlet_reference : nullptr,
         state.step == 0 && history.zero_padded_restart,
         state.step == 0 && history.zero_padded_outlet_corners};
-    momentum(old,rate,old_boundary);
+    // Even when the BDF2 residual has no old rate, this evaluation establishes
+    // the inlet reference and freezes the old-endpoint LES coefficients.
+    momentum(old,rate,old_boundary,les.has_value());
     report.max_boundary_flux_error = boundary_error(old,target,geometry,velocity_boundary);
     if (report.max_boundary_flux_error > options.absolute_tolerance) {
         report.status = GeneralAdvanceResult::Status::InvalidInitialState;
         return report;
     }
+
+    if (les && !les_diagnostics) les->release_snapshot();
 
     if (inlet) {
         if (!inlet_reference.isDefined()) inlet_reference.define(cells,dm,3,2);
@@ -1227,6 +1251,10 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         history.previous_step = state.step;
         history.previous_time = state.time;
         history.previous_dt = dt;
+    }
+    if (les) {
+        report.les = GeneralLESStep{state.time,les->statistics};
+        if (les_diagnostics) *les_diagnostics = std::move(les->diagnostics);
     }
     state.time += dt;
     ++state.step;

@@ -101,6 +101,20 @@ void face_vertices(amrex::Array4<amrex::Real const> const& xyz, int dir,
     }
 }
 
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Vec3 vwis_reconstruction_area(amrex::Array4<amrex::Real const> const& xyz, int dir,
+                               int i, int j, int k) noexcept
+{
+    Vec3 p0{}, p1{}, p2{}, p3{};
+    face_vertices(xyz,dir,i,j,k,p0,p1,p2,p3);
+    // Preserve CurvGrid::FormMetrics' four-point order. On very thin cells
+    // roundoff in the reconstructed velocity is amplified by the LES gradient.
+    const Vec3 a = scale(subtract(subtract(add(p2,p1),p3),p0),0.5);
+    const Vec3 b = dir == 0 ? scale(subtract(subtract(add(p3,p2),p0),p1),0.5)
+                            : scale(subtract(subtract(add(p2,p3),p1),p0),0.5);
+    return {a.y*b.z-a.z*b.y,-a.x*b.z+a.z*b.x,a.x*b.y-a.y*b.x};
+}
+
 /** Fixed p0--p2 diagonal; both triangle vectors point toward increasing xi^dir. */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void face_geometry(amrex::Array4<amrex::Real const> const& xyz, int dir,
@@ -483,6 +497,39 @@ void MetricData::require_ready(char const* operation) const
     }
 }
 
+
+amrex::Array<amrex::MultiFab,3> build_vwis_reconstruction_areas(MetricData const& metric)
+{
+    using namespace amrex;
+    auto const& logical = metric.logical_grid();
+    auto const& nodes = metric.node_coordinates_nd();
+    IntVect period_length(0);
+    for (int d = 0; d < 3; ++d) {
+        if (logical.periodic[d]) period_length[d] = logical.cell_domain.length(d);
+    }
+    Periodicity const period(period_length);
+
+    Array<MultiFab,3> result;
+    for (int d = 0; d < 3; ++d) {
+        auto const& base = metric.face_area_vector_fc(d);
+        auto& face = result[d];
+        face.define(base.boxArray(),base.DistributionMap(),3,base.nGrowVect());
+        for (MFIter mfi(face); mfi.isValid(); ++mfi) {
+            auto const xyz = nodes.const_array(mfi);
+            auto const area = face.array(mfi);
+            ParallelFor(mfi.fabbox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                const auto n = vwis_reconstruction_area(xyz,d,i,j,k);
+                area(i,j,k,0) = n.x;
+                area(i,j,k,1) = n.y;
+                area(i,j,k,2) = n.z;
+            });
+        }
+        face.OverrideSync(period);
+        face.FillBoundary(period);
+        if (!face.is_finite(0,3,0)) throw std::runtime_error("nonfinite VWiS reconstruction area");
+    }
+    return result;
+}
 
 VWiSFaceMetrics build_vwis_face_metrics(MetricData const& metric)
 {

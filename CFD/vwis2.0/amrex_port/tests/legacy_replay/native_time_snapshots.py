@@ -59,6 +59,8 @@ def compare_trajectory(directory, config, data, report, checked_steps):
     shape = volume.shape[::-1]
     face_shapes = [f.shape for f in initial_flux]
     snapshots = report["snapshots"]
+    require("les" not in report["series"][0] and all("les" not in snapshot for snapshot in snapshots),
+            "unexpected LES data in compact initial state or snapshots")
     require(checked_steps and checked_steps[0] == 0 and
             [snapshot["step"] for snapshot in snapshots] == checked_steps,
             "compact snapshot coverage differs from the fully audited series")
@@ -131,13 +133,15 @@ def compare_trajectory(directory, config, data, report, checked_steps):
 
 
 def audit_snapshots(args):
+    archive_hash = nt.sha256(args.work / "native.json")
+    config, data = nt.load_archive(args.work)
+    require(nt.sha256(args.work / "native.json") == archive_hash, "native manifest changed during validation")
+    require("les" not in config, "LES archives require native_time.py audit with complete fields")
+
     # The compact-series checker lives next to this directory in the full test tree.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from vwis_time_series_audit import audit as audit_compact
 
-    archive_hash = nt.sha256(args.work / "native.json")
-    config, data = nt.load_archive(args.work)
-    require(nt.sha256(args.work / "native.json") == archive_hash, "native manifest changed during validation")
     require(config["dataset"] == "full_nasa" and config["zero_padded_restart"] is False,
             "expected the physical restart of a complete NASA native archive")
     inputs = load_inputs(args.inputs)

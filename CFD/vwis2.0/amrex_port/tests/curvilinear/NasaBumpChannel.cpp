@@ -219,6 +219,7 @@ ChannelRun read_channel_run(ParmParse const& input)
     input.query("audit_discrete_work", run.audit_discrete_work);
     input.query("snapshot_interval", run.snapshot_interval);
     run.time_method = read_general_time_options(input, run.options, true);
+    run.options.les = read_general_les_options(input);
     run.vwis_stencil = run.native() && input.contains("time_scheme");
     input.query("vwis_stencil", run.vwis_stencil);
     if (run.native() && !run.vwis_stencil) {
@@ -234,7 +235,8 @@ ChannelRun read_channel_run(ParmParse const& input)
     auto const& o = run.options;
     int const minimum_steps = input.contains("time_scheme") ? 1 : 2;
     if (!std::isfinite(o.dt) || o.dt <= 0 || !std::isfinite(run.steps*o.dt) ||
-        !std::isfinite(o.viscosity) || o.viscosity <= 0 || run.box_size < 1 ||
+        !std::isfinite(o.viscosity) || o.viscosity < 0 ||
+        (o.viscosity == 0 && o.les.model == LESModel::None) || run.box_size < 1 ||
         run.steps < minimum_steps || run.steps == std::numeric_limits<int>::max() ||
         run.stop_after < 1 || run.stop_after > run.steps ||
         (run.stop_after != run.steps && run.checkpoint_file.empty()) ||
@@ -248,6 +250,9 @@ ChannelRun read_channel_run(ParmParse const& input)
     }
     if (run.snapshot_interval < 0 || (run.snapshot_interval > 0 && !run.compact_report)) {
         throw std::invalid_argument("invalid compact snapshot interval");
+    }
+    if (run.audit_discrete_work && run.options.les.model != LESModel::None) {
+        throw std::invalid_argument("LES is incompatible with audit_discrete_work");
     }
     if (run.audit_discrete_work && !(run.compact_report && run.vwis_stencil &&
                                     run.time_method != GeneralTimeMethod::VWiSBDF2)) {
@@ -329,10 +334,39 @@ void write_solver_controls(std::ostream& report, ChannelRun const& run, amrex::L
     report << '}';
 }
 
+void write_les_fields(std::ostream& report, GeneralLESStep const& step,
+                      LESDiagnostics const& fields, Box const& domain)
+{
+    bool const io = ParallelDescriptor::IOProcessor();
+    if (io) {
+        report << ",\"les\":{";
+        write_les_statistics(report, step);
+    }
+    auto const write_field = [&](char const* name, MultiFab const& field, Box const& box) {
+        if (io) report << ",\"" << name << "\":";
+        dump(report, field, box);
+    };
+    write_field("cs2", fields.cs2, domain);
+    write_field("eddy_viscosity", fields.eddy_viscosity, domain);
+    write_field("strain_magnitude", fields.strain_magnitude, domain);
+    write_field("stress", fields.stress, domain);
+    constexpr char const* traction_names[]{"traction_i", "traction_j", "traction_k"};
+    for (int d = 0; d < 3; ++d) {
+        write_field(traction_names[d], fields.traction[d],
+                    convert(domain, IntVect::TheDimensionVector(d)));
+    }
+    if (fields.lm.isDefined()) {
+        write_field("lm", fields.lm, domain);
+        write_field("mm", fields.mm, domain);
+    }
+    if (io) report << '}';
+}
+
 void write_replay_step(std::ostream& report, GeneralAdvanceState const& state, Box const& domain,
                        GeneralTimeMethod time_method, GeneralAdvanceResult const& result,
                        VWiSIncrementalAdvanceResult const* incremental,
-                       VWiSIncrementalDiagnostics const& stages, Real dt, bool first)
+                       VWiSIncrementalDiagnostics const& stages, LESDiagnostics const* les,
+                       Real dt, bool first)
 {
     bool const io = ParallelDescriptor::IOProcessor();
     Real const no_slip_trace = wall_speed(state.velocity, domain);
@@ -386,6 +420,7 @@ void write_replay_step(std::ostream& report, GeneralAdvanceState const& state, B
         if (io) report << ",\"outlet_flux_corrected\":";
         dump(report, stages.predictor_flux[2], outlet);
     }
+    if (result.les && les) write_les_fields(report, *result.les, *les, domain);
     if (io) report << '}';
 }
 
@@ -399,7 +434,7 @@ void run(ChannelRun const& controls)
     auto const vwis_stencil = controls.vwis_stencil, vwis_incremental = controls.native();
     auto const zero_padded_restart = controls.zero_padded_restart;
     auto const time_method = controls.time_method;
-    IdentityCoordinateMapping const identity;
+    IdentityCoordinateMapping const identity{};
     std::optional<LegacyGridMapping> legacy;
     if (!controls.analytic_fixture) legacy.emplace(controls.grid_file);
     auto const cell_counts = legacy ? legacy->cell_counts() : IntVect(4,6,8);
@@ -419,7 +454,13 @@ void run(ChannelRun const& controls)
     if (!diagnostics.passed) throw std::runtime_error("NASA bump metrics failed validation");
 
     std::optional<VWiSFaceMetrics> vwis_metrics;
-    if (vwis_stencil) vwis_metrics.emplace(build_vwis_face_metrics(metric));
+    std::optional<Faces> native_areas;
+    if (vwis_stencil) {
+        vwis_metrics.emplace(build_vwis_face_metrics(metric));
+        if (options.les.model != LESModel::None) {
+            native_areas.emplace(build_vwis_reconstruction_areas(metric));
+        }
+    }
 
     MultiFab u(boxes, dm, 3, 2), p(boxes, dm, 1, 0);
     u.setVal(0);
@@ -431,7 +472,7 @@ void run(ChannelRun const& controls)
     for (int d = 0; d < 3; ++d) {
         BoxArray const layout = convert(boxes, IntVect::TheDimensionVector(d));
         faces[d].define(layout, dm, 1, 0);
-        grid.face_area[d] = &metric.face_area_vector_fc(d);
+        grid.face_area[d] = native_areas ? &(*native_areas)[d] : &metric.face_area_vector_fc(d);
         grid.face_coefficients[d] = &metric.face_gradient_metric_fc(d);
         state.flux[d] = &faces[d];
     }
@@ -453,7 +494,7 @@ void run(ChannelRun const& controls)
          "stationary-no-slip/derived-neumann", "axial-inlet-1/derived-neumann",
          vwis_incremental ? "vwis-type4/zero-correction" : "outflow/dirichlet-0"},
         dt, viscosity, -1, false, false, time_method, vwis_stencil, vwis_incremental,
-        vwis_incremental && zero_padded_restart, false, controls.zero_padded_outlet_corners};
+        vwis_incremental && zero_padded_restart, false, controls.zero_padded_outlet_corners, options.les};
     GeneralPressureWorkspace pressure_workspace;
     VWiSIncrementalHistory history;
     history.zero_padded_restart = zero_padded_restart;
@@ -498,6 +539,7 @@ void run(ChannelRun const& controls)
                << ",\"metric_fingerprint\":\"" << fingerprint << '"';
         if (vwis_incremental) report << ",\"st\":1";
         write_solver_controls(report, controls, boxes.size(), backend);
+        write_les_options(report, options.les);
         report << ",\"volume\":";
     }
     dump(report, metric.cell_volume_cc(), domain);
@@ -543,15 +585,19 @@ void run(ChannelRun const& controls)
         double const step_start = compact_report ? second() : 0;
         VWiSIncrementalAdvanceResult incremental;
         VWiSIncrementalDiagnostics stages;
+        std::optional<LESDiagnostics> les;
+        if (!compact_report && options.les.model != LESModel::None) les.emplace();
+        auto* les_diagnostics = les ? &*les : nullptr;
         GeneralAdvanceResult result;
         if (vwis_incremental) {
             incremental = advance_vwis_incremental_flow(state, grid, velocity_bc, options,
                                                         history, {}, &pressure_workspace,
-                                                        (!compact_report || before) ? &stages : nullptr);
+                                                        (!compact_report || before) ? &stages : nullptr,
+                                                        les_diagnostics);
             result = incremental;
         } else {
             result = advance_general_flow(state, grid, velocity_bc, pressure_bc, options,
-                                          {}, &pressure_workspace);
+                                          {}, &pressure_workspace, les_diagnostics);
         }
         if (!result.converged || result.status != GeneralAdvanceResult::Status::Converged) {
             throw std::runtime_error("AMReX NASA bump channel advance failed: " +
@@ -590,7 +636,8 @@ void run(ChannelRun const& controls)
             continue;
         }
         write_replay_step(report, state, domain, time_method, result,
-                          vwis_incremental ? &incremental : nullptr, stages, dt, n == initial_step+1);
+                          vwis_incremental ? &incremental : nullptr, stages, les_diagnostics,
+                          dt, n == initial_step+1);
     }
     if (!controls.checkpoint_file.empty()) {
         write_general_checkpoint(controls.checkpoint_file, checkpoint_identity, state, {},

@@ -1,13 +1,14 @@
 """Regression tests for pairing compact physical snapshots by accepted advance."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
 import native_time as nt
-from native_time_snapshots import compare_trajectory, scalar_differences
+from native_time_snapshots import audit_snapshots, compare_trajectory, scalar_differences
 
 
 def fixture(scheme="vwis_bdf2"):
@@ -53,6 +54,20 @@ def fixture(scheme="vwis_bdf2"):
 
 
 class NativeTimeSnapshotsTest(unittest.TestCase):
+    def test_compact_audit_requires_full_replay_for_an_les_archive(self):
+        with patch("native_time_snapshots.nt.sha256", return_value="hash"), \
+                patch("native_time_snapshots.nt.load_archive", return_value=({"les": {"model": "dynamic"}}, None)):
+            with self.assertRaisesRegex(RuntimeError, "native_time.py audit with complete fields"):
+                audit_snapshots(SimpleNamespace(work=Path("with-les")))
+
+    def test_initial_and_snapshot_les_payloads_cannot_pass_compact_comparison(self):
+        for collection, index in (("series", 0), ("snapshots", 0), ("snapshots", 1)):
+            with self.subTest(collection=collection, index=index):
+                config, data, report, sampled, _ = fixture()
+                report[collection][index]["les"] = {"model": "dynamic"}
+                with self.assertRaisesRegex(RuntimeError, "unexpected LES data"):
+                    compare_trajectory(Path("native"), config, data, report, sampled)
+
     def test_sparse_snapshots_include_startup_and_preserve_clocks(self):
         for scheme in nt.SCHEMES:
             with self.subTest(scheme=scheme):
