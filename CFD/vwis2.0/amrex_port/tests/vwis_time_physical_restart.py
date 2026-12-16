@@ -15,7 +15,9 @@ import time
 
 import numpy as np
 
-from vwis_time_restart_audit import CHANNEL_RESTART_FIELDS, channel_step_differences, require, time_rows
+from vwis_time_restart_audit import (
+    CHANNEL_RESTART_FIELDS, channel_step_differences, check_pressure_compensation, require, time_rows,
+)
 from vwis_les_restart import check_full_les, les_field_sizes, les_step_differences, restart_les_configuration
 from vwis_time_series_audit import (
     LES_MODELS, LIMITS, PRESSURE_PRECONDITIONERS, VISCOSITY, audit_geometry, checksum, full_initial_fields,
@@ -218,6 +220,8 @@ def check_report(report, args, geometry, launch, role, first, last, old_time=Non
                 row["final_residual_l2"] <= (OPTIONS["absolute_tolerance"] +
                                              OPTIONS["relative_tolerance"]*row["initial_residual_l2"]),
                 f"{label}: pressure, momentum, or boundary acceptance gate failed")
+        check_pressure_compensation(row, native=True, full=True, cell_count=sizes["phi"],
+                                    absolute_tolerance=OPTIONS["pressure_absolute_tolerance"])
         for field, count in sizes.items():
             require(field in row, f"{label}: missing field {field}")
             values = np.asarray(row[field])
@@ -336,6 +340,12 @@ def audit(args, work):
         summary["runs"].append(continuous)
         direct = load_report(continuous)
         check_report(direct, args, geometry, reader, "continuous", 0, args.steps, old_velocity=seed_velocity)
+        compensated = {
+            role: [row["step"] for row in report["series"] if row.get("pressure_compensated_increment")]
+            for role, report in (("writer", writer_report), ("reader", continued), ("continuous", direct))
+        }
+        if any(compensated.values()):
+            summary["pressure_compensated_steps"] = compensated
         model = "none" if configuration is None else configuration["model"]
         fields, failures = compare_reports(direct, continued, args.split, strict_comparison, model)
         if configuration is not None:

@@ -398,6 +398,10 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
         if (nstep > 1) {
             old_history = snapshot(history.previous_velocity);
             old_phi = snapshot(stages.phi);
+            // Model a previous accepted low component to exercise snapshot
+            // rollback and its removal on the next ordinary projection.
+            stages.phi_low.define(pressure.boxArray(),pressure.DistributionMap(),1,0);
+            stages.phi_low.setVal(0.125);
             if (use_bdf2) {
                 for (int d = 0; d < 3; ++d) previous[d] = snapshot(history.previous_flux[d]);
             }
@@ -460,6 +464,9 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
             !history.previous_velocity.isDefined() && !stages.phi.isDefined() :
             difference(history.previous_velocity,old_history) == 0 && difference(stages.phi,old_phi) == 0;
         check(snapshots_preserved,"failed solve changed accepted history or diagnostics");
+        check(nstep == 1 ? !stages.phi_low.isDefined() :
+              stages.phi_low.isDefined() && stages.phi_low.min(0) == 0.125 && stages.phi_low.max(0) == 0.125,
+              "failed solve changed the previous compensated pressure snapshot");
         if (bdf2) {
             for (int d = 0; d < 3; ++d) {
                 check(use_bdf2 ? difference(history.previous_flux[d],previous[d]) == 0 :
@@ -477,6 +484,8 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
               state.time == time+options.dt &&
               state.pressure_time == time+(use_bdf2 ? options.dt : options.dt/2) &&
               result.time_coefficient == (use_bdf2 ? 1.5 : 1) && state.step == nstep,"incremental accepted endpoint or timestamps are incorrect");
+        check(!result.pressure.compensated_increment && !stages.phi_low.isDefined(),
+              "ordinary pressure projection retained a stale low component");
         check(result.pressure_preconditioner_builds == (nstep == 1) &&
               result.pressure_preconditioner_reuses == (nstep != 1),
               "incremental solve did not preserve pressure setup across time steps");

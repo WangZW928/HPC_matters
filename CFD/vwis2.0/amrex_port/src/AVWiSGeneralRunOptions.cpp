@@ -224,6 +224,14 @@ void validate_accepted_time_step(GeneralTimeMethod method, GeneralAdvanceState c
         std::abs(state.pressure_time - expected) > slop) {
         throw std::runtime_error("inconsistent accepted pressure time or integration coefficient");
     }
+    auto const& pressure = result.pressure;
+    if (pressure.compensated_increment &&
+        (method == GeneralTimeMethod::CoupledCN || !std::isfinite(pressure.single_residual_l2) ||
+         !std::isfinite(pressure.residual_limit) ||
+         !(0 <= pressure.residual_l2 && pressure.residual_l2 <= pressure.residual_limit &&
+           pressure.residual_limit < pressure.single_residual_l2))) {
+        throw std::runtime_error("inconsistent compensated pressure increment diagnostics");
+    }
     if (result.les) {
         auto const& les = *result.les;
         auto const& stats = les.statistics;
@@ -289,6 +297,13 @@ void write_time_diagnostics(std::ostream& out, GeneralTimeMethod method,
     if (std::isfinite(result.cfl_dt) && result.cfl_dt > 0) out << result.cfl_dt;
     else out << "null";
     auto const& pressure = result.pressure;
+    if (result.converged && pressure.compensated_increment) {
+        // pressure_residual_l2 is the accepted combined residual, emitted by
+        // the caller. The rejected single-field norm uses the same limit.
+        out << ",\"pressure_compensated_increment\":true"
+            << ",\"pressure_single_residual_l2\":" << pressure.single_residual_l2
+            << ",\"pressure_residual_limit\":" << pressure.residual_limit;
+    }
     if (pressure.refinement_iterations != 0 || pressure.rounding_trials != 0) {
         out << ",\"pressure_refinement_iterations\":" << pressure.refinement_iterations
             << ",\"pressure_rounding_trials\":" << pressure.rounding_trials;

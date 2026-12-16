@@ -10,6 +10,7 @@ import numpy as np
 
 from audit import PHYSICAL, require, require_cn_report
 from bump_channel import ADVANCES, DT, VISCOSITY, signed_net_flux
+from native_pressure_increment import COMPENSATION_FIELDS
 from taylor_green import read_native
 
 OLD_FACE_FIELDS = {
@@ -55,8 +56,9 @@ def linf(values):
     return float(np.max(np.abs(values)))
 
 
-def difference(actual, native, volume=None):
-    delta = actual - native
+def difference(actual, native, volume=None, *, delta=None):
+    if delta is None:
+        delta = actual - native
     result = {"linf": linf(delta)}
     if volume is not None:
         # Pressure is defined up to a constant. Keep the raw discrepancy and
@@ -96,7 +98,9 @@ def require_flux_sum(expected, actual, context):
     require(abs(np.sum(actual) - np.sum(expected)) <= tolerance, f"{context}: flux sums differ")
 
 
-def compare_amrex(row, volume, pressure, phi, clipped, repaired):
+def compare_amrex(row, volume, pressure, phi, clipped, repaired, *, phi_delta=None):
+    require(phi_delta is not None or not COMPENSATION_FIELDS.intersection(row),
+            "compensated pressure increments require native_time.py audit")
     predictor = candidate_faces(row, "predictor_flux", repaired)
     inlet, outlet = predictor[2][[0, -1]]
     raw = candidate_field(row, "outlet_flux_raw", outlet.shape)
@@ -118,7 +122,7 @@ def compare_amrex(row, volume, pressure, phi, clipped, repaired):
                            f"AMReX advance {step} outlet repair diagnostic")
     return {
         "pressure": difference(candidate_field(row, "pressure", pressure.shape), pressure, volume),
-        "phi": difference(candidate_field(row, "phi", phi.shape), phi, volume),
+        "phi": difference(candidate_field(row, "phi", phi.shape), phi, volume, delta=phi_delta),
         "predictor_repaired": face_differences(predictor, repaired),
         "predictor_net_flux_difference_linf": linf(signed_net_flux(predictor) - signed_net_flux(repaired)),
         "outlet_clipped": difference(candidate_clipped, clipped[2][-1]),

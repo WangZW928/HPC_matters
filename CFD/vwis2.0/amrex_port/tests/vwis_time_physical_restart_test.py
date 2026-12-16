@@ -114,6 +114,56 @@ class PhysicalRestartTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "incomplete or nonfinite field phi"):
             check_report(header, args, fixture, launch, "writer", 0, 1)
 
+    def test_compensated_increment_metadata_and_low_part(self):
+        header, args, fixture, cpu = self.report_fixture()
+        row = header["series"][0]
+        row.update(pressure_compensated_increment=True, pressure_single_residual_l2=9e-13,
+                   pressure_residual_limit=2e-13, phi_low=[np.finfo(float).eps / 4]*len(row["phi"]))
+        check_report(deepcopy(header), args, fixture, cpu, "writer", 0, 1)
+        for mutate, reason in (
+            (lambda r: r.pop("phi_low"), "missing compensated phi or phi_low"),
+            (lambda r: r.pop("phi"), "missing compensated phi or phi_low"),
+            (lambda r: r.pop("pressure_residual_limit"), "incomplete or invalid compensated"),
+            (lambda r: r.update(pressure_compensated_increment=False), "incomplete or invalid compensated"),
+            (lambda r: r.update(pressure_residual_l2=3e-13), "invalid compensated pressure residuals"),
+            (lambda r: r.update(pressure_single_residual_l2=2e-13), "invalid compensated pressure residuals"),
+            (lambda r: r.update(pressure_residual_limit=5e-14, pressure_residual_l2=1e-14),
+             "invalid compensated pressure residuals"),
+            (lambda r: r["phi_low"].pop(), "incomplete or nonfinite compensated"),
+            (lambda r: r["phi_low"].__setitem__(0, float("nan")), "incomplete or nonfinite compensated"),
+            (lambda r: r["phi_low"].__setitem__(0, .01), "phi and phi_low overlap"),
+        ):
+            altered = deepcopy(header)
+            mutate(altered["series"][0])
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                check_report(altered, args, fixture, cpu, "writer", 0, 1)
+        ordinary, args, fixture, cpu = self.report_fixture()
+        ordinary["series"][0]["phi_low"] = [0.]
+        with self.assertRaisesRegex(RuntimeError, "unexpected phi_low"):
+            check_report(ordinary, args, fixture, cpu, "writer", 0, 1)
+
+    def test_compensated_and_ordinary_compare_the_combined_pressure_increment(self):
+        ordinary, _, _, _ = self.report_fixture()
+        compensated = deepcopy(ordinary)
+        trial = compensated["series"][0]
+        low = np.finfo(float).eps / 4
+        trial.update(pressure_compensated_increment=True, pressure_single_residual_l2=9e-13,
+                     pressure_residual_limit=2e-13, phi_low=[low]*len(trial["phi"]))
+        for direct, resumed in ((ordinary, compensated), (compensated, ordinary)):
+            fields, failures = compare_reports(direct, resumed, 0, same_layout=False)
+            self.assertFalse(failures)
+            self.assertGreater(fields["phi"]["worst_absolute"]["l2_difference"], 0)
+            self.assertEqual(fields["phi"]["worst_absolute"]["l2_difference"], np.sqrt(len(trial["phi"]))*low)
+            self.assertEqual(fields["phi"]["tolerance"], 1e-6)
+        fields, failures = compare_reports(compensated, compensated, 0, same_layout=True)
+        self.assertFalse(failures)
+        self.assertEqual(fields["phi"]["worst_absolute"]["l2_difference"], 0)
+        for limit in (0, -1, float("inf"), float("nan")):
+            altered = deepcopy(compensated)
+            altered["series"][0].update(pressure_residual_limit=limit, pressure_residual_l2=0)
+            with self.subTest(limit=limit), self.assertRaisesRegex(RuntimeError, "invalid compensated pressure residuals"):
+                compare_reports(ordinary, altered, 0, same_layout=False)
+
     def test_reject_any_les_in_no_les_restart_audit(self):
         header, args, fixture, launch = self.report_fixture()
         for location in ("header", "step"):

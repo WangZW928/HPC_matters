@@ -464,3 +464,19 @@ Run the replay unit tests from `amrex_port` with
 `python3 -B -m unittest discover -s tests/legacy_replay -p '*_test.py'`.
 The tests use small PETSc-format field files and require no native or
 AMReX executable.
+
+### Compensated pressure increments
+
+On a stretched grid, the VWiS projection can retain the low component
+of one pressure refinement if the single-field residual stalls. A full
+channel report stores `phi` and `phi_low` on that step. The rejected
+single-field norm refers to the last scalar candidate. The high field
+of the accepted pair can differ from that candidate.
+
+[The independent check](native_pressure_increment.py) reconstructs face
+metrics from the archived grid, applies the gradient to both components,
+and checks the corrected flux and rounded endpoint pressure. It records
+the compatibility defect before the roundoff constant is removed and
+both residual norms. The reconstructed residual against the solver RHS
+must meet the original limit. Compact records retain only scalar checks.
+See the [paired runs](../../../_Docs/04_编译与运行.md#双分量压力增量验证).

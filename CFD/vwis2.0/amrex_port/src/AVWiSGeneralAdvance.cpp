@@ -1217,9 +1217,11 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     }
     rhs.plus(-rhs_sum/static_cast<Real>(geometry.Domain().numPts()),0,1,0);
 
+    VWiSPressureCompensation compensation;
     ++report.pressure_solves;
     report.pressure = solve_general_pressure(rhs,grid.cell_volume,coefficients,geometry,
-        pressure_boundary,options.pressure,phi,options.reuse_pressure_preconditioner ? pressure_workspace : nullptr);
+        pressure_boundary,options.pressure,phi,options.reuse_pressure_preconditioner ? pressure_workspace : nullptr,
+        &compensation);
     report.pressure.integrated_compatibility_defect = rhs_sum;
     report.pressure_preconditioner_builds = report.pressure.preconditioner_builds;
     report.pressure_preconditioner_reuses = report.pressure.preconditioner_reuses;
@@ -1229,9 +1231,17 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         return report;
     }
 
-    phi.FillBoundary(geometry.periodicity());
-    correct_general_pressure_flux(phi,coefficients,geometry,pressure_boundary,read(trial),pressure_impulse,write(next));
-    amrex::MultiFab::Add(old_pressure,phi,0,0,1,0);
+    if (report.pressure.compensated_increment) {
+        // Reuse the same audited gradient and round the sum into the
+        // ordinary single-Real pressure stored at the accepted endpoint.
+        apply_compensated_vwis_increment(phi,compensation,read(trial),pressure_impulse,geometry,
+                                         write(next),old_pressure);
+    } else {
+        phi.FillBoundary(geometry.periodicity());
+        correct_general_pressure_flux(phi,coefficients,geometry,pressure_boundary,
+                                      read(trial),pressure_impulse,write(next));
+        amrex::MultiFab::Add(old_pressure,phi,0,0,1,0);
+    }
     negative_net(next,1,rhs,&grid.cell_volume);
     report.max_divergence = rhs.norm0(0);
     report.max_boundary_flux_error = boundary_error(next,target,geometry,velocity_boundary);
@@ -1262,6 +1272,10 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     if (inlet) history.previous_velocity = std::move(inlet_reference);
     if (diagnostics) {
         snapshots.phi = std::move(phi);
+        if (report.pressure.compensated_increment) {
+            snapshots.phi_low = std::move(compensation.low);
+            snapshots.compensated_pressure_gradient = std::move(compensation.gradient);
+        }
         snapshots.predictor_flux = std::move(trial);
         *diagnostics = std::move(snapshots);
     }

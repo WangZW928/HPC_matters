@@ -181,12 +181,22 @@ DiscreteWork DiscreteWorkSample::evaluate(
             }
         }
     }
-    MultiFab p(boxes,dm,1,2);
-    MultiFab::Copy(p,state.pressure,0,0,1,0);
-    p.FillBoundary(geom.periodicity());
-    // In the incremental path p is the published P_old + phi, whose
-    // homogeneous-Neumann gradient supplies the total pressure impulse.
-    correct_general_pressure_flux(p,coefficients,geom,pressure_bc,read(pressure),1,write(pressure));
+    if (stages && result.pressure.compensated_increment) {
+        // CN uses the old pressure in its predictor and the compensated
+        // increment in its projection. Both staged gradients are positive
+        // in the logical normal and use homogeneous Neumann data.
+        for (int d = 0; d < 3; ++d) {
+            MultiFab::LinComb(pressure[d],-1,stages->old_pressure_gradient[d],0,
+                              -1,stages->compensated_pressure_gradient[d],0,0,1,0);
+        }
+    } else {
+        MultiFab p(boxes,dm,1,2);
+        MultiFab::Copy(p,state.pressure,0,0,1,0);
+        p.FillBoundary(geom.periodicity());
+        // The ordinary incremental path uses the gradient of the published
+        // P_old + phi to account for the total pressure impulse.
+        correct_general_pressure_flux(p,coefficients,geom,pressure_bc,read(pressure),1,write(pressure));
+    }
 
     int const outlet = geom.Domain().bigEnd(2)+1;
     for (int d = 0; d < 3; ++d) {

@@ -12,6 +12,8 @@ import sys
 
 import numpy as np
 
+from vwis_time_restart_audit import check_pressure_compensation
+
 # The P0 readers and geometry checks remain shared and keep their own CN guard.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy_replay"))
 from audit import require
@@ -164,6 +166,7 @@ def audit_geometry(directory):
 
 
 def check_header(report, args, inputs, fingerprint):
+    check_pressure_compensation(report, native=False)
     native = args.scheme != "coupled_cn"
     expected_format = "compact-v2" if args.scheme == "vwis_bdf2" else "compact-v1"
     expected_outlet = "type4" if native else "fixed-pressure"
@@ -231,6 +234,8 @@ def check_clock(row, step, dt, scheme):
 
 def check_solver(row, options, solver, native, builds_so_far):
     step = row["step"]
+    check_pressure_compensation(row, native=native and step > 0,
+                                absolute_tolerance=options["pressure_absolute_tolerance"])
     counts = [row[key] for key in COUNTS]
     iters, p_iters, solves, builds, reuses = counts
     require(all(type(x) is int and x >= 0 for x in counts) and builds+reuses <= solves and
@@ -303,6 +308,7 @@ def check_physics(row, section_count, native):
 def check_snapshot(snapshot, row, geometry, outlet, recovery_geometry=None):
     step = row["step"]
     require_no_les(snapshot, f"snapshot {step}")
+    check_pressure_compensation(snapshot, native=False)
     state = read_snapshot(snapshot, row, recovery_geometry or geometry)
     u, p, flux, _ = state
     physics = snapshot_physics(u, p, flux, geometry, outlet)
@@ -406,6 +412,9 @@ def audit(args):
                 tolerance = 2*KINEMATIC_ROUNDOFF*max(1.0, row["kinetic_energy"], series[step-1]["kinetic_energy"])
                 require(abs(work["kinetic_power"]*args.dt-expected) <= tolerance,
                         f"step {step}: discrete kinetic work disagrees with snapshots")
+                # Compact snapshots retain the published pressure. Compare
+                # its independent reconstructed work at the original bound,
+                # including steps whose projection used a low component.
                 pressure_power, scale = independent_pressure_work(previous[0], u, p, geometry, weights, outlet)
                 require(abs(work["pressure_power"]-pressure_power) <= KINEMATIC_ROUNDOFF*max(1.0, scale),
                         f"step {step}: discrete pressure work disagrees with snapshots")
@@ -440,6 +449,9 @@ def audit(args):
                            "relative_drift": (energy[-1]-energy[0])/energy[0]},
         "final_velocity_change_linf": change,
     }
+    compensated_steps = [row["step"] for row in series if row.get("pressure_compensated_increment")]
+    if compensated_steps:
+        result["pressure_compensated_steps"] = compensated_steps
     if configuration is not None:
         result["les"] = {
             "configuration": configuration,

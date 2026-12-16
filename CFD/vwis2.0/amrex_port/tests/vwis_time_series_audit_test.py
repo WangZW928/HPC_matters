@@ -197,6 +197,31 @@ class TimeSeriesAuditTest(unittest.TestCase):
         check_solver({**self.row, "pressure_solves": 4, "linear_iterations": 0, "nonlinear_evaluations": 4},
                      self.options, "anderson", False, 0)
 
+    def test_compact_pressure_compensation_requires_native_accepted_scalars(self):
+        row = {**self.row, "pressure_compensated_increment": True, "pressure_residual_l2": 1e-13,
+               "pressure_single_residual_l2": 3e-12, "pressure_residual_limit": 2e-12}
+        check_solver(row, self.options, "newton_gmres", True, 0)
+        cases = (
+            ({"pressure_compensated_increment": False}, "invalid compensated pressure metadata"),
+            ({"pressure_single_residual_l2": float("nan")}, "invalid compensated pressure residuals"),
+            ({"pressure_single_residual_l2": 1e-12}, "invalid compensated pressure residuals"),
+            ({"pressure_residual_l2": 3e-12}, "invalid compensated pressure residuals"),
+            ({"pressure_residual_limit": 1e-14}, "invalid compensated pressure residuals"),
+            ({"phi_low": [0.]}, "only to a full pressure snapshot"),
+            ({"phi": [0.]}, "only to a full pressure snapshot"),
+        )
+        for change, reason in cases:
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, reason):
+                check_solver({**row, **change}, self.options, "newton_gmres", True, 0)
+        for change, native in (({"step": 0}, True), ({}, False)):
+            with self.assertRaisesRegex(RuntimeError, "requires an accepted native increment"):
+                check_solver({**row, **change}, self.options, "newton_gmres", native, 0)
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            check_solver({k: v for k, v in row.items() if k != "pressure_residual_limit"},
+                         self.options, "newton_gmres", True, 0)
+        with self.assertRaisesRegex(RuntimeError, "unexpected phi_low"):
+            check_solver({**self.row, "phi_low": [0.]}, self.options, "newton_gmres", True, 0)
+
     def test_p0_mass_and_wall_limits(self):
         row = deepcopy(self.row)
         row.update(section_flux=[5, 5, 5], boundary_flux_error=0, wall_trace_linf=0, max_speed=1,

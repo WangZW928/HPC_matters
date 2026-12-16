@@ -44,6 +44,19 @@ struct GeneralPressureSolveResult {
     // Both recovery stages count against the total iteration limit.
     int refinement_iterations = 0;
     int rounding_trials = 0;
+    // Only a successful compensated fallback sets these fields.
+    bool compensated_increment = false;
+    amrex::Real single_residual_l2 = 0;
+    amrex::Real residual_limit = 0;
+};
+
+// Optional, single-use result of a native pure-Neumann pressure solve.
+// The caller supplies an empty object. A compensated success publishes the
+// high field through pressure and the normalized low field here, together
+// with the synchronized positive face gradient used by the residual audit.
+struct VWiSPressureCompensation {
+    amrex::MultiFab low;
+    amrex::Array<amrex::MultiFab,3> gradient;
 };
 
 /** Caller-owned pressure preconditioner. Reuse requires the same domain,
@@ -65,7 +78,7 @@ private:
         amrex::MultiFab const&, amrex::MultiFab const&,
         amrex::Array<amrex::MultiFab const*,3> const&, amrex::Geometry const&,
         GeneralPressureBoundaryData const&, GeneralPressureSolveOptions const&,
-        amrex::MultiFab&, GeneralPressureWorkspace*);
+        amrex::MultiFab&, GeneralPressureWorkspace*, VWiSPressureCompensation*);
 };
 
 /** Apply -N G to valid values with prescribed boundary data. Nonperiodic axes
@@ -92,14 +105,30 @@ void apply_general_pressure_boundary_operator(
  * pressure-gradient flux, and does not alter the RHS to force compatibility.
  * Relative tolerance is measured against the RHS after subtracting the affine
  * boundary term. Only a converged result overwrites valid destination cells;
- * ghosts are untouched.
+ * ghosts are untouched. An empty compensation enables a two-part increment
+ * only after scalar recovery fails on a VWiS pure-Neumann solve with budget
+ * remaining. Other results leave the compensation empty.
  */
 GeneralPressureSolveResult solve_general_pressure(
     amrex::MultiFab const& integrated_rhs, amrex::MultiFab const& cell_volume,
     amrex::Array<amrex::MultiFab const*,3> const& coefficients,
     amrex::Geometry const& geometry, GeneralPressureBoundaryData const& boundary,
     GeneralPressureSolveOptions const& options, amrex::MultiFab& pressure,
-    GeneralPressureWorkspace* workspace = nullptr);
+    GeneralPressureWorkspace* workspace = nullptr,
+    VWiSPressureCompensation* compensation = nullptr);
+
+/** Apply the accepted native pressure increment to valid cell pressure and
+ * synchronized predicted face fluxes. The high and low parts and gradient
+ * must belong to the same accepted solve; high does not require halos.
+ * Predicted may alias its respective corrected face. All other fields are
+ * disjoint, finite, and use the corresponding cell and converted face
+ * layouts. The impulse is finite and positive.
+ */
+void apply_compensated_vwis_increment(
+    amrex::MultiFab const& high, VWiSPressureCompensation const& compensation,
+    amrex::Array<amrex::MultiFab const*,3> const& predicted, amrex::Real impulse,
+    amrex::Geometry const& geometry, amrex::Array<amrex::MultiFab*,3> const& corrected,
+    amrex::MultiFab& pressure);
 
 /** Fill one physical side with outward pressure-gradient flux needed to
  * transform predicted into target integrated volume flux after correction.

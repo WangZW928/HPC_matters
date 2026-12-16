@@ -14,6 +14,7 @@ import struct
 import numpy as np
 
 import native_les_fields as les_fields
+import native_pressure_increment as pressure_increment
 
 from audit import PHYSICAL, PRESSURE_LIMIT, require
 from bump_channel import (
@@ -32,7 +33,7 @@ from full_native import (
 )
 from full_native_long import FIELD_LIMITS, SEED_FILES
 from native_stage import (
-    OLD_FACE_FIELDS, candidate_faces, compare_amrex, face_differences, linf, read_stage,
+    OLD_FACE_FIELDS, candidate_faces, candidate_field, compare_amrex, face_differences, linf, read_stage,
     require_flux_sum, stage_path,
 )
 from taylor_green import PETSC_VEC, read_native
@@ -422,7 +423,7 @@ def candidate_execution(report):
     return execution
 
 
-def validate_candidate(report, config, volume, backend=None, ranks=None):
+def validate_candidate(report, config, volume, backend=None, ranks=None, *, compact=False):
     require(report["shape"] == config["shape"] and report["dt"] == config["dt"] and
             report["viscosity"] == config["viscosity"] and report["discretization"] == "vwis" and
             report["vwis_incremental"] is True and report["pressure_scheme"] == "vwis_incremental" and
@@ -453,6 +454,14 @@ def validate_candidate(report, config, volume, backend=None, ranks=None):
             options["pressure_relative_tolerance"] + options["pressure_absolute_tolerance"] > 0,
             "AMReX momentum and pressure solvers require positive tolerances")
     require(options["max_iterations"] <= 40, "AMReX increased its nonlinear iteration cap")
+    require(not pressure_increment.COMPENSATION_FIELDS.intersection(report),
+            "compensated pressure diagnostics belong to accepted advances")
+    for row in report["series"]:
+        if pressure_increment.validate_metadata(row, full=not compact, supported=config["dataset"] == "full_nasa"):
+            require(type(row.get("pressure_iterations")) is int and
+                    1 <= row["pressure_iterations"] <= options["pressure_max_iterations"] and
+                    row["pressure_residual_limit"] >= options["pressure_absolute_tolerance"],
+                    f"advance {row['step']}: invalid compensated pressure iteration count or tolerance")
     return options
 
 
@@ -513,6 +522,7 @@ def compare_series(work, config, data, report, backend, ranks, problems, series)
         les_metrics = les_fields.projection_metrics(directory, shape)
     first_spacing = report["series"][0]["min_spacing"]
     old_pressure = np.zeros_like(volume)
+    pressure_metrics = None
     for step, (native_row, row) in enumerate(zip(config["series"], report["series"]), start=1):
         ti = step - 1
         require(row["advance_status"] == "Converged", f"AMReX advance {step}: advance did not converge")
@@ -557,8 +567,11 @@ def compare_series(work, config, data, report, backend, ranks, problems, series)
 
         native_predictor = stage("predictor-repaired")
         native_phi = stage("phi")
+        high = candidate_field(row, "phi", volume.shape)
+        low = candidate_field(row, "phi_low", volume.shape) if "phi_low" in row else None
+        phi_delta = pressure_increment.exact_sum(high, low, -native_phi) if low is not None else None
         stage_errors = compare_amrex(row, volume, reference[1], native_phi,
-                                     stage("predictor-clipped"), native_predictor)
+                                     stage("predictor-clipped"), native_predictor, phi_delta=phi_delta)
         # The raw SNES value on high K precedes the outlet velocity
         # extrapolation. Compare the common predictor faces before that repair.
         native_snes = stage("predictor-snes")
@@ -588,13 +601,21 @@ def compare_series(work, config, data, report, backend, ranks, problems, series)
             value = stages[key]
             if value is None or not 0 <= value <= limit:
                 problems.append(f"advance {step}: stage {key}={value} exceeds {limit:g}")
-        phi = np.asarray(row["phi"]).reshape(volume.shape)
-        if linf(candidate[1] - old_pressure - phi) > 2e-12:
+        if low is None and linf(candidate[1] - old_pressure - high) > 2e-12:
             problems.append(f"AMReX advance {step}: P += phi failed")
-        old_pressure = candidate[1]
         require(np.array_equal(candidate_predictor[2][[0, -1]], candidate[2][2][[0, -1]]),
                 f"AMReX advance {step}: projection changed an inlet or outlet face")
         pressure = pressure_residual_check(row, options, candidate_predictor, candidate[2], dt, coefficient)
+        if low is not None:
+            if pressure_metrics is None:
+                grid = directory / "grid.dat"
+                require(sha256(grid) == config["seed_sha256"]["grid.dat"],
+                        "archive grid changed before the compensated pressure audit")
+                pressure_metrics = pressure_increment.archived_metrics(grid, shape)
+            pressure["compensated_increment"] = pressure_increment.audit_increment(
+                row, options, high, low, old_pressure, candidate[1], candidate_predictor, candidate[2],
+                volume, pressure_metrics, dt / coefficient)
+        old_pressure = candidate[1]
         native_pressure = native_row.get("hypre", native_row.get("direct"))
         pressure["native_rhs_l2"] = native_pressure["rhs_norm"]
         pressure["rhs_l2_difference"] = abs(pressure["candidate_rhs_l2"] - pressure["native_rhs_l2"])

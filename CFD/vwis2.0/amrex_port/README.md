@@ -1,14 +1,21 @@
 # AVWiS (AMReX–VWiS) single-level mapped baseline
 
-The single-level `avwis_general_flow` executable runs a warped channel with
-periodic x/z and stationary no-slip y walls. It calls
-[advance_general_flow](src/AVWiSGeneralAdvance.H) to solve the coupled
-Crank–Nicolson equations with midpoint pressure. See the
-[run and verification guide](../_Docs/04_编译与运行.md) for the time refinement,
-long run and backend comparisons. Single-block legacy grid input, spatial MMS and VisMF checkpoint/restart
-are covered in the same guide. Imported geometries require explicit boundary
-declarations and the matching coordinates on restart. The original `avwis`
-defaults are unchanged.
+Start with the [run and verification guide](../_Docs/04_编译与运行.md).
+The single-level `avwis_general_flow` driver defaults to a warped channel
+with periodic x/z and stationary no-slip y walls. Its coupled Crank–Nicolson
+advance uses midpoint pressure. Imported grids need explicit boundaries
+and matching coordinates on restart. The original `avwis` defaults are unchanged.
+
+| Goal | Entry point |
+| --- | --- |
+| Balance momentum and kinetic energy cell by cell in a closed domain | [Compatible midpoint advance](../_Docs/04_编译与运行.md#逐单元守恒回归) |
+| Reproduce the VWiS predictor, outlet and pressure correction | [Stage comparison](../_Docs/04_编译与运行.md#配对通道的逐步压力验证) |
+| Test long open-channel runs on complete grids | [NASA bump](../_Docs/04_编译与运行.md#完整-nasa-凸起通道的长时验证) |
+| Run the device-resident distributed V-cycle | [Geometric multigrid](../_Docs/04_编译与运行.md#分布式几何多重网格) |
+| Compare CN and the diagnostic BDF2 branch with PETSc | [Time integration](../_Docs/04_编译与运行.md#原程序时间推进对照) |
+| Compare Smagorinsky or dynamic stresses, traction and work | [LES](../_Docs/04_编译与运行.md#大涡模拟) |
+
+## Earlier Cartesian and mapped tests
 
 > Production increment (2026-10-12): opt-in face-authoritative incremental
 > advancement now also supports periodic Cartesian and separable orthogonal
@@ -1384,3 +1391,7 @@ ctest --test-dir build -R avwis_les_flow_audit --output-on-failure
 ```
 
 [运行手册](../_Docs/04_编译与运行.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/04_编译与运行.md#原生-les-逐场对照)、[时间加密](../_Docs/04_编译与运行.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/04_编译与运行.md#真实曲线网格的-les-重启)。旧时刻涡黏性在隐式步内冻结，启用 LES 后该测试的速度、面通量和压力观测阶趋近一阶。
+
+### 强拉伸网格的压力增量
+
+`vwis_cn` 和 `vwis_bdf2` 的单场压力增量在舍入尺度停滞时，可在剩余迭代预算内保留一次精炼的高低分量。常规成功步不增加输出字段。补偿步报告 `pressure_compensated_increment=true`、原限值 `pressure_residual_limit`、被拒绝的单场范数 `pressure_single_residual_l2` 和通过的组合范数 `pressure_residual_l2`。完整通道阶段报告用 `phi`、`phi_low` 保存两部分。检查点始终保存已接受的单元压力及面通量。参见[算法](../_Docs/03_关键算法.md#双分量压力增量)和[原生对照](../_Docs/04_编译与运行.md#双分量压力增量验证)。

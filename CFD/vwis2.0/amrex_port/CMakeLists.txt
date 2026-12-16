@@ -1119,6 +1119,10 @@ if (BUILD_TESTING)
         endif()
         add_test(NAME avwis_native_time_oracle_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_test.py")
+        add_test(NAME avwis_native_les_oracle_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_les_test.py")
+        add_test(NAME avwis_native_pressure_increment_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_pressure_increment_test.py")
         add_test(NAME avwis_native_time_oracle_snapshots_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_snapshots_test.py")
     endif()

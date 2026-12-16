@@ -400,6 +400,10 @@ void write_replay_step(std::ostream& report, GeneralAdvanceState const& state, B
                        << ",\"predictor_momentum_residual_linf\":" << result.time_coefficient*result.momentum_defect/dt
                        << ",\"phi\":";
         dump(report, stages.phi, domain);
+        if (result.pressure.compensated_increment) {
+            if (io) report << ",\"phi_low\":";
+            dump(report, stages.phi_low, domain);
+        }
         for (int d = 0; d < 3; ++d) {
             if (io) report << ",\"predictor_" << flux_names[d] << "\":";
             dump(report, stages.predictor_flux[d], convert(domain, IntVect::TheDimensionVector(d)));

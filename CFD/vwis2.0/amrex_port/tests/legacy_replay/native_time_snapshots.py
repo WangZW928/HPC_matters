@@ -14,6 +14,7 @@ import numpy as np
 from audit import require
 from bump_channel import comparison, metrics, read_amrex_state
 from bump_channel_full_state import linf, load_inputs, write_json
+from native_pressure_increment import COMPENSATION_FIELDS
 import native_time as nt
 
 
@@ -61,6 +62,9 @@ def compare_trajectory(directory, config, data, report, checked_steps):
     snapshots = report["snapshots"]
     require("les" not in report["series"][0] and all("les" not in snapshot for snapshot in snapshots),
             "unexpected LES data in compact initial state or snapshots")
+    require(not COMPENSATION_FIELDS.intersection(report["series"][0]) and
+            all(not COMPENSATION_FIELDS.intersection(snapshot) for snapshot in snapshots),
+            "unexpected compensated pressure fields in compact initial state or snapshots")
     require(checked_steps and checked_steps[0] == 0 and
             [snapshot["step"] for snapshot in snapshots] == checked_steps,
             "compact snapshot coverage differs from the fully audited series")
@@ -162,7 +166,8 @@ def audit_snapshots(args):
     del payload
     # Compact reports contain an initial state row. Apply the shared native
     # replay header and tolerance gates to the accepted advances.
-    nt.validate_candidate({**report, "series": report["series"][1:]}, config, data[2], args.backend, args.ranks)
+    nt.validate_candidate({**report, "series": report["series"][1:]}, config, data[2], args.backend, args.ranks,
+                          compact=True)
     pairs, scalar_maxima, problems = compare_trajectory(
         args.work / "native", config, data, report, audited["checked_snapshots"])
     maxima = {}
@@ -171,7 +176,8 @@ def audit_snapshots(args):
         if available:
             worst = max(available, key=lambda pair: pair["difference"][key])
             maxima[key] = {"value": worst["difference"][key], "advance": worst["advance"]}
-    return {
+    compensated_steps = [row["step"] for row in report["series"][1:] if row.get("pressure_compensated_increment")]
+    result = {
         "passed": not problems, "problems": problems, "comparison_scope": "compact_physical_snapshots",
         "predictor_fields_available": False, "native_archive": str(args.work), "native_archive_sha256": archive_hash,
         "native_nonlinear_solver": nt.NATIVE_SOLVER, "native_project_neumann_rhs": config["project_neumann_rhs"],
@@ -183,6 +189,9 @@ def audit_snapshots(args):
         "maxima": maxima, "comparisons": pairs,
         "scalar_comparison": {"checked_advances": config["advances"], "limits": SCALAR_LIMITS, "maxima": scalar_maxima},
     }
+    if compensated_steps:
+        result["pressure_compensation"] = {"scalar_steps": compensated_steps, "field_reconstruction": False}
+    return result
 
 
 def main():

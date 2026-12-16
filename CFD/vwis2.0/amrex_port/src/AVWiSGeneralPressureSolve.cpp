@@ -1,4 +1,5 @@
 #include "AVWiSGeneralPressureSolve.H"
+#include "AVWiSPressureTwofold.H"
 #include "AVWiSMappedOperators.H"
 #include "AVWiSGeneralPressureMG.H"
 
@@ -12,6 +13,7 @@
 #endif
 
 #include <AMReX_MFIter.H>
+#include <AMReX_Math.H>
 #include <AMReX_MFParallelFor.H>
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Reduce.H>
@@ -225,6 +227,133 @@ void apply(amrex::MultiFab const& p, Coefficients const& q, amrex::Geometry cons
             out(i,j,k) = value;
         });
     }
+}
+
+struct PressureMoment {
+    vwis_pressure::Twofold mean;
+    Real absolute_mean;
+    bool finite;
+};
+
+PressureMoment pressure_moment(amrex::MultiFab const& high, amrex::MultiFab const& low,
+                               amrex::MultiFab const& volume)
+{
+    using namespace amrex;
+    ReduceOps<ReduceOpSum,ReduceOpSum,ReduceOpSum,ReduceOpSum,ReduceOpMax> reduce;
+    ReduceData<Real,Real,Real,Real,int> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (MFIter mfi(high,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const h = high.const_array(mfi), l = low.const_array(mfi), v = volume.const_array(mfi);
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
+            const Real p = h(i,j,k), tail = l(i,j,k), w = v(i,j,k);
+            const Real product = p*w;
+            const bool finite = Math::isfinite(product) && Math::isfinite(tail);
+            if (!finite) return {0,0,0,0,1};
+            return {product,std::fma(p,w,-product)+tail*w,w,std::abs(product),0};
+        });
+    }
+    const auto total = data.value();
+    Real sums[]{amrex::get<0>(total),amrex::get<1>(total),amrex::get<2>(total),amrex::get<3>(total)};
+    int bad = amrex::get<4>(total);
+    ParallelDescriptor::ReduceIntMax(bad);
+    ParallelDescriptor::ReduceRealSum(sums,4);
+    const bool finite = !bad && sums[2] > 0 && std::isfinite(sums[2]) &&
+        std::isfinite(sums[0]) && std::isfinite(sums[1]) && std::isfinite(sums[3]);
+    if (!finite) return {{0,0},0,false};
+    return {vwis_pressure::two_sum(sums[0]/sums[2],sums[1]/sums[2]),sums[3]/sums[2],true};
+}
+
+bool normalize_increment(amrex::MultiFab const& base, amrex::MultiFab const& refinement,
+                         amrex::MultiFab const& volume, amrex::MultiFab& high, amrex::MultiFab& low)
+{
+    using namespace amrex;
+    for (MFIter mfi(high,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const h = high.array(mfi), l = low.array(mfi);
+        auto const b = base.const_array(mfi), c = refinement.const_array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            const auto split = vwis_pressure::two_sum(b(i,j,k),c(i,j,k));
+            h(i,j,k) = split.high;
+            l(i,j,k) = split.low;
+        });
+    }
+    // Fix the volume datum on the expansion. Store the change in the low
+    // component as needed so this operation does not quantize the increment.
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto volume_moment = pressure_moment(high,low,volume);
+        if (!volume_moment.finite) return false;
+        const auto mean = volume_moment.mean;
+        for (MFIter mfi(high,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const h = high.array(mfi), l = low.array(mfi);
+            ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                const auto shifted = vwis_pressure::two_sum(h(i,j,k),-mean.high);
+                const Real low_shifted = vwis_pressure::rounded_add(l(i,j,k),-mean.low);
+                const auto normalized =
+                    vwis_pressure::two_sum(shifted.high,vwis_pressure::rounded_add(shifted.low,low_shifted));
+                h(i,j,k) = normalized.high;
+                l(i,j,k) = normalized.low;
+            });
+        }
+    }
+    const auto volume_moment = pressure_moment(high,low,volume);
+    return volume_moment.finite &&
+        std::abs(volume_moment.mean.high+volume_moment.mean.low) <=
+            64*std::numeric_limits<Real>::epsilon()*volume_moment.absolute_mean;
+}
+
+void compensated_gradient(amrex::MultiFab& high, amrex::MultiFab& low,
+                          Coefficients const& coefficients, amrex::Geometry const& geometry,
+                          GeneralPressureBoundaryData const& boundary,
+                          amrex::Array<amrex::MultiFab,3>& gradient)
+{
+    using namespace amrex;
+    const auto period = geometry.periodicity();
+    high.FillBoundary(period);
+    low.FillBoundary(period);
+    const auto grid = grid_data(geometry);
+    auto homogeneous = boundary;
+    homogeneous.value.fill(nullptr);
+    for (int d = 0; d < 3; ++d) {
+        auto const& q = *coefficients[d];
+        gradient[d].define(q.boxArray(),q.DistributionMap(),1,0);
+        for (MFIter mfi(gradient[d],TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const h = high.const_array(mfi), l = low.const_array(mfi);
+            auto const coeff = q.const_array(mfi);
+            auto const out = gradient[d].array(mfi);
+            auto const affine = face_data(mfi,grid,boundary), zero = face_data(mfi,grid,homogeneous);
+            ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                Index const face{i,j,k};
+                out(i,j,k) = flux(h,coeff,face,d,grid,affine)+flux(l,coeff,face,d,grid,zero);
+            });
+        }
+        gradient[d].OverrideSync(period);
+    }
+}
+
+Real compensated_residual(amrex::Array<amrex::MultiFab,3> const& gradient,
+                          amrex::MultiFab const& rhs)
+{
+    using namespace amrex;
+    ReduceOps<ReduceOpSum> reduce;
+    ReduceData<Real> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (MFIter mfi(rhs,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const b = rhs.const_array(mfi);
+        GpuArray<Values,3> const g{gradient[0].const_array(mfi),gradient[1].const_array(mfi),
+                                   gradient[2].const_array(mfi)};
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
+            Real value = 0;
+            for (int d = 0; d < 3; ++d) {
+                Index right{i,j,k};
+                ++right[d];
+                value += g[d](i,j,k)-at(g[d],right);
+            }
+            const Real residual = value-b(i,j,k);
+            return {residual*residual};
+        });
+    }
+    Real squared = amrex::get<0>(data.value());
+    ParallelDescriptor::ReduceRealSum(squared);
+    return std::sqrt(squared);
 }
 
 void inverse_diagonal(Coefficients const& coeffs, amrex::Geometry const& geometry,
@@ -667,7 +796,8 @@ GeneralPressureSolveResult solve_general_pressure(
     amrex::MultiFab const& integrated_rhs, amrex::MultiFab const& cell_volume,
     Coefficients const& coefficients, amrex::Geometry const& geometry,
     GeneralPressureBoundaryData const& boundary, GeneralPressureSolveOptions const& options,
-    amrex::MultiFab& pressure, GeneralPressureWorkspace* workspace)
+    amrex::MultiFab& pressure, GeneralPressureWorkspace* workspace,
+    VWiSPressureCompensation* compensation)
 {
     validate(pressure,coefficients,geometry,boundary);
     require_scalar_layout(integrated_rhs,pressure);
@@ -678,6 +808,12 @@ GeneralPressureSolveResult solve_general_pressure(
         cell_volume.contains_nan(0,1,0) || cell_volume.contains_inf(0,1,0) ||
         integrated_rhs.contains_nan(0,1,0) || integrated_rhs.contains_inf(0,1,0)) {
         throw std::invalid_argument("general pressure solve has invalid volume, RHS or stopping limits");
+    }
+
+    if (compensation && (compensation->low.isDefined() ||
+        std::any_of(compensation->gradient.begin(),compensation->gradient.end(),
+                    [](amrex::MultiFab const& face) { return face.isDefined(); }))) {
+        throw std::invalid_argument("VWiS pressure compensation output must be empty");
     }
 
     switch (options.preconditioner) {
@@ -943,8 +1079,76 @@ GeneralPressureSolveResult solve_general_pressure(
     } else {
         compute_true_residual();
     }
+    if (compensation && singular && boundary.tangential == GeneralPressureTangentialStencil::VWiS &&
+        std::isfinite(report.residual_l2) && report.residual_l2 > tolerance && refinement.isDefined() &&
+        report.iterations < options.max_iterations) {
+        // Preserve both components of the last refinement, before combining
+        // them lost the small correction in the single-field path.
+        ++report.iterations;
+        VWiSPressureCompensation candidate;
+        amrex::MultiFab high(cells,dm,1,2);
+        candidate.low.define(cells,dm,1,2);
+        if (normalize_increment(refinement_base,refinement,cell_volume,high,candidate.low)) {
+            compensated_gradient(high,candidate.low,coefficients,geometry,boundary,candidate.gradient);
+            const Real residual = compensated_residual(candidate.gradient,integrated_rhs);
+            if (std::isfinite(residual) && residual <= tolerance) {
+                report.compensated_increment = true;
+                report.single_residual_l2 = report.residual_l2;
+                report.residual_limit = tolerance;
+                report.residual_l2 = residual;
+                report.status = GeneralPressureSolveResult::Status::Converged;
+                copy(pressure,high);
+                *compensation = std::move(candidate);
+                return report;
+            }
+        }
+    }
+    if (report.iterations == options.max_iterations) return report;
     report.status = GeneralPressureSolveResult::Status::Breakdown;
     return report;
+}
+
+void apply_compensated_vwis_increment(
+    amrex::MultiFab const& high, VWiSPressureCompensation const& compensation,
+    Coefficients const& predicted, Real impulse, amrex::Geometry const& geometry,
+    amrex::Array<amrex::MultiFab*,3> const& corrected, amrex::MultiFab& pressure)
+{
+    using namespace amrex;
+    if (!std::isfinite(impulse) || impulse <= 0 || !compensation.low.isDefined() || !high.isDefined() ||
+        high.boxArray().minimalBox() != geometry.Domain() || high.nComp() != 1 ||
+        &pressure == &high || &pressure == &compensation.low || &high == &compensation.low) {
+        throw std::invalid_argument("invalid compensated VWiS pressure increment");
+    }
+    require_scalar_layout(pressure,high);
+    require_scalar_layout(compensation.low,high);
+    for (int d = 0; d < 3; ++d) {
+        auto const faces = convert(high.boxArray(),IntVect::TheDimensionVector(d));
+        auto const& gradient = compensation.gradient[d];
+        if (!predicted[d] || !corrected[d] || !gradient.isDefined() || gradient.nComp() != 1 ||
+            gradient.boxArray() != faces || gradient.DistributionMap() != high.DistributionMap() ||
+            predicted[d] == &gradient || corrected[d] == &gradient) {
+            throw std::invalid_argument("invalid compensated VWiS pressure face layout");
+        }
+        require_scalar_layout(*corrected[d],gradient);
+        require_scalar_layout(*predicted[d],gradient);
+    }
+    for (int d = 0; d < 3; ++d) {
+        for (MFIter mfi(*corrected[d],TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const in = predicted[d]->const_array(mfi), g = compensation.gradient[d].const_array(mfi);
+            auto const out = corrected[d]->array(mfi);
+            ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+                out(i,j,k) = in(i,j,k)-impulse*g(i,j,k);
+            });
+        }
+        corrected[d]->OverrideSync(geometry.periodicity());
+    }
+    for (MFIter mfi(pressure,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const p = pressure.array(mfi);
+        auto const hi = high.const_array(mfi), lo = compensation.low.const_array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            p(i,j,k) = vwis_pressure::rounded_sum(p(i,j,k),hi(i,j,k),lo(i,j,k));
+        });
+    }
 }
 
 void set_general_pressure_neumann_flux(

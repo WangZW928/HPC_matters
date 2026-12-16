@@ -17,6 +17,7 @@ from bump_channel import (
     metrics, native_observations, read_amrex_state, read_grid, read_native_state,
     verify_comparison, verify_native_solver, verify_physical,
 )
+from native_pressure_increment import COMPENSATION_FIELDS
 from taylor_green import read_native
 
 # Allow for the independent HYPRE and AMReX solve residuals and backend
@@ -164,6 +165,8 @@ def differences(state, native, physical, native_physical, volume, station):
 
 
 def advancement_identities(row, state, previous_pressure, volume, areas, initial_flux, step):
+    require(not COMPENSATION_FIELDS.intersection(row),
+            "compensated pressure increments require native_time.py audit")
     pressure = state[1]
     flux = state[2]
     phi = np.asarray(row["phi"]).reshape(volume.shape)

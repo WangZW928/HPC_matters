@@ -1,4 +1,5 @@
 #include "AVWiSGeneralPressureSolve.H"
+#include "AVWiSPressureTwofold.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
@@ -6,6 +7,7 @@
 #include <AMReX_Print.H>
 #include <AMReX_ParmParse.H>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -322,6 +324,80 @@ Real rounding_normal_weight(int j) noexcept
 }
 
 // The large wall-normal coefficients act on nearly equal pressures.
+void check_compensated_projection(
+    amrex::MultiFab const& high, VWiSPressureCompensation const& compensation,
+    amrex::MultiFab const& volume, amrex::MultiFab const& rhs,
+    amrex::Geometry const& geometry, Real tolerance)
+{
+    using namespace amrex;
+    auto const& cells = high.boxArray();
+    auto const& dm = high.DistributionMap();
+    MultiFab residual(cells,dm,1,0);
+    Array<MultiFab const*,3> gradient{};
+    for (int d = 0; d < 3; ++d) gradient[d] = &compensation.gradient[d];
+    fill_integrated_rhs(gradient,1,residual);
+    MultiFab::Subtract(residual,rhs,0,0,1,0);
+    check(residual.norm2(0) <= tolerance,"compensated gradient does not meet the original limit");
+    const Real moment = MultiFab::Dot(high,0,volume,0,1,0)+MultiFab::Dot(compensation.low,0,volume,0,1,0);
+    check(std::abs(moment/volume.sum(0)) < 1.e-15,"compensated pressure volume datum");
+
+    for (MFIter mfi(residual,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const auto hi = high.const_array(mfi), lo = compensation.low.const_array(mfi);
+        const auto error = residual.array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            error(i,j,k) = (hi(i,j,k)+lo(i,j,k))-hi(i,j,k);
+        });
+    }
+    check(residual.norm0() == 0 && compensation.low.norm0() > 0,
+          "compensated increment needs a nonzero, nonoverlapping low component");
+
+    MultiFab pressure(cells,dm,1,1);
+    pressure.setVal(0);
+    Array<MultiFab,3> corrected;
+    Array<MultiFab*,3> output{};
+    Array<MultiFab const*,3> predicted{};
+    for (int d = 0; d < 3; ++d) {
+        corrected[d].define(gradient[d]->boxArray(),dm,1,0);
+        corrected[d].setVal(0);
+        output[d] = &corrected[d];
+        predicted[d] = &corrected[d];
+    }
+    auto invalid_output = output;
+    invalid_output[2] = nullptr;
+    bool rejected = false;
+    try {
+        apply_compensated_vwis_increment(high,compensation,predicted,1,geometry,invalid_output,pressure);
+    } catch (std::invalid_argument const&) {
+        rejected = true;
+    }
+    check(rejected && pressure.norm0() == 0 &&
+          corrected[0].norm0() == 0 && corrected[1].norm0() == 0,
+          "invalid late face layout must be rejected before any pressure or flux is written");
+    apply_compensated_vwis_increment(high,compensation,predicted,1,geometry,output,pressure);
+    MultiFab::Subtract(pressure,high,0,0,1,0);
+    check(pressure.norm0() == 0,"zero old pressure must receive the rounded normalized increment");
+    for (int d = 0; d < 3; ++d) {
+        MultiFab::Add(corrected[d],*gradient[d],0,0,1,0);
+        check(corrected[d].norm0() == 0,"face correction did not use the audited gradient");
+    }
+
+    for (MFIter mfi(residual,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const auto error = residual.array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            const volatile Real half = 0.5*std::numeric_limits<Real>::epsilon();
+            const Real sub = half*half;
+            const Real above = vwis_pressure::rounded_sum(1,half,sub);
+            const Real below = vwis_pressure::rounded_sum(1,half,-sub);
+            const Real negative_above = vwis_pressure::rounded_sum(-1,-half,sub);
+            const Real negative_below = vwis_pressure::rounded_sum(-1,-half,-sub);
+            const auto split = vwis_pressure::two_sum(1,half);
+            error(i,j,k) = (above == 1+2*half && below == 1 && negative_above == -1 &&
+                            negative_below == -1-2*half && split.high == 1 && split.low == half) ? 0 : 1;
+        });
+    }
+    check(residual.norm0() == 0,"pressure addition rounded the wrong side of the half-ULP tie");
+}
+
 // A small pressure storage error then dominates the final residual, even
 // though most of the pressure variation is in the weak normal directions.
 void check_anisotropic_rounding(bool empty_rank)
@@ -370,6 +446,7 @@ void check_anisotropic_rounding(bool empty_rank)
     bc.tangential = GeneralPressureTangentialStencil::VWiS;
     bool recovery_accepted = false;
     bool recovery_rejected = false;
+    bool compensated_accepted = false;
     GeneralPressureWorkspace workspace;
     // Compare acceptance and failure on the same anisotropic problem.
     // Sweeping its residual floor accommodates reduction and FMA rounding
@@ -389,7 +466,49 @@ void check_anisotropic_rounding(bool empty_rank)
             check(pressure.min(0,2) == 7 && pressure.max(0,2) == 7,
                   "failed anisotropic pressure recovery changed output");
             recovery_rejected = recovery_rejected || used_recovery;
-            if (recovery_accepted && recovery_rejected) break;
+            if (used_recovery && !compensated_accepted && solved.iterations < options.max_iterations) {
+                VWiSPressureCompensation compensated;
+                auto const result =
+                    solve_general_pressure(rhs,volume,coefficients,geometry,bc,options,pressure,&workspace,
+                                           &compensated);
+                amrex::Print() << "compensated pressure tolerance=" << tolerance
+                               << " residual=" << result.residual_l2
+                               << " accepted=" << result.compensated_increment << '\n';
+                if (result.compensated_increment) {
+                    check(converged(result) && result.single_residual_l2 > tolerance &&
+                          result.residual_limit == tolerance && result.residual_l2 <= tolerance &&
+                          result.iterations <= options.max_iterations,
+                          "compensated result must use the original gate and remaining budget");
+                    check_compensated_projection(pressure,compensated,volume,rhs,geometry,tolerance);
+                    compensated_accepted = true;
+
+                    auto budget = options;
+                    budget.max_iterations = solved.iterations;
+                    VWiSPressureCompensation withheld;
+                    pressure.setVal(7);
+                    auto const expired =
+                        solve_general_pressure(rhs,volume,coefficients,geometry,bc,budget,pressure,&workspace,
+                                               &withheld);
+                    check(!converged(expired) && !expired.compensated_increment &&
+                          expired.iterations == budget.max_iterations && !withheld.low.isDefined() &&
+                          !withheld.gradient[0].isDefined() && pressure.min(0,2) == 7 && pressure.max(0,2) == 7,
+                          "exhausted pressure budget must leave the destination and compensation empty");
+
+                    amrex::MultiFab::Copy(residual,rhs,0,0,1,0);
+                    residual.plus(0.01,0,1,0);
+                    auto const incompatible =
+                        solve_general_pressure(residual,volume,coefficients,geometry,bc,options,pressure,
+                                               &workspace,&withheld);
+                    check(incompatible.status == GeneralPressureSolveResult::Status::Incompatible &&
+                          !withheld.low.isDefined() && pressure.min(0,2) == 7 && pressure.max(0,2) == 7,
+                          "compensation must not make an incompatible original right-hand side acceptable");
+                } else {
+                    check(!converged(result) && !compensated.low.isDefined() &&
+                          !compensated.gradient[0].isDefined() && pressure.min(0,2) == 7 && pressure.max(0,2) == 7,
+                          "failed compensated solve changed its outputs");
+                }
+            }
+            if (recovery_accepted && recovery_rejected && compensated_accepted) break;
             continue;
         }
         pressure.FillBoundary(geometry.periodicity());
@@ -399,10 +518,10 @@ void check_anisotropic_rounding(bool empty_rank)
               std::abs(amrex::MultiFab::Dot(pressure,0,volume,0,1,0)) < 1e-15,
               "accepted anisotropic pressure missed its true residual or gauge gate");
         recovery_accepted = recovery_accepted || used_recovery;
-        if (recovery_accepted && recovery_rejected) break;
+        if (recovery_accepted && recovery_rejected && compensated_accepted) break;
     }
-    check(recovery_accepted && recovery_rejected,
-          "anisotropic pressure fixture missed successful or rejected rounding recovery");
+    check(recovery_accepted && recovery_rejected && compensated_accepted,
+          "anisotropic fixture missed scalar recovery, scalar failure, or compensated recovery");
 }
 
 }

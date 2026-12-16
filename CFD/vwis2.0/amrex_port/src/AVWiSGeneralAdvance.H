@@ -157,6 +157,12 @@ struct VWiSIncrementalHistory {
 // present and only their exterior plane contains data.
 struct VWiSIncrementalDiagnostics {
     amrex::MultiFab phi;
+    // Valid cells hold the normalized low component on a compensated step.
+    // phi holds the high component on that step and the complete increment otherwise.
+    amrex::MultiFab phi_low;
+    // Positive face gradient of the compensated increment used in projection.
+    // Only retained for consumers of accepted in-memory stage diagnostics.
+    amrex::Array<amrex::MultiFab,3> compensated_pressure_gradient;
     amrex::Array<amrex::MultiFab,3> predictor_flux;
     amrex::Array<amrex::MultiFab,3> old_momentum_rate;
     amrex::Array<amrex::MultiFab,3> old_pressure_gradient;

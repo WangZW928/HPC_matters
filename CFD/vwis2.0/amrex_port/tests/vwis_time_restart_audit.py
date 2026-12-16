@@ -17,6 +17,41 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+COMPENSATED_PRESSURE_KEYS = {
+    "pressure_compensated_increment", "pressure_single_residual_l2", "pressure_residual_limit",
+}
+
+
+def check_pressure_compensation(row, *, native, full=False, cell_count=None, absolute_tolerance=0):
+    label = f"step {row['step']}" if "step" in row else "report"
+    present = COMPENSATED_PRESSURE_KEYS & row.keys()
+    if not present:
+        require("phi_low" not in row, f"{label}: unexpected phi_low on an ordinary pressure increment")
+        return None
+    require(present == COMPENSATED_PRESSURE_KEYS and row["pressure_compensated_increment"] is True,
+            f"{label}: incomplete or invalid compensated pressure metadata")
+    require(native, f"{label}: compensated pressure requires an accepted native increment")
+    accepted = row.get("pressure_residual_l2")
+    limit, single = row["pressure_residual_limit"], row["pressure_single_residual_l2"]
+    require(all(type(value) in (int, float) and math.isfinite(value) for value in (accepted, limit, single)) and
+            0 <= accepted <= limit < single and limit > 0 and limit >= absolute_tolerance,
+            f"{label}: invalid compensated pressure residuals or limit")
+    if not full:
+        require("phi" not in row and "phi_low" not in row,
+                f"{label}: phi and phi_low belong only to a full pressure snapshot")
+        return None
+    require("phi" in row and "phi_low" in row, f"{label}: missing compensated phi or phi_low")
+    high, low = np.asarray(row["phi"]), np.asarray(row["phi_low"])
+    require(high.ndim == 1 and high.size > 0 and low.shape == high.shape and
+            (cell_count is None or high.size == cell_count) and
+            all(part.dtype.kind in "fiu" and np.isfinite(part).all() for part in (high, low)),
+            f"{label}: incomplete or nonfinite compensated phi or phi_low")
+    high, low = high.astype(float, copy=False), low.astype(float, copy=False)
+    with np.errstate(over="ignore", invalid="ignore"):
+        require(np.array_equal(high + low, high), f"{label}: compensated phi and phi_low overlap")
+    return low
+
+
 def execute(work, name, executable, launcher, controls, prefix="", rejection=None):
     run_dir = work / name
     run_dir.mkdir()
@@ -41,14 +76,18 @@ def time_rows(report, method, first, last, dt, compact=False, ranks=1):
             and report["st"] == 1 and report["initial_step"] == first and report["stop_after"] == last
             and report["status"] == ("COMPLETED" if report["steps"] == last else "CHECKPOINTED")
             and report.get("ranks", report.get("nprocs")) == ranks, "run provenance mismatch")
+    check_pressure_compensation(report, native=False)
     rows = report["series"]
     if compact:
         initial, *rows = rows
+        check_pressure_compensation(initial, native=False)
         require(initial["step"] == first and initial["pressure_status"] is None,
                 "resumed initial snapshot was counted as an advance")
     require([row["step"] for row in rows] == list(range(first+1, last+1)), "accepted steps missing")
     for row in rows:
         step = row["step"]
+        check_pressure_compensation(row, native=method in ("vwis_cn", "vwis_bdf2"),
+                                    full=not compact and ("phi" in row or "predictor_flux_i" in row))
         bdf2 = method == "vwis_bdf2" and step > 1
         pressure_time = dt*(step if bdf2 else step-.5)
         require(row["time_scheme"] == ("vwis_bdf2" if bdf2 else "vwis_cn")
@@ -62,11 +101,11 @@ def time_rows(report, method, first, last, dt, compact=False, ranks=1):
                 f"bad time or solver diagnostics at step {step}")
 
 
-def field_l2_difference(a, b, label):
+def field_l2_difference(a, b, label, *, difference=None):
     a, b = np.asarray(a), np.asarray(b)
     require(a.shape == b.shape and np.isfinite(a).all() and np.isfinite(b).all(),
             f"{label}: incomplete or nonfinite data")
-    error = float(np.linalg.norm(a-b))
+    error = float(np.linalg.norm(a-b if difference is None else difference))
     scale = float(np.linalg.norm(a))
     require(math.isfinite(error) and math.isfinite(scale), f"{label}: nonfinite norms")
     denominator = max(1e-4, scale)
@@ -161,6 +200,21 @@ CHANNEL_PRESSURE_FIELDS = ("pressure", "phi", "old_pressure_gradient_flux_i",
                            "old_pressure_gradient_flux_j", "old_pressure_gradient_flux_k")
 
 
+def pressure_increment_difference(original, resumed, old_low, new_low, label):
+    if old_low is None and new_low is None:
+        return field_l2_difference(original, resumed, label)
+    high, new_high = np.asarray(original, dtype=float), np.asarray(resumed, dtype=float)
+    require(high.shape == new_high.shape, f"{label}: incomplete pressure increment")
+    low = np.zeros_like(high) if old_low is None else old_low
+    low_new = np.zeros_like(new_high) if new_low is None else new_low
+    # Each normalized high already represents the rounded increment for the
+    # reference norm. Accumulate differences of the two expansions before
+    # rounding so the low terms survive subtraction across either layout.
+    difference = np.fromiter((math.fsum((a, b, -c, -d)) for a, b, c, d in zip(high, low, new_high, low_new)),
+                             dtype=float, count=high.size)
+    return field_l2_difference(high, new_high, label, difference=difference)
+
+
 def channel_step_differences(direct, restarted, split, same_layout=False):
     method = direct["time_scheme"]
     expected, actual = direct["series"][split:], restarted["series"]
@@ -169,13 +223,20 @@ def channel_step_differences(direct, restarted, split, same_layout=False):
     for resumed, original in zip(actual, expected):
         step = original["step"]
         require(resumed["step"] == step, "restart comparison uses different time layers")
+        native = method in ("vwis_cn", "vwis_bdf2")
+        old_low = check_pressure_compensation(original, native=native, full=True)
+        new_low = check_pressure_compensation(resumed, native=native, full=True)
         for field in CHANNEL_RESTART_FIELDS:
             label = f"{method} {case} {field} step {step}"
             require(field in original and field in resumed, f"{label}: missing field")
             # Reboxing can perturb a near-canceling divergence by roundoff
             # before division by dt. Apply the established channel field gates.
             tolerance = 1e-12 if same_layout else (1e-6 if field in CHANNEL_PRESSURE_FIELDS else 1e-9)
-            yield field, step, label, tolerance, field_l2_difference(original[field], resumed[field], label)
+            if field == "phi":
+                difference = pressure_increment_difference(original[field], resumed[field], old_low, new_low, label)
+            else:
+                difference = field_l2_difference(original[field], resumed[field], label)
+            yield field, step, label, tolerance, difference
 
 
 def compare_channel_steps(direct, restarted, split, same_layout=False):
