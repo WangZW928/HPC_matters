@@ -1276,3 +1276,74 @@ ctest --test-dir build/c3-20261011-cpu -R '^avwis_m2_pressure_increment$' --outp
 ## 完整网格通道验证
 
 [完整通道](tests/legacy_replay/bump_channel_full.py)支持 NASA 5×45×21 与 9×89×41 的全部节点，分别验证定压出口与原 VWiS 四号出口。使用 `prepare` 生成初值、`run` 生成逐步标量和选定快照、`audit` 重建几何与守恒量、`compare` 对齐时间和网格。运行步骤、误差与适用范围见[完整网格验证记录](../_Docs/04_编译与运行.md#完整-nasa-凸起通道的长时验证)。[原程序复演](tests/legacy_replay/README.md#full-mesh-petsc-and-hypre-comparison)区分原条件、匹配入口和粗层松弛三项影响。
+
+
+## 原 VWiS 时间积分与重启
+
+`avwis_general_flow` 的时间选项使用 `avwis.` 前缀，`avwis_nasa_bump_channel` 使用同名的无前缀选项。
+
+| `time_scheme` | 压力与出口 | `nonlinear_solver` |
+| --- | --- | --- |
+| `coupled_cn`（默认） | 全压力，步中时刻。NASA 使用高 K 定压出口。 | `picard`（默认）、`anderson` |
+| `vwis_cn` | 原生压力增量，步中时刻。NASA 使用四号出口。 | `newton_gmres`（显式选格式时默认）、`picard` |
+| `vwis_bdf2` | 首步用原生 CN，之后在新时间端点记录压力。NASA 使用四号出口。 | `newton_gmres`（默认）、`picard` |
+
+沿用 NASA 旧参数 `vwis_stencil=1 vwis_incremental=1` 时使用原生 CN 和 Picard。显式启用原生格式会选用 VWiS 度量；若同时给出旧开关，它们须与新选项一致。两种原生格式使用固定 `dt`，支持 `st=1`（也接受旧拼法 `St=1`）。CFL 诊断值 `cfl_dt` 和最小物理尺度 `min_spacing` 随步输出。Newton–GMRES 使用 `krylov_restart` 和 `max_linear_iterations`，全压力 Anderson 使用 `anderson_depth`，适用于 `energy_constraint=0`。旧 NASA 的 CN 离散功审计仅支持 CN 格式。
+
+```sh
+./avwis_general_flow avwis.time_scheme=vwis_bdf2 avwis.steps=4 \
+  avwis.stop_after=2 avwis.checkpoint_file=warped-chk
+./avwis_general_flow avwis.time_scheme=vwis_bdf2 avwis.steps=4 \
+  avwis.restart_file=warped-chk avwis.max_grid_size=3
+```
+
+NASA 完整网格示例使用四号出口预生成的 `grid.dat` 与 `initial_faces.dat`。对已有检查点使用相同网格和时间参数，并用 `restart_file` 代替 `initial_faces`。从原程序导出的零填充入口重启可显式指定 `vwis_zero_padded_restart=1`；按物理入口构造首步用 `0`。对只需零填充高 K 出口与上下 J 壁交角的原生启动，可同时设置 `vwis_zero_padded_restart=0 vwis_zero_padded_outlet_corners=1`。该选项只作用于首步旧动量项。
+
+```sh
+./avwis_nasa_bump_channel grid=grid.dat initial_faces=initial_faces.dat \
+  time_scheme=vwis_bdf2 dt=4e-5 viscosity=1e-6 steps=4 \
+  pressure_preconditioner=geometric_mg vwis_zero_padded_restart=0 \
+  relative_tolerance=1e-12 absolute_tolerance=1e-15 \
+  pressure_relative_tolerance=1e-11 pressure_absolute_tolerance=1e-12 \
+  report=channel.json compact_report=1 checkpoint_file=channel-chk
+```
+
+`steps` 是从零开始计数的绝对终点，`stop_after` 是本次运行的绝对停止步。报告记录 `initial_step`。每个已接收步包含实际 `time_scheme`、`time_coefficient`、`pressure_time`、非线性与线性迭代诊断。BDF2 序列的首步记录 `vwis_cn` 和系数 1，后续步记录 `vwis_bdf2` 和系数 1.5。NASA 非紧凑报告保留对照所需的预测通量、旧动量项、压力增量与出口各阶段数据。紧凑报告包含起点状态行，续算时该行对应检查点的已接收步。BDF2 与分段通道的紧凑报告使用 `compact-v2`。失败在日志中给出失败步与原因，完整 JSON 报告仅在成功完成本段后发布。
+
+检查点存储有效单元与面、固定时间步及已接收压力时刻。有入口的原生续算还需要上一速度端点，BDF2 从首步起还需要上一通量端点。载入时核验网格、边界、时间格式和数据完整性，可改变分盒及 MPI 进程数。生产 `pressure_sample_time` 使用相邻的实际压力时刻插值，BDF2 启动段的第一对时刻为 `dt/2` 和 `2*dt`。生产 CSV 的 BDF2 当前压力列名为 `P_accepted`，CN 的步中压力列为 `P_half`。两者均使用 `P_aligned` 输出采样压力。
+
+```sh
+ctest --test-dir build -R 'avwis_(general_restart_audit|vwis_time_restart_audit)' --output-on-failure
+```
+
+完整网格的紧凑报告可用独立审计核验。运行时设置正整数 `snapshot_interval`，保留起点、首步、周期快照和最后两步。下面的命令核验从零开始的四号出口 BDF2 运行，要求首步使用 CN，之后使用 BDF2 端点时钟，并重建快照的面通量守恒、壁面条件和压力降。
+
+```sh
+python3 -B tests/vwis_time_series_audit.py \
+  --inputs prepared-45x21-type4 --report channel-series.json --output channel-audit.json \
+  --scheme vwis_bdf2 --solver newton_gmres --steps 1001 --dt 4e-5 \
+  --ranks 1 --backend cpu --expect-zero-outlet-corners
+```
+
+完整网格重启比较使用非紧凑报告，对齐续算与同读端连续解的每个压力时刻及预测、动量和出口阶段。每次执行创建新的证据目录，保留逐段原始报告、退出码及各字段最差误差。读端 `--backend` 默认为 `cpu`，也可选 `cuda`。写端默认继承读端的后端和压力预条件。后端、压力预条件、进程数及分盒均一致时，逐字段使用 `1e-12` 门槛。跨配置比较沿用压力类字段 `1e-6`、其余字段 `1e-9` 的门槛。两种比较均以参考 L2 范数和 `1e-4` 中较大的一项作分母。
+
+下面以 CPU 写入 45×21 网格的首步检查点，再用 MPI+CUDA 及不同分盒续算。89×41 网格可改为 `--split 10`。单进程 CUDA 读端使用对应的 CUDA 可执行文件，省略 MPI 启动参数。重复比较可用 `--continuous-report` 复用本脚本生成的连续解，审计会核对报告摘要、网格、初值和读端配置。
+
+```sh
+python3 -B tests/vwis_time_physical_restart.py --inputs prepared-45x21-type4 \
+  --writer-exe build-cpu/avwis_nasa_bump_channel --writer-ranks 1 --writer-box-size 13 \
+  --writer-backend cpu --writer-preconditioner normal_ldlt \
+  --reader-exe build-mpi-cuda/avwis_nasa_bump_channel --backend cuda --ranks 2 \
+  --mpi-exec mpiexec --box-size 16 --preconditioner geometric_mg \
+  --scheme vwis_bdf2 --dt 4e-5 --steps 21 --split 1 --work restart-audits
+```
+
+### 三维原生时间精度回归
+
+默认曲面周期通道固定为 12³ 单元，原生 CN 和 BDF2 各用五档步长推进到 `T=.04`。回归比较端点速度、积分面通量以及 `.03` 处去均值的 `P_aligned`，要求每组三个连续减半档的观测阶均在 1.90–2.10。CN 在相邻实际压力中点之间插值，BDF2 先用 CN 启动，再取采样时刻的压力端点。每次执行创建新的输出子目录，记录各档命令、原始解及估阶摘要。
+
+```sh
+python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work time-refinement
+```
+
+`--levels 3` 仅计算前三档。CPU 默认使用 `normal_ldlt`；无 Eigen 时可选 `--preconditioner geometric_mg`。CUDA 可用 `--backend cuda`，MPI 可用 `--mpi-exec mpiexec --ranks 2`。前三档的执行型 CTest 仅在纯 CPU、非 MPI 且具备 Eigen 与 NumPy 的配置注册。

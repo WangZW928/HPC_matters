@@ -1,8 +1,9 @@
 #ifndef AVWIS_GENERAL_CHECKPOINT_H_
 #define AVWIS_GENERAL_CHECKPOINT_H_
 
-#include "AVWiSGeneralAdvance.H"
+#include "AVWiSGeneralRunOptions.H"
 
+#include <limits>
 #include <string>
 
 struct GeneralCheckpointIdentity {
@@ -17,6 +18,12 @@ struct GeneralCheckpointIdentity {
     amrex::Real requested_pressure_sample;
     bool energy_constraint = false;
     bool local_conservation = false;
+    GeneralTimeMethod time_method = GeneralTimeMethod::CoupledCN;
+    bool vwis_stencil = false;
+    bool inlet_history = false;
+    bool zero_padded_restart = false;
+    bool stores_pressure_sample = true;
+    bool zero_padded_outlet_corners = false;
 };
 
 struct GeneralPressureSample {
@@ -25,17 +32,19 @@ struct GeneralPressureSample {
     amrex::Real upper_time = -1;
 };
 
-// Store only accepted valid cells and faces. Pressure is the accepted midpoint
-// multiplier. Destination halos are rebuilt by the driver after loading;
-// the saved layouts and MPI rank count can differ from the current run.
+// Store accepted valid cells and faces, including the previous velocity or
+// flux endpoint when the native step needs it. Destination halos are rebuilt
+// after loading. The saved layouts and MPI rank count may differ from the
+// destination. The state and history are published together after validation.
 void write_general_checkpoint(
     std::string const& path, GeneralCheckpointIdentity const& identity,
     GeneralAdvanceState const& state, GeneralPressureSample const& sample,
-    amrex::MultiFab const& sampled_pressure);
+    amrex::MultiFab const& sampled_pressure, VWiSIncrementalHistory const* history = nullptr);
 
 GeneralPressureSample read_general_checkpoint(
     std::string const& path, GeneralCheckpointIdentity const& identity,
     amrex::Geometry const& geometry, GeneralAdvanceState& state,
-    amrex::MultiFab& sampled_pressure);
+    amrex::MultiFab& sampled_pressure, VWiSIncrementalHistory* history = nullptr,
+    int stop_after = std::numeric_limits<int>::max());
 
 #endif

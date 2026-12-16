@@ -741,6 +741,7 @@ endif()
 
 set(general_advance_sources
     src/AVWiSGeneralAdvance.cpp
+    src/AVWiSFaceNonlinear.cpp
     src/AVWiSGeneralMomentum.cpp
     src/AVWiSCompatibleAdvance.cpp)
 add_library(avwis_general_advance STATIC ${general_advance_sources})
@@ -897,11 +898,13 @@ if (BUILD_TESTING)
 endif()
 
 # Checkpoint and imported geometry I/O for the general-flow driver.
-set(general_checkpoint_source src/AVWiSGeneralCheckpoint.cpp)
-target_sources(avwis_general_flow PRIVATE ${general_checkpoint_source})
-target_link_libraries(avwis_general_flow PRIVATE avwis_legacy_grid)
+set(general_run_io_sources src/AVWiSGeneralCheckpoint.cpp src/AVWiSGeneralRunOptions.cpp)
+add_library(avwis_general_run_io STATIC ${general_run_io_sources})
+target_link_libraries(avwis_general_run_io PUBLIC avwis_general_advance)
+target_link_libraries(avwis_general_flow PRIVATE avwis_general_run_io avwis_legacy_grid)
 if (AMReX_CUDA)
-    set_source_files_properties(${general_checkpoint_source} PROPERTIES LANGUAGE CUDA)
+    set_source_files_properties(${general_run_io_sources} PROPERTIES LANGUAGE CUDA)
+    set_target_properties(avwis_general_run_io PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 endif()
 if (BUILD_TESTING)
     add_test(NAME avwis_general_restart_audit
@@ -1061,6 +1064,11 @@ if (BUILD_TESTING)
              COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
                      $<TARGET_FILE:avwis_vwis_incremental_advance_contract> ${MPIEXEC_POSTFLAGS})
         set_tests_properties(avwis_vwis_incremental_advance_contract_mpi PROPERTIES PROCESSORS 2)
+        add_test(NAME avwis_vwis_incremental_advance_contract_mpi_empty_rank
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                     $<TARGET_FILE:avwis_vwis_incremental_advance_contract> ${MPIEXEC_POSTFLAGS}
+                     empty_rank=1)
+        set_tests_properties(avwis_vwis_incremental_advance_contract_mpi_empty_rank PROPERTIES PROCESSORS 2)
     endif()
 endif()
 
@@ -1070,11 +1078,46 @@ if (BUILD_TESTING)
         tests/curvilinear/NasaBumpDiagnostics.cpp
         tests/curvilinear/NasaBumpWork.cpp)
     add_executable(avwis_nasa_bump_channel ${nasa_bump_channel_source})
-    target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_advance avwis_legacy_grid)
+    target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_run_io avwis_legacy_grid)
     if (AMReX_CUDA)
         set_source_files_properties(${nasa_bump_channel_source} PROPERTIES LANGUAGE CUDA)
         set_target_properties(avwis_nasa_bump_channel PROPERTIES
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    # The Python audit contracts exercise fixtures with the selected interpreter.
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"
+                    RESULT_VARIABLE avwis_numpy_import_result OUTPUT_QUIET ERROR_QUIET)
+    if (avwis_numpy_import_result STREQUAL "0")
+        add_test(NAME avwis_vwis_time_series_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_series_audit_test.py")
+        add_test(NAME avwis_vwis_time_physical_restart_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_physical_restart_test.py")
+        add_test(NAME avwis_vwis_time_refinement_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_refinement_test.py")
+        if (Eigen3_FOUND AND NOT AMReX_MPI AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
+            add_test(NAME avwis_vwis_time_refinement
+                     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_refinement.py"
+                         --exe $<TARGET_FILE:avwis_general_flow> --levels 3 --preconditioner normal_ldlt
+                         --work "${CMAKE_CURRENT_BINARY_DIR}/vwis_time_refinement")
+            set_tests_properties(avwis_vwis_time_refinement PROPERTIES TIMEOUT 180)
+        endif()
+        add_test(NAME avwis_native_time_oracle_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_test.py")
+        add_test(NAME avwis_native_time_oracle_snapshots_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_snapshots_test.py")
+    endif()
+    add_test(NAME avwis_vwis_time_restart_audit
+             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_restart_audit.py"
+                 --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                 --work "${CMAKE_CURRENT_BINARY_DIR}/vwis_time_restart_audit")
+    set_tests_properties(avwis_vwis_time_restart_audit PROPERTIES TIMEOUT 300)
+    if (AMReX_MPI)
+        add_test(NAME avwis_vwis_time_restart_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_restart_audit.py"
+                     --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                     --work "${CMAKE_CURRENT_BINARY_DIR}/vwis_time_restart_audit_mpi"
+                     --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
+        set_tests_properties(avwis_vwis_time_restart_audit_mpi PROPERTIES TIMEOUT 300 PROCESSORS 2)
     endif()
     add_test(NAME avwis_nasa_bump_channel_incremental
              COMMAND avwis_nasa_bump_channel analytic_fixture=1 vwis_stencil=1 vwis_incremental=1

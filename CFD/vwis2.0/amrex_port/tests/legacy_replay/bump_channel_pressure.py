@@ -11,7 +11,7 @@ import subprocess
 
 import numpy as np
 
-from audit import PHYSICAL, require
+from audit import PHYSICAL, require, require_cn_report
 from bump_channel import (
     ADVANCES, DT, VISCOSITY, channel_subset, comparison, face_areas, initial_fields,
     metrics, native_observations, read_amrex_state, read_grid, read_native_state,
@@ -121,6 +121,7 @@ def native_outlet_log(path):
 
 def load_amrex_report(path, shape, volume, incremental):
     report = json.loads(path.read_text())
+    require_cn_report(report)
     scheme = "vwis_incremental" if incremental else "full_pressure"
     # Full-pressure reports from the original executable predate the scheme tag.
     require(report.get("pressure_scheme", "full_pressure") == scheme and

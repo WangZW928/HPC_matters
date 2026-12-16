@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from audit import PHYSICAL, require
+from audit import PHYSICAL, require, require_cn_report
 from bump_channel import ADVANCES, DT, VISCOSITY, signed_net_flux
 from taylor_green import read_native
 
@@ -136,10 +136,13 @@ def boundary_velocity_magnitudes(velocity):
 
 
 def stage_series(trace, shape, amrex):
+    require(not any(trace.glob("stage-flux-older*.dat")),
+            "this midpoint-pressure audit requires CN; use native_time.py for BDF2")
     old_pressure = read_native(trace / "pfield000000_0.dat", shape)[PHYSICAL]
     volume = None
     old_fields = {}
     if amrex is not None:
+        require_cn_report(amrex)
         require(amrex["shape"] == list(shape) and amrex["dt"] == DT and
                 amrex["viscosity"] == VISCOSITY and amrex["discretization"] == "vwis" and
                 amrex["vwis_incremental"] is True and len(amrex["series"]) == ADVANCES,

@@ -304,6 +304,107 @@ Real run(int n, bool periodic, bool exercise_flux,
           p.min(0,2) == 7 && p.max(0,2) == 7,"incompatible pressure solve changed destination");
     return error;
 }
+constexpr int rounding_nx = 4;
+constexpr int rounding_ny = 24;
+constexpr int rounding_nz = 12;
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real rounding_pressure_sample(int i,int j,int k) noexcept
+{
+    return 0.125*std::sin(wave*(k+0.5)/rounding_nz)+
+           0.00017*std::cos(wave*(i+0.5)/rounding_nx)*std::cos(0.5*wave*(j+0.5)/rounding_ny);
+}
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real rounding_normal_weight(int j) noexcept
+{
+    return j == 1 || j == rounding_ny-1 ? 1536 : 512;
+}
+
+// The large wall-normal coefficients act on nearly equal pressures.
+// A small pressure storage error then dominates the final residual, even
+// though most of the pressure variation is in the weak normal directions.
+void check_anisotropic_rounding(bool empty_rank)
+{
+    amrex::Box const domain({0,0,0},{rounding_nx-1,rounding_ny-1,rounding_nz-1});
+    amrex::RealBox const unit({0,0,0},{1,1,1});
+    int const periods[3]{1,0,1};
+    amrex::Geometry const geometry(domain,&unit,0,periods);
+    amrex::BoxArray cells(domain);
+    cells.maxSize(5);
+    amrex::DistributionMapping const dm = empty_rank ?
+        amrex::DistributionMapping(amrex::Vector<int>(cells.size(),0)) : amrex::DistributionMapping(cells);
+    auto const h = geometry.CellSizeArray();
+    amrex::MultiFab volume(cells,dm,1,0), pressure(cells,dm,1,2), rhs(cells,dm,1,0), residual(cells,dm,1,0);
+    volume.setVal(h[0]*h[1]*h[2]);
+    for (amrex::MFIter mfi(rhs); mfi.isValid(); ++mfi) {
+        auto const f = rhs.array(mfi);
+        amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            Real const p = rounding_pressure_sample(i,j,k);
+            Real y = 0;
+            if (j > 0) y += rounding_normal_weight(j)*(p-rounding_pressure_sample(i,j-1,k));
+            if (j < rounding_ny-1) y += rounding_normal_weight(j+1)*(p-rounding_pressure_sample(i,j+1,k));
+            // A balanced load prevents the exact discrete pressure from
+            // being representable by the manufactured samples themselves.
+            Real const balanced = j%2 == 0 ? 1e-7 : -1e-7;
+            f(i,j,k) = (p-rounding_pressure_sample((i+rounding_nx-1)%rounding_nx,j,k))+
+                       (p-rounding_pressure_sample((i+1)%rounding_nx,j,k))+
+                       (p-rounding_pressure_sample(i,j,(k+rounding_nz-1)%rounding_nz))+
+                       (p-rounding_pressure_sample(i,j,(k+1)%rounding_nz))+y+balanced;
+        });
+    }
+    amrex::Array<amrex::MultiFab,3> metric;
+    amrex::Array<amrex::MultiFab const*,3> coefficients;
+    for (int d = 0; d < 3; ++d) {
+        metric[d].define(amrex::convert(cells,amrex::IntVect::TheDimensionVector(d)),dm,3,0);
+        coefficients[d] = &metric[d];
+        metric[d].setVal(0);
+        for (amrex::MFIter mfi(metric[d]); mfi.isValid(); ++mfi) {
+            auto const q = metric[d].array(mfi);
+            amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                q(i,j,k,d) = h[d]*(d == 1 ? rounding_normal_weight(j) : 1);
+            });
+        }
+    }
+    GeneralPressureBoundaryData bc;
+    bc.tangential = GeneralPressureTangentialStencil::VWiS;
+    bool recovery_accepted = false;
+    bool recovery_rejected = false;
+    GeneralPressureWorkspace workspace;
+    // Compare acceptance and failure on the same anisotropic problem.
+    // Sweeping its residual floor accommodates reduction and FMA rounding
+    // across box layouts and CPU/GPU without altering any solver gate.
+    for (Real tolerance : {Real(2e-13),Real(1.6e-13),Real(1.3e-13),
+                           Real(1.1e-13),Real(8e-14),Real(5e-14)}) {
+        GeneralPressureSolveOptions const options{500,0,tolerance,GeneralPressurePreconditioner::GeometricMG};
+        pressure.setVal(7);
+        auto const solved = solve_general_pressure(rhs,volume,coefficients,geometry,bc,options,pressure,&workspace);
+        amrex::Print() << "anisotropic rounding tolerance=" << tolerance << " residual=" << solved.residual_l2
+                       << " refine=" << solved.refinement_iterations << " trials=" << solved.rounding_trials << '\n';
+        bool const used_recovery = solved.refinement_iterations > 0 && solved.rounding_trials > 0;
+        check(solved.iterations <= options.max_iterations &&
+              solved.refinement_iterations+solved.rounding_trials <= solved.iterations,
+              "anisotropic pressure recovery exceeded its iteration budget");
+        if (!converged(solved)) {
+            check(pressure.min(0,2) == 7 && pressure.max(0,2) == 7,
+                  "failed anisotropic pressure recovery changed output");
+            recovery_rejected = recovery_rejected || used_recovery;
+            if (recovery_accepted && recovery_rejected) break;
+            continue;
+        }
+        pressure.FillBoundary(geometry.periodicity());
+        apply_general_pressure_boundary_operator(pressure,coefficients,geometry,bc,residual);
+        amrex::MultiFab::Subtract(residual,rhs,0,0,1,0);
+        check(residual.norm2(0) <= tolerance &&
+              std::abs(amrex::MultiFab::Dot(pressure,0,volume,0,1,0)) < 1e-15,
+              "accepted anisotropic pressure missed its true residual or gauge gate");
+        recovery_accepted = recovery_accepted || used_recovery;
+        if (recovery_accepted && recovery_rejected) break;
+    }
+    check(recovery_accepted && recovery_rejected,
+          "anisotropic pressure fixture missed successful or rejected rounding recovery");
+}
+
 }
 
 int main(int argc, char** argv)
@@ -321,6 +422,11 @@ int main(int argc, char** argv)
         if (name == "normal_ldlt") preconditioner = GeneralPressurePreconditioner::NormalLDLT;
         if (name == "boomer_amg") preconditioner = GeneralPressurePreconditioner::BoomerAMG;
         if (name == "geometric_mg") preconditioner = GeneralPressurePreconditioner::GeometricMG;
+        if (preconditioner == GeneralPressurePreconditioner::GeometricMG) {
+            bool empty_rank = false;
+            pp.query("rounding_empty_rank",empty_rank);
+            check_anisotropic_rounding(empty_rank);
+        }
         Real const periodic = run(12,true,false,preconditioner);
         check(periodic < 0.05,"periodic pressure manufactured solution");
         Real const coarse = run(8,false,true,preconditioner);

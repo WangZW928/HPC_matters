@@ -116,6 +116,7 @@ DiscreteWorkSample::DiscreteWorkSample(GeneralAdvanceState const& state,
         inlet_reference_.FillBoundary(grid.geometry.periodicity());
     }
     zero_padded_restart_ = history && state.step == 0 && history->zero_padded_restart;
+    zero_padded_outlet_corners_ = history && state.step == 0 && history->zero_padded_outlet_corners;
 }
 
 DiscreteWork DiscreteWorkSample::evaluate(
@@ -158,7 +159,7 @@ DiscreteWork DiscreteWorkSample::evaluate(
             velocity_bc,nu,u,write(target),write(rate),&momentum_workspace,grid.vwis_face_metrics,boundary);
     };
     VWiSMomentumBoundaryData const old_boundary{
-        inlet_reference_.isDefined() ? &inlet_reference_ : nullptr, zero_padded_restart_};
+        inlet_reference_.isDefined() ? &inlet_reference_ : nullptr, zero_padded_restart_, zero_padded_outlet_corners_};
     momentum(old,0,old_velocity,convective,stages ? &old_boundary : nullptr);
     momentum(old,options.viscosity,old_velocity,viscous,stages ? &old_boundary : nullptr);
     VWiSMomentumBoundaryData const endpoint_boundary{&old_velocity};
@@ -247,7 +248,7 @@ DiscreteWork DiscreteWorkSample::evaluate(
     work.power_roundoff_scale = kinetic_power.absolute_sum+
         convection.absolute_sum+diffusion.absolute_sum+pressure_power.absolute_sum+
         repair_power.absolute_sum+defect_power.absolute_sum;
-    work.power_roundoff_limit = 64*eps*(1+geom.Domain().numPts())*work.power_roundoff_scale;
+    work.power_roundoff_limit = 64*eps*static_cast<Real>(1+geom.Domain().numPts())*work.power_roundoff_scale;
     work.power_residual_limit = defect_power.absolute_sum+work.power_roundoff_limit;
     if (!(work.face_equation_defect_linf <= work.face_equation_defect_limit) ||
         !(std::abs(work.power_residual-work.face_defect_power) <= work.power_roundoff_limit) ||

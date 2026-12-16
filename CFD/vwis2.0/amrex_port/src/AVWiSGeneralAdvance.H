@@ -25,6 +25,9 @@ struct GeneralAdvanceGeometry {
     VWiSFaceMetrics const* vwis_face_metrics = nullptr;
 };
 
+enum class VWiSTimeScheme { CrankNicolson, BDF2 };
+enum class GeneralNonlinearSolver { Picard, NewtonGMRES, Anderson };
+
 struct GeneralAdvanceOptions {
     amrex::Real dt = 0;
     amrex::Real viscosity = 0;
@@ -36,6 +39,10 @@ struct GeneralAdvanceOptions {
     bool reuse_pressure_preconditioner = true;
     bool energy_constraint = false;
     bool audit_energy_budget = false;
+    VWiSTimeScheme vwis_time_scheme = VWiSTimeScheme::CrankNicolson;
+    GeneralNonlinearSolver nonlinear_solver = GeneralNonlinearSolver::Picard;
+    int krylov_restart = 20;
+    int max_linear_iterations = 200;
 };
 
 // All powers are signed rates of reconstructed kinetic energy per unit density.
@@ -52,7 +59,10 @@ struct GeneralEnergyBudget {
 };
 
 struct GeneralAdvanceResult {
-    enum class Status { Converged, InvalidInitialState, PressureFailure, IterationLimit };
+    enum class Status {
+        Converged, InvalidInitialState, PressureFailure, IterationLimit,
+        LinearFailure, LineSearchFailure
+    };
     Status status = Status::IterationLimit;
     bool converged = false;
     int iterations = 0;
@@ -67,6 +77,17 @@ struct GeneralAdvanceResult {
     int pressure_preconditioner_builds = 0;
     int pressure_preconditioner_reuses = 0;
     amrex::Real pressure_preconditioner_setup_seconds = 0;
+    amrex::Real time_coefficient = 1;
+    int linear_iterations = 0;
+    int nonlinear_evaluations = 0;
+    int rejected_steps = 0;  // Rejected internal nonlinear trial steps.
+    // Unweighted norm over unique valid faces, with one copy of a periodic
+    // seam. Coupled CN reports its projected fixed-point residual; native
+    // time integration reports the unprojected predictor equation defect.
+    amrex::Real initial_residual_l2 = 0;
+    amrex::Real final_residual_l2 = 0;
+    amrex::Real cfl_dt = 0;
+    amrex::Real min_spacing = 0;
 };
 
 /** Advance an authoritative integrated face flux by coupled Crank–Nicolson.
@@ -106,6 +127,14 @@ struct VWiSIncrementalAdvanceResult : GeneralAdvanceResult {
 struct VWiSIncrementalHistory {
     amrex::MultiFab previous_velocity;
     bool zero_padded_restart = false;
+    // BDF2 retains the previous accepted endpoint on valid faces, without halos.
+    amrex::Array<amrex::MultiFab,3> previous_flux;
+    int previous_step = -1;
+    amrex::Real previous_time = 0;
+    amrex::Real previous_dt = 0;
+    // Used on the first old RHS only, for a seed with physical inlet
+    // values and zero high-K outflow corners.
+    bool zero_padded_outlet_corners = false;
 };
 
 // Optional snapshots of an accepted step. Fluxes use the positive logical
@@ -129,13 +158,15 @@ struct VWiSIncrementalDiagnostics {
  * as the native ti=0 branch does. On later steps the outlet extrapolates
  * the predictor velocity, clips backflow, then repairs the net flux.
  *
- * The predictor solves Crank–Nicolson with the supplied old pressure held
- * fixed. One homogeneous-Neumann solve produces a volume-zero-mean phi.
- * The velocity endpoint uses the corrected flux and pressure advances by
- * P += phi. The new pressure is labeled at time + dt/2. Only valid pressure
- * cells are updated. A zero-padded native restart can request zero
- * inlet and corner ghosts for its first old RHS. Otherwise step zero
- * constructs physical ghosts from the supplied boundary. A continuation
+ * The predictor uses CN, or BDF2 after a CN startup. Both hold old pressure
+ * fixed, then project with dt / time_coefficient. One homogeneous-Neumann
+ * solve produces a volume-zero-mean phi. The velocity endpoint uses the
+ * corrected flux and pressure advances by P += phi. The pressure timestamp
+ * is time + dt/2 for CN and time + dt for BDF2. Only valid pressure cells
+ * are updated. A zero-padded native restart can request zero
+ * inlet and corner ghosts for its first old RHS. A native seed with a
+ * physical inlet can instead request zero high-K outlet corners in that
+ * evaluation. A continuation
  * with inlets requires a separate copy of the previous velocity endpoint in
  * history. State, history, and diagnostics remain intact on failure. A
  * pressure workspace can retain setup across steps and retries independently

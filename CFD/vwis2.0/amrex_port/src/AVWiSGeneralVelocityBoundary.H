@@ -24,6 +24,9 @@ struct GeneralVelocityBoundaryData {
 struct VWiSMomentumBoundaryData {
     amrex::MultiFab const* inlet_reference_velocity = nullptr;
     bool zero_padded_restart = false;
+    // A native seed with a physical inlet can still have zero high-K
+    // outflow corners. This flag applies to the old RHS evaluation only.
+    bool zero_padded_outlet_corners = false;
 };
 
 /** Fill physical velocity halos and prescribed boundary face volume fluxes.

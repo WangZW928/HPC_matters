@@ -24,6 +24,15 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def require_cn_report(report):
+    require(report.get("time_scheme") in (None, "coupled_cn", "vwis_cn") and
+            all(row.get("time_scheme") != "vwis_bdf2" and row.get("time_coefficient", 1) in (None, 0, 1)
+                for row in report.get("series", ())),
+            "this midpoint-pressure audit requires CN; use native_time.py for BDF2")
+    require(report.get("initial_step", 0) == 0 and report.get("status", "COMPLETED") == "COMPLETED",
+            "this midpoint-pressure audit requires an uninterrupted report from step zero")
+
+
 def rms(field):
     return float(np.sqrt(np.mean(field**2)))
 

@@ -290,6 +290,143 @@ void fill_normal_weights(amrex::MultiFab& weights, Coefficients const& coefficie
     }
 }
 
+// Minimize the normal-stencil residual over a constant shift of a short
+// segment. Moving nearby pressures together cancels internal normal faces.
+// The full mapped operator audits each rounded candidate separately.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real segment_pressure_shift(Index first, int length, int direction, Grid const& grid,
+                            Values const& weights, Values const& residual)
+{
+    Real column_dot_residual = 0;
+    Real column_norm_squared = 0;
+    for (int member = 0; member < length; ++member) {
+        auto cell = first;
+        cell[direction] += member;
+        Real outside_diagonal = 0;
+        for (int d = 0; d < 3; ++d) {
+            // A singleton periodic axis has no normal derivative. For
+            // shorter periodic wraps the column norm is only a model.
+            if (grid.periodic[d] && grid.low[d] == grid.high[d]) continue;
+            for (int side = 0; side < 2; ++side) {
+                if (d == direction && (side ? member < length-1 : member > 0)) continue;
+                int const physical_end = side ? grid.high[d] : grid.low[d];
+                if (!grid.periodic[d] && cell[d] == physical_end) continue;
+                auto neighbor = cell;
+                neighbor[d] += side ? 1 : -1;
+                Real const weight = at(weights,cell,2*d+side);
+                outside_diagonal += weight;
+                column_dot_residual -= weight*at(residual,neighbor);
+                column_norm_squared += weight*weight;
+            }
+        }
+        column_dot_residual += outside_diagonal*at(residual,cell);
+        column_norm_squared += outside_diagonal*outside_diagonal;
+    }
+    return column_norm_squared > 0 && std::isfinite(column_norm_squared) ?
+        -column_dot_residual/column_norm_squared : Real(0);
+}
+
+class PressureRoundingSearch {
+public:
+    PressureRoundingSearch(amrex::MultiFab const& layout, Coefficients const& coefficients,
+                           amrex::Geometry const& geometry)
+        : m_grid(grid_data(geometry))
+    {
+        Real strongest = 0;
+        for (int d = 0; d < 3; ++d) {
+            if (geometry.Domain().length(d) == 1) continue;
+            Real const normal_scale = coefficients[d]->norm0(d)*m_grid.inverse_h[d];
+            if (normal_scale > strongest) {
+                m_direction = d;
+                strongest = normal_scale;
+            }
+        }
+        // Never shift an entire line, including a one-cell periodic axis.
+        constexpr int maximum_segment = 8;
+        m_max_length = std::min(maximum_segment,geometry.Domain().length(m_direction)-1);
+        if (m_max_length <= 0) return;
+        amrex::IntVect residual_halos(1);
+        residual_halos[m_direction] = m_max_length;
+        amrex::IntVect weight_halos(0);
+        weight_halos[m_direction] = m_max_length-1;
+        m_weights.define(layout.boxArray(),layout.DistributionMap(),6,weight_halos);
+        m_residual.define(layout.boxArray(),layout.DistributionMap(),1,residual_halos);
+        fill_normal_weights(m_weights,coefficients,m_grid.inverse_h);
+        m_weights.FillBoundary(geometry.periodicity());
+    }
+
+    int maximum_length() const noexcept { return m_max_length; }
+
+    Real rounding_scale(amrex::MultiFab const& pressure) const
+    {
+        // Estimate the residual scale of one pressure rounding under the
+        // normal operator. It only selects the numerical recovery path.
+        amrex::ReduceOps<amrex::ReduceOpSum> reduce;
+        amrex::ReduceData<Real> data(reduce);
+        using Tuple = decltype(data)::Type;
+        auto const grid = m_grid;
+        constexpr Real eps = std::numeric_limits<Real>::epsilon();
+        for (amrex::MFIter mfi(pressure,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const p = pressure.const_array(mfi);
+            auto const w = m_weights.const_array(mfi);
+            reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+                Index const cell{i,j,k};
+                Real diagonal = 0;
+                for (int d = 0; d < 3; ++d) {
+                    if (grid.periodic[d] && grid.low[d] == grid.high[d]) continue;
+                    if (grid.periodic[d] || cell[d] > grid.low[d]) diagonal += at(w,cell,2*d);
+                    if (grid.periodic[d] || cell[d] < grid.high[d]) diagonal += at(w,cell,2*d+1);
+                }
+                Real const roundoff = eps*std::abs(at(p,cell))*diagonal;
+                return {roundoff*roundoff};
+            });
+        }
+        Real squared = amrex::get<0>(data.value());
+        amrex::ParallelDescriptor::ReduceRealSum(squared);
+        return std::sqrt(squared);
+    }
+
+    void propose(amrex::MultiFab const& pressure, amrex::MultiFab const& true_residual,
+                 amrex::Geometry const& geometry, int length, int color, Real scale,
+                 amrex::MultiFab& candidate)
+    {
+        amrex::MultiFab::Copy(m_residual,true_residual,0,0,1,0);
+        m_residual.FillBoundary(geometry.periodicity());
+        auto const grid = m_grid;
+        int const direction = m_direction;
+        for (amrex::MFIter mfi(candidate,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const src = pressure.const_array(mfi);
+            auto const dst = candidate.array(mfi);
+            auto const weights = m_weights.const_array(mfi);
+            auto const residual = m_residual.const_array(mfi);
+            amrex::ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                Index const cell{i,j,k};
+                Real const original = at(src,cell);
+                // Two untouched planes separate strong stencils except
+                // across a periodic seam. The full audit also includes
+                // lateral couplings.
+                int const offset = cell[direction]-grid.low[direction]-color;
+                int const member = offset >= 0 ? offset%(length+2) : length;
+                if (member >= length) {
+                    dst(i,j,k) = original;
+                    return;
+                }
+                auto first = cell;
+                first[direction] -= member;
+                int const count = amrex::min(length,grid.high[direction]-first[direction]+1);
+                Real const shift = segment_pressure_shift(first,count,direction,grid,weights,residual);
+                dst(i,j,k) = original+scale*shift;
+            });
+        }
+    }
+
+private:
+    Grid m_grid;
+    int m_direction = 0;
+    int m_max_length = 0;
+    amrex::MultiFab m_weights, m_residual;
+};
+
 #ifdef AVWIS_HAVE_NORMAL_LDLT
 class NormalPressurePreconditioner {
 public:
@@ -632,6 +769,10 @@ GeneralPressureSolveResult solve_general_pressure(
         return report;
     }
 
+    amrex::MultiFab refinement, refinement_base;
+    Real refinement_base_residual = 0;
+    bool refinement_pending = false;
+    std::unique_ptr<PressureRoundingSearch> rounding_search;
     auto const compute_true_residual = [&]() {
         x.FillBoundary(geometry.periodicity());
         apply(x,coefficients,geometry,boundary,t);
@@ -639,6 +780,10 @@ GeneralPressureSolveResult solve_general_pressure(
         report.residual_l2 = t.norm2(0);
     };
     auto const publish = [&]() {
+        if (refinement_pending) {
+            axpy(x,1,refinement);
+            refinement_pending = false;
+        }
         if (singular) {
             Real const mean = dot(x,cell_volume)/cell_volume.sum(0);
             x.plus(-mean,0,1,0);
@@ -684,21 +829,35 @@ GeneralPressureSolveResult solve_general_pressure(
     constexpr int max_residual_restarts = 4;
     int residual_restarts = 0;
     auto const restart_from_true_residual = [&]() {
-        if (residual_restarts == max_residual_restarts ||
-            !std::isfinite(report.residual_l2)) return false;
+        if (!std::isfinite(report.residual_l2) || refinement.isDefined()) return false;
+        if (residual_restarts == max_residual_restarts) {
+            if (!singular || boundary.tangential != GeneralPressureTangentialStencil::VWiS) return false;
+            auto search = std::make_unique<PressureRoundingSearch>(x,coefficients,geometry);
+            if (search->maximum_length() == 0) return false;
+            Real const roundoff = search->rounding_scale(x);
+            if (!std::isfinite(roundoff) || report.residual_l2 > roundoff) return false;
+            rounding_search = std::move(search);
+            refinement.define(cells,dm,1,0);
+            refinement.setVal(0);
+            refinement_pending = true;
+            refinement_base.define(cells,dm,1,0);
+            copy(refinement_base,x);
+            refinement_base_residual = report.residual_l2;
+        }
         // t is the affine residual A_g(x)-rhs from the failed audit.
         // Integrated residuals have an unweighted constant left nullspace.
         // Project the new search residual only, after the original RHS has
         // passed compatibility. Acceptance still uses its untouched affine residual.
         copy(r,t);
         r.mult(-1,0,1,0);
-        if (singular) r.plus(-r.sum(0)/geometry.Domain().numPts(),0,1,0);
+        if (singular) r.plus(-r.sum(0)/static_cast<Real>(geometry.Domain().numPts()),0,1,0);
         reset_recurrence();
         ++residual_restarts;
         return true;
     };
     for (int iteration = 0; iteration < options.max_iterations; ++iteration) {
         report.iterations = iteration + 1;
+        if (refinement_pending) ++report.refinement_iterations;
         Real const rho = dot(r0,r);
         if (!usable(rho)) break;
         Real const beta = (rho/rho_old)*(alpha/omega);
@@ -710,9 +869,13 @@ GeneralPressureSolveResult solve_general_pressure(
         Real const denominator = dot(r0,v);
         if (!usable(denominator)) break;
         alpha = rho/denominator;
-        axpy(x,alpha,z);
+        // Accumulate the last correction from zero before adding it to the
+        // much larger pressure. The published field still uses one Real.
+        auto& iterate = refinement.isDefined() ? refinement : x;
+        Real const recurrence_tolerance = refinement.isDefined() ? Real(0.01)*tolerance : tolerance;
+        axpy(iterate,alpha,z);
         axpy(r,-alpha,v);
-        if (r.norm2(0) <= tolerance) {
+        if (r.norm2(0) <= recurrence_tolerance) {
             if (publish()) return report;
             if (report.iterations == options.max_iterations) return report;
             if (restart_from_true_residual()) continue;
@@ -724,9 +887,9 @@ GeneralPressureSolveResult solve_general_pressure(
         if (!usable(t_squared)) break;
         omega = dot(t,r)/t_squared;
         if (!usable(omega)) break;
-        axpy(x,omega,y);
+        axpy(iterate,omega,y);
         axpy(r,-omega,t);
-        if (r.norm2(0) <= tolerance) {
+        if (r.norm2(0) <= recurrence_tolerance) {
             if (publish()) return report;
             if (report.iterations == options.max_iterations) return report;
             if (restart_from_true_residual()) continue;
@@ -734,14 +897,53 @@ GeneralPressureSolveResult solve_general_pressure(
         }
         rho_old = rho;
         if (report.iterations == options.max_iterations) {
-            compute_true_residual();
+            if (refinement.isDefined()) publish();
+            else compute_true_residual();
             return report;
         }
     }
-    if (options.max_iterations > 0) {
+    if (rounding_search) {
+        // A refinement may have stopped before its recursive residual
+        // reached the inner tolerance. Reapply the true operator anyway.
+        if (publish()) return report;
+        if (!std::isfinite(report.residual_l2) || report.residual_l2 > refinement_base_residual) {
+            copy(x,refinement_base);
+            compute_true_residual();
+        }
+
+        constexpr int max_rounding_sweeps = 6;
+        // When nearest rounding stalls, changing the continuous step
+        // slightly can select a different discrete pressure increment.
+        constexpr amrex::Array<Real,3> step_scales{1,1.25,0.75};
+        std::size_t scale = 0;
+        for (int sweep = 0; sweep < max_rounding_sweeps; ++sweep) {
+            bool improved = false;
+            for (int length = 1; length <= rounding_search->maximum_length(); ++length) {
+                for (int color = 0; color < length+2; ++color) {
+                    if (report.iterations == options.max_iterations) return report;
+                    ++report.iterations;
+                    ++report.rounding_trials;
+                    rounding_search->propose(x,t,geometry,length,color,step_scales[scale],z);
+                    z.FillBoundary(geometry.periodicity());
+                    apply(z,coefficients,geometry,boundary,v);
+                    axpy(v,-1,integrated_rhs);
+                    Real const candidate_residual = v.norm2(0);
+                    if (candidate_residual < report.residual_l2) {
+                        std::swap(x,z);
+                        std::swap(t,v);
+                        report.residual_l2 = candidate_residual;
+                        improved = true;
+                        if (candidate_residual <= tolerance && publish()) return report;
+                    }
+                }
+            }
+            if (!improved && ++scale == step_scales.size()) break;
+        }
+        if (report.iterations == options.max_iterations) return report;
+    } else {
         compute_true_residual();
-        report.status = GeneralPressureSolveResult::Status::Breakdown;
     }
+    report.status = GeneralPressureSolveResult::Status::Breakdown;
     return report;
 }
 

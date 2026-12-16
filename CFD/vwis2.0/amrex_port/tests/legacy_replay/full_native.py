@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare either complete NASA bump grid with native VWiS's type-5/type-4 case."""
+"""Compare complete NASA bump grids with the native type-5/type-4 channel."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import subprocess
 
 import numpy as np
 
-from audit import PHYSICAL, PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, require
+from audit import PHYSICAL, PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, require, require_cn_report
 from bump_channel import (
     PRESSURE_ABSOLUTE_LIMIT, PRESSURE_DROP_ERROR_LIMIT, PRESSURE_FIELD_ERROR_LIMIT,
     adjacent, comparison, face_areas, initial_fields, metrics, provenance,
@@ -25,6 +26,7 @@ DT = 1e-5
 VISCOSITY = 1e-6
 FLOW = 5.0
 HYPRE_COARSE_RELAXATION_ABSOLUTE_TARGET = 5e-11
+HYPRE_FINE_GRID_TARGETS = (1e-11, 2e-12)
 
 
 def sha256(path):
@@ -76,7 +78,7 @@ def read_inputs(grid, directory, outlet_compatible):
 
 
 def seed_native(run, grid, flux, velocity, advances, impose_flow, pressure_absolute_target,
-                pressure_relative_target, physical_inlet_restart):
+                pressure_relative_target, physical_inlet_restart, *, dt=DT):
     run.mkdir()
     shutil.copyfile(grid, run / "grid.dat")
     padded = tuple(n + 2 for n in velocity.shape[:3])
@@ -101,7 +103,7 @@ def seed_native(run, grid, flux, velocity, advances, impose_flow, pressure_absol
 -rstart 0
 -totalsteps {advances-1}
 -ren {1/VISCOSITY:.17g}
--dt {DT:.17g}
+-dt {dt:.17g}
 -imp_tol 1e-11
 -replay_snes_step_tolerance 1e-13
 -amg_coarsentype 10
@@ -131,7 +133,16 @@ def run_logged(command, directory, log_name, timeout):
     return {"returncode": result.returncode, "timed_out": False, "command": command}
 
 
-def native_observations(log, advances, problems, direct=False):
+def native_printed_time_matches(printed, ti, dt):
+    """The original Time line prints fixed-point seconds with six decimals."""
+    try:
+        logged = Decimal(printed)
+    except InvalidOperation:
+        return False
+    return logged.is_finite() and abs(logged - ti * Decimal(str(dt))) <= Decimal("5e-7")
+
+
+def native_observations(log, advances, problems, direct=False, *, dt=DT):
     content = log.read_text()
     areas = re.findall(r"Inlet Area:(\S+), \(Fluid\) Inlet Flux: (\S+)", content)
     times = re.findall(r"^Time: (\d+)\s+(\S+)", content, re.MULTILINE)
@@ -150,7 +161,7 @@ def native_observations(log, advances, problems, direct=False):
     observations = []
     for n, ((ti, time), momentum, solve, (div_ti, divergence)) in enumerate(
             zip(times, snes, pressure, divs)):
-        require(int(ti) == int(div_ti) == n and abs(float(time) - n * DT) <= 5e-7,
+        require(int(ti) == int(div_ti) == n and native_printed_time_matches(time, n, dt),
                 "native solver step or time is misaligned")
         observations.append({"advance": n + 1, "snes": fields(momentum),
                              "direct" if direct else "hypre": fields(solve),
@@ -208,12 +219,14 @@ def run(args):
     require(not args.native_physical_inlet_restart or cartesian_inlet,
             "physical native inlet restart requires the staged Cartesian inlet")
     matched = cartesian_inlet
-    pressure_absolute_target = PRESSURE_ABSOLUTE_LIMIT
-    if diagnostic and diagnostic.get("amg_coarse_grid_relaxation"):
+    pressure_absolute_target, pressure_relative_target = PRESSURE_ABSOLUTE_LIMIT, PRESSURE_LIMIT
+    if volume.shape[0] == 176 and not direct:
+        # Keep the strict fine-mesh GMRES stopping targets on 177x81.
+        pressure_absolute_target, pressure_relative_target = HYPRE_FINE_GRID_TARGETS
+    elif diagnostic and diagnostic.get("amg_coarse_grid_relaxation"):
         # The smallest wall cells amplify an accepted integrated residual
         # when reconstructing pointwise divergence. Give GMRES more margin.
         pressure_absolute_target = HYPRE_COARSE_RELAXATION_ABSOLUTE_TARGET
-    pressure_relative_target = PRESSURE_LIMIT
     if args.native_pressure_absolute_target is not None:
         require(not direct and 0 < args.native_pressure_absolute_target <= pressure_absolute_target,
                 "native absolute stopping target must tighten the HYPRE solver")
@@ -333,6 +346,7 @@ def run(args):
         problems.append("AMReX executable failed or timed out; see amrex.log")
     else:
         amrex = json.loads(raw.read_text())
+        require_cn_report(amrex)
         require(amrex["shape"] == list(shape) and amrex["dt"] == DT and
                 amrex["viscosity"] == VISCOSITY and amrex["discretization"] == "vwis" and
                 amrex["vwis_incremental"] and amrex["vwis_zero_padded_restart"] == args.zero_padded_restart

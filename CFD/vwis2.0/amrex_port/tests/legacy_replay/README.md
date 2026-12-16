@@ -134,3 +134,201 @@ done
 ```
 
 The audit regenerates the native input and verifies hashes before it reads solver diagnostics. It checks native convergence and maximum divergence at all 1001 advances. Compact reports with snapshot interval 100 provide 11 field comparisons at advances 100, 200, …, 1000 and 1001. Each pair uses its original pressure half step. The compact output omits predictor fields, so only the short replay compares projection source norms.
+
+### Native CN and diagnostic BDF2 time integration
+
+`native_time.py` compares the buffered channel and the complete 45×21, 89×41 and 177×81 NASA type-4 channels. The
+CN build uses the original `UData::getTimeCoeff() == 1`. The BDF2 diagnostic changes that
+getter in a staged header and selects 1 for the restart advance and 1.5 for subsequent
+advances. The original momentum, pressure and history updates consume that coefficient.
+Both builds retain the P0 projection Jacobian correction. The full grid also uses the
+P0 physical Cartesian inlet and HYPRE coarse-grid relaxation. The original source tree
+is read only during these builds. Each build retains its exact patch and source,
+header and executable hashes.
+
+Set `grid` to the official NASA 45×21 Plot3D file and `inputs` to its prepared full
+type-4 inputs. Supply new build and run directories. Use the same procedure with
+`method=cn`, `base_exe=vwis_cn_stage_trace` and
+`full_exe=vwis_cn_projected_inlet_stage_trace` to test the original CN path.
+
+~~~bash
+r=tests/legacy_replay
+method=bdf2
+base_exe=vwis_bdf2_diagnostic_stage_trace
+full_exe=vwis_bdf2_projected_inlet_diagnostic_stage_trace
+python3 -B "$r/build.py" --build "$build/$method" --jobs 2 \
+  --channel-projection-jacobian-fix --channel-stage-trace --channel-time-scheme "vwis_$method"
+python3 -B "$r/full_native_projected_inlet.py" --base "$build/$method/$base_exe" \
+  --build "$build/$method-full" --cartesian-inlet --relax-amg-coarse-grid
+
+python3 -B "$r/native_time.py" run --native "$build/$method/$base_exe" \
+  --grid "$grid" --work "$runs/buffered-$method" --time-scheme "vwis_$method"
+python3 -B "$r/native_time.py" run --native "$build/$method-full/$full_exe" \
+  --grid "$grid" --inputs "$inputs" --work "$runs/full-$method" --time-scheme "vwis_$method"
+
+python3 -B "$r/native_time.py" audit --work "$runs/full-$method" \
+  --amrex "$amrex_build/avwis_nasa_bump_channel" --output "$runs/full-$method-cpu" \
+  --backend cpu --ranks 1 --extra pressure_preconditioner=geometric_mg
+~~~
+
+The full replay defaults to `dt=1e-5` and 21 advances. For the 45×21 stiff
+case add `--dt 4e-5 --native-pressure-absolute-target 1e-11
+--native-pressure-relative-target 2e-12` to `run`. For the 89×41 stiff case
+the tighter internal HYPRE targets `1e-12` and `2e-13` also pass the
+original pressure and divergence acceptance limits. At `dt=4e-5` the
+earlier internal pressure targets left first-advance divergence slightly
+above the unchanged `1e-9` gate. Keep those failures with their own logs.
+With MPI or CUDA, supply the corresponding AMReX executable, `--launcher`
+when needed, and the expected `--backend` and `--ranks` to `audit`.
+The candidate reads the hash-checked archived seed. The full physical restart
+uses `vwis_zero_padded_outlet_corners=1` to match the native files at the
+intersection of the high-K outlet and J walls during the first old momentum
+evaluation. The buffered restart keeps the original padded inlet option.
+The native executable is run once per trajectory. `audit` can be repeated with a new output directory.
+
+All comparisons use PETSc SNES Newton trust-region with MFFD, EW3 and GMRES
+for the native momentum equations and the independently implemented AMReX
+Newton–GMRES solver for the candidate. The binary native stage trace includes
+the actual accepted advance 1. The restart writer retains the input files
+at index 0. Starting at advance 2, the saved velocity, pressure and flux
+stages must match the native restart files byte for byte. The report checks
+the history shift, inlet and outlet face locks, pressure increments,
+physical mass balance, the projected RHS norm and the original numerical gates.
+Full-grid stage gates use repaired predictor flux (1e-10 absolute maximum
+and 1e-9 relative L2), old momentum rate (1e-9 relative L2), and the old
+pressure gradient (1e-6 relative L2). The full-grid gauge-adjusted
+increment error is reported in pressure units and normalized separately
+by both its own native increment norm and the accepted native pressure
+norm. A small increment late in a transient can make the first ratio
+large. Buffered cases retain the original 2e-6 gate
+relative to the increment itself and 1e-10 maximum repaired predictor
+difference.
+The native SNES residual is the norm of the retained PETSc function vector.
+Multiplying that rate residual by `dt` gives flux units in either case,
+since the native BDF2 branch already divides its function by 1.5. The native
+norm includes the complete DMDA vector. AMReX counts each physical face once.
+The pressure report includes the true solver residual and a reconstruction
+from the returned corrected flux with its floating-point cancellation bound.
+
+The full-grid HYPRE pressure solver can stagnate when the assembled
+Neumann RHS includes a roundoff-level constant. The optional diagnostic
+passes `--project-neumann-rhs` to both `full_native_projected_inlet.py`
+and `native_time.py run`. It requires the staged time trace, Cartesian
+inlet and HYPRE coarsest-level relaxation. The resulting executable name
+has the `_rhs_diagnostic` suffix. The diagnostic checks the raw
+integrated RHS sum against 64 machine epsilons times the sum of its L1
+norm and the prescribed inlet flow scaled by the current projection
+coefficient over `dt`. It subtracts the unweighted mean on a separate
+HYPRE RHS. The archive includes both RHS vectors, their per-step SHA256,
+and true residuals for the centered and raw equations. The configured
+solver target applies to the centered equation. The raw equation still
+uses the original acceptance limit. All three refinement levels must
+use the same build, projection setting and targets.
+
+For three buffered resolutions, run both CN and BDF2 at `dt=2e-4,1e-4,5e-5`
+for 21, 43 and 85 advances. Use the same initial condition and solver
+controls at each level. The native trajectories meet the original solver
+gates. At the finest step, some paired pressure increments exceed the
+buffered relative stage gate of 2e-6 despite the accumulated pressures
+agreeing within 1e-6. The finer native runs can stagnate with a tighter
+absolute HYPRE target. Keep these failures alongside the matched results.
+Use `refine` on three matching archives. Add the three paired audit
+directories once all three paired cases pass their stage and field gates.
+
+~~~bash
+python3 -B "$r/native_time.py" refine --work "$coarse" "$middle" "$fine" \
+  --time 0.004 \
+  --output "$runs/$method-refinement.json"
+python3 -B "$r/native_time_test.py"
+~~~
+
+At time 0.004, the velocity and flux are sampled at steps 20, 40 and 80.
+CN pressure is interpolated from its adjacent half-step values. BDF2
+pressure is sampled at the velocity endpoint after the CN startup.
+The report records both pressure samples and weights, gauge-adjusted
+pressure errors, and observed rates at this common physical time.
+
+### Full NASA compact snapshot comparison
+
+For the companion AMReX run, request `compact_report=1 snapshot_interval=100`
+with `relative_tolerance=1e-13 absolute_tolerance=1e-15` and
+`pressure_relative_tolerance=1e-12 pressure_absolute_tolerance=1e-13`.
+The usual stand-alone long-run tolerances exceed the native comparison limits.
+`native_time_snapshots.py` reruns the compact time-series audit and validates
+the complete native archive before comparing the saved physical fields. It
+checks the prepared grid and initial face flux hashes, accepted time scheme,
+startup boundary treatment and sample clocks. The compact series must span
+the same interval from step zero as the native archive.
+
+~~~bash
+python3 -B tests/legacy_replay/native_time_snapshots.py \
+  --work "$native_archive" --inputs "$inputs" --report "$compact_report" \
+  --output "$comparison" --backend cpu --ranks 1
+~~~
+
+Every positive compact snapshot is paired with native stage index
+`ti = advance - 1`, including `ti = 0` for the CN startup. The native restart
+writer keeps its seed at index 0, so the comparison reads the accepted stage
+trace. The report lists both pressure clocks and applies the existing full-grid
+limits to velocity, integrated face flux, gauge-adjusted pressure, and
+pressure drop. Every advance also has a scalar check. The comparison
+reconstructs kinetic energy, peak speed, each K-plane flow rate and
+area-weighted pressure drop from the corresponding PETSc fields. It
+reports the largest error and advance for each of these quantities.
+Section-flow errors use the magnitude of the reference inlet flux as
+their denominator. The compact report omits predictor fields.
+
+Both replay programs compare `cfl_dt` with the original
+`Integrator::CalculateMinimumDt` at every accepted step, including steps
+between snapshots. The relative difference uses the native value as
+the denominator and must be at most `1e-9`. The two CFL estimates and
+the reported minimum spacing must be finite and positive. The spacing
+must also stay constant on a fixed mesh. The full replay records the
+peak and step in `cfl_comparison.maximum`. The compact replay reports
+the same pair in `scalar_comparison.maxima.cfl_dt_relative_error`.
+
+### Full 177 by 81 time trace
+
+Use the official 17 by 177 by 81 point file with 225280 active cells and
+the type 4 outlet. Prepare the native diagnostic build and archive as
+above, with `--project-neumann-rhs` on **both** commands. For 21 advances,
+the native pressure targets used here are
+
+| Step size | Relative target | Absolute target |
+| --- | --- | --- |
+| 1e-5 | 2e-12 | 1e-12 |
+| 4e-5 | 1e-12 | 6e-13 |
+
+Use `--native-pressure-relative-target` and
+`--native-pressure-absolute-target` on `native_time.py run`. Keep the raw
+HYPRE runs separate. The unprojected 4e-5 series with absolute target
+5e-12 exceeds the 1e-9 divergence gate on some steps. A tighter target
+can exhaust the Krylov iteration budget.
+
+For each scheme, set `inputs`, `native_archive` and `run` to the prepared
+input directory, matching diagnostic archive and a fresh output directory.
+The following example uses the single-rank CUDA build. For a four-rank
+MPI CPU build, launch the solver with `mpiexec -n 4`, then run the Python
+check once with `--backend cpu --ranks 4`.
+
+~~~bash
+scheme=vwis_cn
+dt=4e-5
+mkdir -p "$run"
+"$AVWIS_BUILD/avwis_nasa_bump_channel" grid="$inputs/grid.dat" \
+  initial_faces="$inputs/initial_faces.dat" viscosity=1e-6 dt="$dt" steps=21 \
+  vwis_stencil=1 vwis_incremental=1 vwis_zero_padded_restart=0 \
+  vwis_zero_padded_outlet_corners=1 time_scheme="$scheme" \
+  nonlinear_solver=newton_gmres pressure_preconditioner=geometric_mg \
+  relative_tolerance=1e-13 absolute_tolerance=1e-15 \
+  pressure_relative_tolerance=1e-12 pressure_absolute_tolerance=1e-13 \
+  compact_report=1 snapshot_interval=4 report="$run/compact.json"
+python3 -B tests/legacy_replay/native_time_snapshots.py \
+  --work "$native_archive" --inputs "$inputs" --report "$run/compact.json" \
+  --output "$run/comparison.json" --backend cuda --ranks 1
+~~~
+
+Repeat with `scheme=vwis_bdf2` and with the second step size, selecting
+the corresponding archive and a new output directory each time. Expected
+positive snapshots are steps 1, 4, 8, 12, 16, 20 and 21. The field at zero
+is the seed. All 21 advances have scalar comparisons.

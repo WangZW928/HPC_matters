@@ -41,6 +41,9 @@ struct GeneralPressureSolveResult {
     int preconditioner_builds = 0;
     int preconditioner_reuses = 0;
     amrex::Real preconditioner_setup_seconds = 0;
+    // Both recovery stages count against the total iteration limit.
+    int refinement_iterations = 0;
+    int rounding_trials = 0;
 };
 
 /** Caller-owned pressure preconditioner. Reuse requires the same domain,

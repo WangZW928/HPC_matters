@@ -1,4 +1,8 @@
-"""Common-time temporal, spatial, backend, and preconditioner comparisons."""
+"""Compare common-time reports, with spatial refinement on the original NASA levels.
+
+The spatial path uses the two full 45x21 and 89x41 meshes and the optional
+stride-two subsample of 45x21.
+"""
 
 import math
 
@@ -7,7 +11,7 @@ import numpy as np
 from audit import require
 from bump_channel import adjacent, signed_net_flux
 from bump_channel_full_state import (
-    DERIVED_COARSE, FULL_NASA, INFLOW, LIMITS, NASA_SHAPES, checksum, kinetic_energy,
+    DERIVED_COARSE, FULL_NASA, INFLOW, LIMITS, NASA_SPATIAL_REFINEMENT_SHAPES, checksum, kinetic_energy,
     linf, read_report, read_snapshot, recover_velocity, staged_flux, write_json,
 )
 
@@ -293,8 +297,9 @@ def compare(args):
         coarse_u0 = recover_velocity(staged_flux(args.reference_inputs, coarse.areas), coarse.areas)
         fine_u0 = recover_velocity(staged_flux(args.candidate_inputs, fine.areas), fine.areas)
         supplemental = args.refined_inputs is not None
-        expected_levels = ((DERIVED_COARSE, NASA_SHAPES[0]), (FULL_NASA, NASA_SHAPES[0])) if supplemental else (
-            (FULL_NASA, NASA_SHAPES[0]), (FULL_NASA, NASA_SHAPES[1]))
+        coarse_shape, fine_shape = NASA_SPATIAL_REFINEMENT_SHAPES
+        expected_levels = ((DERIVED_COARSE, coarse_shape), (FULL_NASA, coarse_shape)) if supplemental else (
+            (FULL_NASA, coarse_shape), (FULL_NASA, fine_shape))
         require((mesh_level(ref), mesh_level(cand)) == expected_levels,
                 "spatial comparison needs full 45x21 then full 89x41, or an explicitly derived third level")
         weight = coarse.volume if supplemental else None
@@ -302,7 +307,7 @@ def compare(args):
         startup_layers = layer_diagnostics(reference, candidate, coarse_u0, restricted_u0, volume)
         if supplemental:
             extra, finest, final_state = aligned_state(args.refined_inputs, args.refined_report[0], args.time)
-            require(mesh_level(extra) == (FULL_NASA, NASA_SHAPES[1]) and
+            require(mesh_level(extra) == (FULL_NASA, fine_shape) and
                     extra["dt"] == ref["dt"] and same_numerics(ref, extra),
                     "supplemental finer level must be full 89x41 with matched dt, scheme, and stopping criteria")
             check_nested(fine, finest, 2)

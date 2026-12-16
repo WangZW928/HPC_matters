@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -226,7 +227,7 @@ void write_measure(std::ostream& out, FlowMeasure const& a)
 
 void write_fields(std::string const& path, Box const& domain, Faces const& flux,
                   MultiFab const& velocity, MultiFab const& pressure,
-                  MultiFab const& sampled_pressure)
+                  MultiFab const& sampled_pressure, GeneralTimeMethod time_method)
 {
     MultiFab packed(velocity.boxArray(),velocity.DistributionMap(),9,0);
     auto const top=domain.bigEnd(1);
@@ -255,7 +256,8 @@ void write_fields(std::string const& path, Box const& domain, Faces const& flux,
         Gpu::dtoh_memcpy(host.dataPtr(),gathered[0].dataPtr(),host.size()*sizeof(Real));
         auto const a=host.const_array();
         std::ofstream out(path);
-        out << std::setprecision(17) << "i,j,k,Fx,Fy,Fz,u,v,w,P_half,P_aligned,Fy_top\n";
+        auto const* pressure_name = time_method == GeneralTimeMethod::VWiSBDF2 ? "P_accepted" : "P_half";
+        out << std::setprecision(17) << "i,j,k,Fx,Fy,Fz,u,v,w," << pressure_name << ",P_aligned,Fy_top\n";
         for (int k=0; k<=domain.bigEnd(2); ++k)
             for (int j=0; j<=domain.bigEnd(1); ++j)
                 for (int i=0; i<=domain.bigEnd(0); ++i) {
@@ -279,70 +281,70 @@ bool unchanged(MultiFab const& current, MultiFab const& original)
     return true;
 }
 
-char const* advance_status(GeneralAdvanceResult::Status status)
+MultiFab snapshot(MultiFab const& field)
 {
-    using Status=GeneralAdvanceResult::Status;
-    switch (status) {
-    case Status::Converged: return "Converged";
-    case Status::InvalidInitialState: return "InvalidInitialState";
-    case Status::PressureFailure: return "PressureFailure";
-    case Status::IterationLimit: return "IterationLimit";
-    }
-    return "unknown";
+    if (!field.isDefined()) return {};
+    MultiFab copy(field.boxArray(),field.DistributionMap(),field.nComp(),field.nGrow());
+    MultiFab::Copy(copy,field,0,0,field.nComp(),field.nGrow());
+    return copy;
 }
 
-char const* pressure_status(GeneralPressureSolveResult::Status status)
+bool same_history_field(MultiFab const& current, MultiFab const& previous)
 {
-    using Status=GeneralPressureSolveResult::Status;
-    switch (status) {
-    case Status::Converged: return "Converged";
-    case Status::Incompatible: return "Incompatible";
-    case Status::Breakdown: return "Breakdown";
-    case Status::IterationLimit: return "IterationLimit";
-    }
-    return "unknown";
-}
-
-std::string failure_message(int step, GeneralAdvanceResult const& result)
-{
-    std::ostringstream text;
-    text << std::setprecision(17) << "general-flow step " << step
-         << " status=" << advance_status(result.status)
-         << " pressure_status=" << pressure_status(result.pressure.status)
-         << " pressure_residual_l2=" << result.pressure.residual_l2
-         << " integrated_compatibility_defect=" << result.pressure.integrated_compatibility_defect
-         << " iterations=" << result.iterations << " pressure_iterations=" << result.pressure.iterations
-         << " fixed_point_error=" << result.fixed_point_error
-         << " momentum_defect=" << result.momentum_defect << " max_divergence=" << result.max_divergence;
-    return text.str();
+    return current.isDefined() == previous.isDefined() &&
+           (!current.isDefined() || (current.boxArray() == previous.boxArray() &&
+           current.DistributionMap() == previous.DistributionMap() &&
+           current.nGrowVect() == previous.nGrowVect() &&
+           current.nComp() == previous.nComp() && unchanged(current, previous)));
 }
 
 template<class Step>
-void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options, Step const& advance)
+void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
+                     VWiSIncrementalHistory const* history, Step const& advance)
 {
-    auto snapshot=[](MultiFab const& field) {
-        MultiFab copy(field.boxArray(),field.DistributionMap(),field.nComp(),field.nGrow());
-        MultiFab::Copy(copy,field,0,0,field.nComp(),field.nGrow());
-        return copy;
-    };
     auto const old_p=snapshot(state.pressure), old_u=snapshot(state.velocity);
     Faces const old_f{snapshot(*state.flux[0]),snapshot(*state.flux[1]),snapshot(*state.flux[2])};
     auto const time=state.time;
     auto const step=state.step;
     auto const pressure_time=state.pressure_time;
+    MultiFab const old_inlet = history ? snapshot(history->previous_velocity) : MultiFab{};
+    Faces old_history;
+    int const previous_step = history ? history->previous_step : -1;
+    Real const previous_time = history ? history->previous_time : 0;
+    Real const previous_dt = history ? history->previous_dt : 0;
+    bool const zero_padding = history && history->zero_padded_restart;
+    bool const zero_padded_outlet_corners = history && history->zero_padded_outlet_corners;
+    if (history) {
+        for (int d = 0; d < 3; ++d) old_history[d] = snapshot(history->previous_flux[d]);
+    }
     options.max_iterations=1;
     options.absolute_tolerance=1e-30;
     options.relative_tolerance=1e-30;
     auto const failed=advance(options);
-    if (failed.converged || failed.status!=GeneralAdvanceResult::Status::IterationLimit ||
-        failed.iterations!=1 || failed.pressure_time!=time+.5*options.dt)
-        throw std::runtime_error("rollback did not reach the intended iteration limit: "+
-                                 failure_message(step+1,failed));
+    using Status = GeneralAdvanceResult::Status;
+    bool const newton = options.nonlinear_solver == GeneralNonlinearSolver::NewtonGMRES;
+    bool const met_limit = failed.status == Status::IterationLimit && failed.iterations == 1;
+    bool const newton_failure = newton &&
+        (failed.status == Status::LinearFailure || failed.status == Status::LineSearchFailure);
+    Real const offset = options.vwis_time_scheme == VWiSTimeScheme::BDF2 && step > 0 ? 1 : .5;
+    if (failed.converged || !(met_limit || newton_failure) || failed.pressure_time != time+offset*options.dt)
+        throw std::runtime_error("rollback did not reach its nonlinear rejection: "+
+                                 advance_failure_message(step+1,failed));
     require(state.time==time && state.step==step && state.pressure_time==pressure_time &&
             unchanged(state.pressure,old_p) && unchanged(state.velocity,old_u),
             "general-flow failed step changed pressure, velocity, time, or step");
     for (int d=0; d<3; ++d)
         require(unchanged(*state.flux[d],old_f[d]), "general-flow failed step changed flux");
+    if (history) {
+        require(same_history_field(history->previous_velocity,old_inlet) &&
+                history->previous_step == previous_step && history->previous_time == previous_time &&
+                history->previous_dt == previous_dt && history->zero_padded_restart == zero_padding &&
+                history->zero_padded_outlet_corners == zero_padded_outlet_corners,
+                "general-flow failed step changed native history");
+        for (int d = 0; d < 3; ++d)
+            require(same_history_field(history->previous_flux[d],old_history[d]),
+                    "general-flow failed step changed flux history");
+    }
 }
 
 void run()
@@ -354,7 +356,7 @@ void run()
     Vector<int> n{6,6,6};
     std::string report_path="general_flow.json", field_path;
     Real sample_time=-1, max_initial_projection_energy_loss=1;
-    bool rollback=false, local_conservation=false;
+    bool rollback=false, local_conservation=false, zero_padded_restart=false;
     GeneralAdvanceOptions options;
     options.dt=.01;
     options.viscosity=.01;
@@ -375,6 +377,10 @@ void run()
     pp.query("viscosity",options.viscosity);
     pp.query("energy_constraint",options.energy_constraint);
     pp.query("local_conservation",local_conservation);
+    auto const time_method = read_general_time_options(pp, options);
+    bool const native = time_method != GeneralTimeMethod::CoupledCN;
+    pp.query("vwis_zero_padded_restart",zero_padded_restart);
+    require(!zero_padded_restart || native, "vwis_zero_padded_restart requires a native time_scheme");
     bool const projection_energy_limit =
         pp.query("max_initial_projection_energy_loss",max_initial_projection_energy_loss);
     require(!projection_energy_limit ||
@@ -391,6 +397,12 @@ void run()
     pp.query("pressure_absolute_tolerance",options.pressure.absolute_tolerance);
     pp.query("audit_energy_budget",options.audit_energy_budget);
     pp.query("pressure_max_iterations", options.pressure.max_iterations);
+    require(!native || !(local_conservation || options.energy_constraint || options.audit_energy_budget),
+            "native time_scheme requires face-authoritative flow without the coupled energy accounting");
+    require(!local_conservation || options.nonlinear_solver == GeneralNonlinearSolver::Picard,
+            "local_conservation supports nonlinear_solver=picard");
+    require(!options.energy_constraint || options.nonlinear_solver != GeneralNonlinearSolver::Anderson,
+            "anderson requires energy_constraint=0");
     std::string pressure_preconditioner = "diagonal";
     pp.query("pressure_preconditioner", pressure_preconditioner);
     if (pressure_preconditioner == "normal_ldlt") {
@@ -418,7 +430,7 @@ void run()
     pp.query("pressure_sample_time",sample_time);
     pp.query("verify_rollback",rollback);
     if (stop_after == -1) stop_after = steps;
-    require(steps > 0 && stop_after > 0 && stop_after <= steps &&
+    require(steps > 0 && steps < std::numeric_limits<int>::max() && stop_after > 0 && stop_after <= steps &&
             (stop_after == steps || !checkpoint_file.empty()) &&
             (checkpoint_file.empty() || checkpoint_file != restart_file) && max_grid_size > 0 &&
             options.pressure.max_iterations > 0 &&
@@ -426,11 +438,11 @@ void run()
             std::isfinite(options.viscosity) && options.viscosity>=0 &&
             std::isfinite(sample_time) && !report_path.empty(),
             "invalid general-flow run controls");
-    bool const sample_final_midpoint = sample_time < 0;
-    if (sample_final_midpoint) sample_time = -1;
+    bool const sample_final_pressure = sample_time < 0;
+    if (sample_final_pressure) sample_time = -1;
     Real const requested_sample_time = sample_time;
-    require(sample_final_midpoint || (sample_time>=.5*options.dt && sample_time<=(steps-.5)*options.dt),
-            "requested pressure sample is outside computed midpoint times");
+    require(sample_final_pressure || (sample_time>=.5*options.dt && sample_time<=accepted_pressure_time(time_method, steps, options.dt)),
+            "requested pressure sample is outside computed pressure times");
 
     std::unique_ptr<CoordinateMapping> mapping;
     std::string grid_fingerprint = "warped-periodic-channel-v1";
@@ -556,11 +568,16 @@ void run()
     }
     GeneralPressureBoundaryData pressure_bc;
     GeneralAdvanceState state{{&flux[0], &flux[1], &flux[2]}, velocity, pressure, 0, 0};
-    GeneralAdvanceGeometry grid{geometry, volume, areas, coefficients};
+    std::optional<VWiSFaceMetrics> native_metrics;
+    if (native) native_metrics.emplace(build_vwis_face_metrics(metric));
+    GeneralAdvanceGeometry grid{geometry, volume, areas, coefficients, native_metrics ? &*native_metrics : nullptr};
+    VWiSIncrementalHistory native_history;
+    native_history.zero_padded_restart = zero_padded_restart;
+    auto* history = native ? &native_history : nullptr;
     GeneralCheckpointIdentity const checkpoint_identity{
         metric.mapping_id(), grid_fingerprint, {n[0], n[1], n[2]}, {periodic[0], periodic[1], periodic[2]},
         boundary_identity, options.dt, options.viscosity, requested_sample_time, options.energy_constraint,
-        local_conservation};
+        local_conservation, time_method, native, false, zero_padded_restart};
     GeneralPressureSample sample;
     GeneralAdvanceResult projection;
     Real unprojected_energy=0;
@@ -570,24 +587,24 @@ void run()
         if (local_conservation) {
             unprojected_energy=kinetic_energy(velocity,volume);
             projection=project_compatible_flow(state,grid,velocity_bc,options,compatible_workspace);
-            if (!projection.converged) throw std::runtime_error(failure_message(0,projection));
+            if (!projection.converged) throw std::runtime_error(advance_failure_message(0,projection));
         }
     } else {
-        sample = read_general_checkpoint(restart_file, checkpoint_identity, geometry, state, sampled_pressure);
-        require(state.step <= stop_after, "restart step is beyond the requested stop");
-        // A default final midpoint belongs to the former horizon. An explicit
+        sample = read_general_checkpoint(restart_file, checkpoint_identity, geometry, state,
+                                         sampled_pressure, history, stop_after);
+        // A default final pressure sample belongs to the former horizon. An explicit
         // sample belongs to the trajectory and remains available on restart.
-        if (sample_final_midpoint && state.step < steps) {
+        if (sample_final_pressure && state.step < steps) {
             sample = {};
             sampled_pressure.setVal(0);
         }
-        if (sample_final_midpoint && state.step == steps && !sample.ready) {
+        if (sample_final_pressure && state.step == steps && !sample.ready) {
             sample = {true, state.pressure_time, state.pressure_time};
             MultiFab::Copy(sampled_pressure, pressure, 0, 0, 1, 0);
         }
         if (local_conservation) {
             auto const checked=check_compatible_flow(state,grid,velocity_bc,options,compatible_workspace);
-            if (!checked.converged) throw std::runtime_error(failure_message(state.step,checked));
+            if (!checked.converged) throw std::runtime_error(advance_failure_message(state.step,checked));
         } else {
             for (auto& face : flux) face.OverrideSync(geometry.periodicity());
         }
@@ -596,7 +613,7 @@ void run()
     fill_general_velocity_boundary(velocity, areas, geometry, velocity_bc,
         {&wall_targets[0], &wall_targets[1], &wall_targets[2]});
     auto const initial=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
-    require(initial.divergence <= (local_conservation ? options.divergence_tolerance : 1e-10) &&
+    require(initial.divergence <= (local_conservation || native ? options.divergence_tolerance : 1e-10) &&
             initial.wall_flux == 0 && initial.energy > 0,
             "invalid initial vortex fluxes");
     Real const projection_energy_loss = projection.converged ? unprojected_energy-initial.energy : 0;
@@ -606,7 +623,7 @@ void run()
              relative_projection_energy_loss<=max_initial_projection_energy_loss),
             "compatible initial projection exceeded avwis.max_initial_projection_energy_loss");
     int const initial_step = state.step;
-    if (sample.ready && sample_final_midpoint) sample_time = sample.upper_time;
+    if (sample.ready && sample_final_pressure) sample_time = sample.upper_time;
     Real previous_pressure_time = -1;
     if (!sample.ready && state.step > 0) {
         previous_pressure_time = state.pressure_time;
@@ -618,21 +635,31 @@ void run()
 #else
     constexpr char backend[]="CPU";
 #endif
-    std::ofstream report;
+    GeneralRunReport run_report(report_path);
+    run_report.check();
+    auto& report = run_report.stream();
     auto const io=ParallelDescriptor::IOProcessor();
     if (io) {
-        report.open(report_path);
+        auto const* schema = time_method == GeneralTimeMethod::VWiSBDF2 ?
+            "avwis-general-flow-v2" : "avwis-general-flow-v1";
         report << std::setprecision(17)
-            << "{\"schema\":\"avwis-general-flow-v1\",\"mapping\":\"" << metric.mapping_id()
+            << "{\"schema\":\"" << schema << "\",\"mapping\":\"" << metric.mapping_id()
             << "\",\"backend\":\"" << backend << "\",\"box_count\":" << boxes.size()
             << ",\"ranks\":" << ParallelDescriptor::NProcs()
             << ",\"n_cell\":[" << n[0] << ',' << n[1] << ',' << n[2] << ']'
             << ",\"dt\":" << options.dt << ",\"viscosity\":" << options.viscosity
             << ",\"energy_constraint\":" << (options.energy_constraint ? "true" : "false")
             << ",\"local_conservation\":" << (local_conservation ? "true" : "false")
+            << ",\"time_scheme\":\"" << time_method_name(time_method) << '"'
+            << ",\"nonlinear_solver\":\"" << nonlinear_solver_name(options.nonlinear_solver) << '"'
+            << ",\"vwis_zero_padded_restart\":" << (zero_padded_restart ? "true" : "false")
             << ",\"velocity_authority\":\"" << (local_conservation ? "cell" : "integrated_face_flux") << '"'
             << ",\"pressure_operator\":\"" << (local_conservation ? "compatible_schur" : "general_face") << '"'
             << ",\"pressure_max_iterations\":" << options.pressure.max_iterations
+            << ",\"max_iterations\":" << options.max_iterations
+            << ",\"relative_tolerance\":" << options.relative_tolerance
+            << ",\"absolute_tolerance\":" << options.absolute_tolerance
+            << ",\"divergence_tolerance\":" << options.divergence_tolerance
             << ",\"pressure_preconditioner\":\"" << pressure_preconditioner << '"'
             << ",\"steps\":" << steps << ",\"initial_step\":" << initial_step
             << ",\"stop_after\":" << stop_after << ",\"grid_fingerprint\":\"" << grid_fingerprint << '\"'
@@ -645,8 +672,9 @@ void run()
                    << "],\"node_counts\":[" << block.node_counts[0] << ',' << block.node_counts[1]
                    << ',' << block.node_counts[2] << "]}";
         }
-        report << ']'
-            << ",\"relative_area_closure\":" << metric_checks.maximum_gcl_relative_error
+        report << ']';
+        if (native) report << ",\"st\":1";
+        report << ",\"relative_area_closure\":" << metric_checks.maximum_gcl_relative_error
             << ",\"cell_volume_range\":" << volume_range
             << ",\"max_cross_coefficient\":" << max_cross_coefficient
             << ",\"rollback_verified\":" << (rollback?"true":"false");
@@ -662,37 +690,42 @@ void run()
             }
             report << '}';
         }
+        if (options.nonlinear_solver == GeneralNonlinearSolver::NewtonGMRES)
+            report << ",\"krylov_restart\":" << options.krylov_restart
+                   << ",\"max_linear_iterations\":" << options.max_linear_iterations;
+        if (options.nonlinear_solver == GeneralNonlinearSolver::Anderson)
+            report << ",\"anderson_depth\":" << options.krylov_restart;
         report << ",\"initial\":{";
         write_measure(report,initial);
         report << "},\"series\":[";
     }
-    check_io(!io || bool(report));
+    run_report.check();
     // The timestamps are advanced by repeated additions. Bound their
-    // accumulated rounding without ever confusing adjacent midpoints.
+    // accumulated rounding without ever confusing adjacent pressure samples.
     auto const time_slop=std::min(options.dt/8,
         8*std::numeric_limits<Real>::epsilon()*steps*(steps*options.dt));
     GeneralPressureWorkspace pressure_workspace;
     auto const advance=[&](GeneralAdvanceOptions const& controls, CompatibleAdvanceDiagnostics* diagnostics) {
         if (local_conservation)
             return advance_compatible_flow(state,grid,velocity_bc,controls,compatible_workspace,diagnostics);
+        if (history)
+            return GeneralAdvanceResult(advance_vwis_incremental_flow(
+                state,grid,velocity_bc,controls,*history,{},&pressure_workspace));
         return advance_general_flow(state,grid,velocity_bc,pressure_bc,controls,{},&pressure_workspace);
     };
     for (int nstep = initial_step+1; nstep <= stop_after; ++nstep) {
         CompatibleAdvanceDiagnostics local;
         auto const update=advance(options,&local);
         if (!update.converged || update.status!=GeneralAdvanceResult::Status::Converged)
-            throw std::runtime_error(failure_message(nstep,update));
-        require(std::isfinite(update.pressure_time) && std::isfinite(update.fixed_point_error) &&
-                std::isfinite(update.momentum_defect) && std::isfinite(update.pressure.residual_l2) &&
-                std::isfinite(update.max_divergence) &&
-                std::isfinite(update.max_boundary_flux_error), "nonfinite general-flow solver diagnostics");
-        if (!sample.ready && (sample_final_midpoint ? nstep==steps :
+            throw std::runtime_error(advance_failure_message(nstep,update));
+        validate_accepted_time_step(time_method,state,update,options.dt);
+        if (!sample.ready && (sample_final_pressure ? nstep==steps :
                         update.pressure_time>=sample_time-time_slop)) {
             sample.upper_time=update.pressure_time;
             MultiFab::Copy(sampled_pressure,pressure,0,0,1,0);
-            if (sample_final_midpoint || std::abs(update.pressure_time-sample_time)<=time_slop) {
+            if (sample_final_pressure || std::abs(update.pressure_time-sample_time)<=time_slop) {
                 sample.lower_time=sample.upper_time;
-                if (sample_final_midpoint) sample_time=update.pressure_time;
+                if (sample_final_pressure) sample_time=update.pressure_time;
             } else {
                 require(previous_pressure_time>=0 && previous_pressure_time<sample_time,
                         "missing lower pressure sample");
@@ -708,7 +741,7 @@ void run()
             previous_pressure_time=update.pressure_time;
         }
         if (rollback && nstep == initial_step+1) {
-            verify_rollback(state,options,[&](GeneralAdvanceOptions const& controls) {
+            verify_rollback(state,options,history,[&](GeneralAdvanceOptions const& controls) {
                 return advance(controls,nullptr);
             });
         }
@@ -727,6 +760,7 @@ void run()
                 << ",\"pressure_residual_l2\":" << update.pressure.residual_l2
                 << ",\"solver_max_divergence\":" << update.max_divergence
                 << ",\"solver_max_boundary_flux_error\":" << update.max_boundary_flux_error;
+            write_time_diagnostics(report,time_method,update);
             if (local_conservation) {
                 report << ",\"max_momentum_residual\":" << local.max_momentum_residual
                        << ",\"max_kinetic_residual\":" << local.max_kinetic_residual
@@ -754,18 +788,18 @@ void run()
     }
     if (stop_after == steps) require(sample.ready, "pressure sample was never reached");
     if (!checkpoint_file.empty())
-        write_general_checkpoint(checkpoint_file, checkpoint_identity, state, sample, sampled_pressure);
-    bool written=true;
+        write_general_checkpoint(checkpoint_file, checkpoint_identity, state, sample, sampled_pressure, history);
     if (io) {
-        report << "],\"pressure_sample_time\":" << sample_time
+        report << "],\"accepted_time\":" << state.time
+            << ",\"accepted_pressure_time\":" << state.pressure_time
+            << ",\"pressure_sample_time\":" << sample_time
             << ",\"pressure_sample_bracket\":[" << sample.lower_time << ',' << sample.upper_time
             << "],\"pressure_sample_ready\":" << (sample.ready ? "true" : "false")
             << ",\"status\":\"" << (stop_after == steps ? "COMPLETED" : "CHECKPOINTED") << "\"}\n";
-        report.close();
-        written=bool(report);
     }
-    check_io(written);
-    if (!field_path.empty()) write_fields(field_path,domain,flux,velocity,pressure,sampled_pressure);
+    if (!field_path.empty())
+        write_fields(field_path,domain,flux,velocity,pressure,sampled_pressure,time_method);
+    run_report.publish();
 }
 }
 

@@ -12,7 +12,7 @@ import tempfile
 
 import numpy as np
 
-from audit import PHYSICAL, PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, launch, require
+from audit import PHYSICAL, PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, launch, require, require_cn_report
 from taylor_green import read_native, write_native
 
 DT = 2e-4
@@ -112,7 +112,8 @@ def prepare_full_grid(grid, work):
     write_amrex_inputs(work, nodes, flux)
 
 
-def seed(run, grid, dt, advances):
+def seed(run, grid, dt, advances, *, pressure_absolute_target=PRESSURE_ABSOLUTE_LIMIT,
+         pressure_relative_target=PRESSURE_LIMIT):
     nodes = channel_subset(read_grid(grid))
     shape = tuple(n - 1 for n in nodes.shape[:-1][::-1])
     areas = face_areas(nodes)
@@ -144,8 +145,8 @@ def seed(run, grid, dt, advances):
 -replay_zero_pressure_guess true
 -replay_pressure_retries 14
 -poisson_it 300
--poisson_tol {PRESSURE_LIMIT}
--replay_pressure_absolute_tolerance {PRESSURE_ABSOLUTE_LIMIT}
+-poisson_tol {pressure_relative_target}
+-replay_pressure_absolute_tolerance {pressure_absolute_target}
 -second_order 1
 -imm 0
 -les 0
@@ -296,8 +297,12 @@ def verify_comparison(step, native, difference):
     return []
 
 
-def provenance(executable, corrected):
+def provenance(executable, corrected, *, allow_bdf2=False, allow_projected_rhs=False):
     patch = (executable.parent / "compat.patch").read_text()
+    require(allow_bdf2 or "bdf2-diagnostic/UData.h" not in patch,
+            f"{executable}: BDF2 requires native_time.py")
+    require(allow_projected_rhs or "neumann-rhs-diagnostic/PoissonSolver.C" not in patch,
+            f"{executable}: the projected Neumann RHS diagnostic requires native_time.py")
     signature = ("-    Vec JAj = d_grid->getlKAj();\n"
                  "+    Vec JAj = d_grid->getlJAj();\n")
     require((signature in patch) == corrected,
@@ -346,6 +351,7 @@ def main():
     uncorrected = native_observations(baseline / "original.log")
     corrected = native_observations(diagnostic / "original.log")
     ported = json.loads(raw.read_text())
+    require_cn_report(ported)
     require(ported["shape"] == list(shape) and ported["dt"] == DT and
             ported["viscosity"] == VISCOSITY and ported["discretization"] == "vwis" and
             len(ported["series"]) == ADVANCES,

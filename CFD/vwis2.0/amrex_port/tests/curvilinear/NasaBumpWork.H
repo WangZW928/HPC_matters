@@ -41,6 +41,7 @@ private:
     amrex::Array<amrex::MultiFab,3> old_flux_;
     amrex::MultiFab inlet_reference_;
     bool zero_padded_restart_ = false;
+    bool zero_padded_outlet_corners_ = false;
 };
 
 void write_discrete_work(std::ostream& out, DiscreteWork const& work);

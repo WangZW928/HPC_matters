@@ -50,3 +50,45 @@ TRACE_PATCHES = {
         ),
     ),
 }
+
+
+TIME_COEFFICIENT = (
+    "    PetscReal getTimeCoeff() {return 1.0;}\n",
+    "    PetscReal getTimeCoeff() {return d_replay_time_coefficient;}\n"
+    "    void setReplayTimeCoeff(PetscReal value) {d_replay_time_coefficient = value;}\n"
+    "private:\n"
+    "    PetscReal d_replay_time_coefficient = 1.0;\n"
+    "public:\n",
+)
+
+TIME_PATCHES = {
+    "FlowSolver.C": (
+        (
+            "    //Calculate the Minimum Dt\n    d_integrate->CalculateMinimumDt();\n",
+            "@SET_COEFFICIENT@"
+            "    //Calculate the Minimum Dt\n"
+            "    PetscReal const cfl_dt = d_integrate->CalculateMinimumDt();\n"
+            "    PetscReal const dt = d_data->getDt();\n"
+            "    PetscReal const coeff = d_data->getTimeCoeff();\n"
+            '    PetscPrintf(PETSC_COMM_WORLD, "REPLAY_TIME ti=%d dt=%.17g st=%.17g "\n'
+            '                "coefficient=%.17g cfl_dt=%.17g velocity_time=%.17g pressure_time=%.17g\\n",\n'
+            "                static_cast<int>(ti), dt, d_data->getSt(), coeff, cfl_dt,\n"
+            "                (ti + 1) * dt, (ti + (coeff == 1 ? 0.5 : 1.0)) * dt);\n"
+            '    replay_write_stage("flux-old", ti, d_data->getUcont_o());\n'
+            "    if (coeff == 1.5)\n"
+            '        replay_write_stage("flux-older", ti, d_data->getUcont_rm1());\n',
+        ),
+        (
+            '    replay_write_stage("flux-corrected", ti, Ucont);\n',
+            '    replay_write_stage("flux-corrected", ti, Ucont);\n'
+            '    replay_write_stage("velocity-corrected", ti, d_data->getUcat());\n',
+        ),
+    ),
+    "Integrator.C": (
+        (
+            '    replay_write_stage("predictor-snes", ti, U);\n',
+            '    replay_write_stage("predictor-snes", ti, U);\n'
+            "    replay_observe_snes_function(d_snes, ti);\n",
+        ),
+    ),
+}

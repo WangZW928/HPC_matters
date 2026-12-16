@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Contract and failure-reporting tests for the complete-mesh restart comparator."""
+
+from argparse import Namespace
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from vwis_time_physical_restart import (
+    Launch, OPTIONS, check_report, compare_reports, field_sizes, reuse_continuous, save,
+)
+from vwis_time_restart_audit import CHANNEL_RESTART_FIELDS
+from vwis_time_series_audit import checksum
+
+
+def step(n):
+    return {"step": n, "velocity_time": n*.125, "pressure_time": (n-.5)*.125,
+            **{name: [1.] for name in CHANNEL_RESTART_FIELDS}}
+
+
+class PhysicalRestartTest(unittest.TestCase):
+    def setUp(self):
+        self.direct = {"time_scheme": "vwis_cn", "series": [step(n) for n in range(1, 4)]}
+        self.resumed = {"series": deepcopy(self.direct["series"][1:])}
+
+    def test_full_mesh_dimensions(self):
+        for shape in ((4, 20, 44), (8, 40, 88)):
+            nx, ny, nz = shape
+            sizes = field_sizes(shape)
+            self.assertEqual(set(sizes), set(CHANNEL_RESTART_FIELDS))
+            self.assertEqual(sizes["velocity"], 3*nx*ny*nz)
+            self.assertEqual(sizes["phi"], nx*ny*nz)
+            self.assertEqual(sizes["old_pressure_gradient_flux_k"], nx*ny*(nz+1))
+            self.assertEqual(sizes["outlet_flux_raw"], nx*ny)
+
+    def test_unmodified_old_cross_layout_pressure_and_flux_gates(self):
+        row = self.resumed["series"][0]
+        row["old_pressure_gradient_flux_i"] = [1+2e-8]
+        row["velocity"] = [1+2e-8]
+        cross, failures = compare_reports(self.direct, self.resumed, 1, same_layout=False)
+        self.assertEqual(cross["old_pressure_gradient_flux_i"]["tolerance"], 1e-6)
+        self.assertEqual(cross["velocity"]["tolerance"], 1e-9)
+        self.assertEqual(cross["velocity"]["failed_steps"], [2])
+        self.assertEqual(len(failures), 1)
+        same, failures = compare_reports(self.direct, self.resumed, 1, same_layout=True)
+        self.assertEqual(same["old_pressure_gradient_flux_i"]["tolerance"], 1e-12)
+        self.assertEqual(same["old_pressure_gradient_flux_i"]["failed_steps"], [2])
+        self.assertEqual(len(failures), 2)
+
+    def test_maxima_preserve_reference_scale_and_step(self):
+        field = "outlet_flux_raw"
+        self.direct["series"][1][field] = [0.]
+        self.direct["series"][2][field] = [10.]
+        self.resumed["series"][0][field] = [3e-13]
+        self.resumed["series"][1][field] = [10.+5e-10]
+        fields, _ = compare_reports(self.direct, self.resumed, 1, same_layout=False)
+        worst = fields[field]["worst_relative"]
+        self.assertEqual(worst["step"], 2)
+        self.assertEqual(worst["reference_l2"], 0)
+        self.assertEqual(worst["denominator"], 1e-4)
+        self.assertEqual(fields[field]["worst_absolute"]["step"], 3)
+
+    def test_reject_truncation_bad_time_and_missing_field(self):
+        for change, reason in (
+            (lambda report: report["series"].pop(), "incomplete step coverage"),
+            (lambda report: report["series"][0].update(pressure_time=0), "different accepted clocks"),
+            (lambda report: report["series"][0].pop("phi"), "missing field"),
+            (lambda report: report["series"][0].update(phi=[float("nan")]), "nonfinite data"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                candidate = deepcopy(self.resumed)
+                change(candidate)
+                compare_reports(self.direct, candidate, 1, same_layout=True)
+
+    @staticmethod
+    def report_fixture():
+        class Fixture:
+            volume = np.ones((2, 2, 2))
+
+            def fingerprint(self):
+                return "test-geometry"
+
+            def diagnostics(self, volume):
+                return {"reported_volume_max_relative_difference": 0}
+
+        args = Namespace(dt=.125, steps=3, scheme="vwis_cn", preconditioner="diagonal")
+        launch = Launch(Path("cpu"), "sha", (), 1, 2, preconditioner="diagonal")
+        row = dict(step(1), time_scheme="vwis_cn", time_coefficient=1, advance_status="Converged",
+                   min_spacing=1, cfl_dt=1, final_residual_l2=1e-16, initial_residual_l2=1e-5,
+                   linear_iterations=1, nonlinear_evaluations=2, pressure_iterations=1,
+                   pressure_residual_l2=1e-13, pressure_solves=1, iterations=1, divergence=0.,
+                   wall_trace_linf=0., boundary_flux_error=0., momentum_defect=1e-18)
+        for field, count in field_sizes((2, 2, 2)).items():
+            row[field] = [1.]*count
+        header = {"backend": "cpu", "nprocs": 1, "box_count": 1, "shape": [2]*3,
+                  "metric_fingerprint": "test-geometry", "dt": .125, "steps": 3, "viscosity": 1e-6,
+                  "discretization": "vwis", "pressure_scheme": "vwis_incremental", "vwis_incremental": True,
+                  "vwis_zero_padded_restart": False, "vwis_zero_padded_outlet_corners": True,
+                  "pressure_preconditioner": "diagonal", "solver_options": {**OPTIONS, "pressure_preconditioner": "diagonal"},
+                  "time_scheme": "vwis_cn", "nonlinear_solver": "newton_gmres", "st": 1, "initial_step": 0,
+                  "stop_after": 1, "status": "CHECKPOINTED", "series": [row], "accepted_time": .125,
+                  "accepted_pressure_time": .0625, "volume": [1.]*8}
+        return header, args, Fixture(), launch
+
+    def test_reject_truncated_field_on_both_sides(self):
+        header, args, fixture, launch = self.report_fixture()
+        check_report(deepcopy(header), args, fixture, launch, "writer", 0, 1)
+        header["series"][0]["phi"].pop()
+        with self.assertRaisesRegex(RuntimeError, "incomplete or nonfinite field phi"):
+            check_report(header, args, fixture, launch, "writer", 0, 1)
+
+    def test_cuda_and_cpu_report_identity(self):
+        header, args, fixture, cpu = self.report_fixture()
+        cuda = replace(cpu, ranks=2, box_size=1, backend="cuda", preconditioner="geometric_mg")
+        self.assertNotEqual(cpu.comparison_configuration(), replace(cpu, backend="cuda").comparison_configuration())
+        self.assertNotEqual(cpu.comparison_configuration(), replace(cpu, preconditioner="geometric_mg").comparison_configuration())
+        check_report(deepcopy(header), args, fixture, cpu, "writer", 0, 1)
+        header.update(backend="cuda", nprocs=2, box_count=8, pressure_preconditioner="geometric_mg",
+                      solver_options={**OPTIONS, "pressure_preconditioner": "geometric_mg"})
+        check_report(deepcopy(header), args, fixture, cuda, "reader", 0, 1)
+        for change, message in (
+            ({"backend": "cpu"}, "expected cuda backend"),
+            ({"pressure_preconditioner": "diagonal"}, "expected geometric_mg pressure preconditioner"),
+            ({"solver_options": {**OPTIONS, "pressure_preconditioner": "normal_ldlt"}},
+             "expected geometric_mg pressure preconditioner"),
+            ({"box_count": 1}, "expected 2 ranks and 8 boxes"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, message):
+                check_report({**deepcopy(header), **change}, args, fixture, cuda, "reader", 0, 1)
+
+    def test_reject_nonfinite_and_negative_residuals(self):
+        header, args, fixture, launch = self.report_fixture()
+        for key, value in (("final_residual_l2", float("nan")), ("initial_residual_l2", float("inf")),
+                           ("final_residual_l2", -1e-16), ("pressure_residual_l2", -1e-13)):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, key):
+                report = deepcopy(header)
+                report["series"][0][key] = value
+                check_report(report, args, fixture, launch, "writer", 0, 1)
+
+    def test_reuse_original_cpu_receipt(self):
+        launch = Launch(Path("cpu"), "sha", (), 1, 16)
+        contract = {"pressure_preconditioner": launch.preconditioner}
+        original_launch = launch.identity()
+        del original_launch["backend"], original_launch["pressure_preconditioner"]
+        with tempfile.TemporaryDirectory() as path:
+            path = Path(path)
+            report = path / "report.json"
+            save(report, {})
+            save(path / "run-status.json", {"role": "continuous", "returncode": 0,
+                                           "run_contract": contract, "launch": original_launch,
+                                           "report_sha256": checksum(report)})
+            self.assertTrue(reuse_continuous(report, launch, contract)["reused"])
+            with self.assertRaisesRegex(RuntimeError, "provenance"):
+                reuse_continuous(report, replace(launch, backend="cuda"), contract)
+
+    def test_reuse_rejects_changed_report_or_seed(self):
+        launch = Launch(Path("cpu"), "sha", (), 1, 16)
+        contract = {"grid_sha256": "grid", "initial_faces_sha256": "seed"}
+        with tempfile.TemporaryDirectory() as path:
+            path = Path(path)
+            report = path / "report.json"
+            save(report, {})
+            save(path / "run-status.json", {"role": "continuous", "returncode": 0,
+                                          "run_contract": contract, "launch": launch.identity(),
+                                          "report_sha256": checksum(report)})
+            self.assertTrue(reuse_continuous(report, launch, contract)["reused"])
+            for changed in (replace(launch, backend="cuda"), replace(launch, preconditioner="geometric_mg")):
+                with self.assertRaisesRegex(RuntimeError, "provenance"):
+                    reuse_continuous(report, changed, contract)
+            with self.assertRaisesRegex(RuntimeError, "provenance"):
+                reuse_continuous(report, launch, {**contract, "initial_faces_sha256": "different"})
+            save(report, {"wrong": True})
+            with self.assertRaisesRegex(RuntimeError, "provenance"):
+                reuse_continuous(report, launch, contract)
+
+
+if __name__ == "__main__":
+    unittest.main()

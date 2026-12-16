@@ -503,6 +503,24 @@ VWiSFaceMetrics build_vwis_face_metrics(MetricData const& metric)
     Periodicity const period(period_length);
 
     VWiSFaceMetrics result;
+    auto& volume = result.cell_jacobian_volume;
+    volume.define(centers.boxArray(),centers.DistributionMap(),1,0);
+    for (MFIter mfi(volume); mfi.isValid(); ++mfi) {
+        auto const xyz = nodes.const_array(mfi);
+        auto const v = volume.array(mfi);
+        ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            // CurvGrid::FormMetrics uses the determinant of the opposing
+            // face-center differences for 1/Aj at the cell center.
+            Vec3 const di = subtract(face_center(xyz,0,i+1,j,k),face_center(xyz,0,i,j,k));
+            Vec3 const dj = subtract(face_center(xyz,1,i,j+1,k),face_center(xyz,1,i,j,k));
+            Vec3 const dk = subtract(face_center(xyz,2,i,j,k+1),face_center(xyz,2,i,j,k));
+            v(i,j,k) = dot(di,cross(dj,dk));
+        });
+    }
+    if (!volume.is_finite(0,1,0) || !(volume.min(0) > 0)) {
+        throw std::runtime_error("VWiS cell basis must have a finite positive Jacobian");
+    }
+
     for (int dir = 0; dir < 3; ++dir) {
         auto const& layout = metric.face_area_vector_fc(dir);
         auto& traction = result.traction[dir];

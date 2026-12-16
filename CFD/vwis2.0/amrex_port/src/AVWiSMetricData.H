@@ -100,6 +100,9 @@ struct VWiSFaceMetrics {
     // and the reciprocal physical volume of the face-centered dual cell.
     amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> traction;
     amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> pressure_coefficients;
+    // Inverse of native Aj. Its basis is the three opposing face-center
+    // differences, expressed in physical units per logical cell.
+    amrex::MultiFab cell_jacobian_volume;
 };
 
 VWiSFaceMetrics build_vwis_face_metrics(MetricData const& metric);

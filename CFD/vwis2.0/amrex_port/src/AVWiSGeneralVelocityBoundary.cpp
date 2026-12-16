@@ -103,6 +103,8 @@ void fill_general_velocity_boundary(
     }
     bool const native_corners = vwis_boundary != nullptr;
     bool const zero_padded_restart = vwis_boundary && vwis_boundary->zero_padded_restart;
+    bool const zero_padded_outlet_corners = vwis_boundary && vwis_boundary->zero_padded_outlet_corners &&
+        !geometry.isPeriodic(2) && boundary.type[5] == GeneralVelocityBoundary::Outflow;
     Domain domain{};
     amrex::Array<bool,3> constrained{};
     for (int d = 0; d < 3; ++d) {
@@ -179,7 +181,9 @@ void fill_general_velocity_boundary(
             }
             if (physical_sides == 0) return;
             bool const corner = physical_sides > 1;
-            if ((zero_padded_restart && (inlet || corner)) || (native_corners && inlet && corner)) {
+            bool const seeded_outlet_corner = zero_padded_outlet_corners && corner && physical_side[2] == 5;
+            if ((zero_padded_restart && (inlet || corner)) || (native_corners && inlet && corner) ||
+                seeded_outlet_corner) {
                 for (int c = 0; c < 3; ++c) values(i,j,k,c) = 0;
                 return;
             }

@@ -33,11 +33,50 @@ using amrex::MultiFab;
 using amrex::Real;
 using amrex::ParallelDescriptor::IOProcessor;
 using amrex::ParallelDescriptor::IOProcessorNumber;
-constexpr char magic[] = "avwis-general-checkpoint-v1";
+constexpr char magic_v1[] = "avwis-general-checkpoint-v1";
+constexpr char magic_v2[] = "avwis-general-checkpoint-v2";
 constexpr char scheme[] = "general-crank-nicolson-full-midpoint-v1";
 constexpr char compatible_scheme[] = "compatible-cell-implicit-midpoint-v1";
-constexpr amrex::Array<char const*, 6> names{"Fx", "Fy", "Fz", "Ucat", "P", "P_sample"};
-constexpr amrex::Array<int, 6> components{1, 1, 1, 3, 1, 1};
+constexpr char const* flux_names[]{"Fx", "Fy", "Fz"};
+constexpr char const* previous_flux_names[]{"Fx_previous", "Fy_previous", "Fz_previous"};
+
+bool native(GeneralCheckpointIdentity const& id)
+{
+    return id.time_method != GeneralTimeMethod::CoupledCN;
+}
+
+bool use_v1(GeneralCheckpointIdentity const& id)
+{
+    return !native(id) && !id.vwis_stencil && id.stores_pressure_sample;
+}
+
+template<class Field>
+struct SavedField {
+    char const* name;
+    Field* field;
+    Field const* layout;
+    int components;
+};
+
+template<class Field, class History>
+std::vector<SavedField<Field>> fields_for(GeneralCheckpointIdentity const& id,
+    GeneralAdvanceState const& state, Field& sampled_pressure, History* history)
+{
+    std::vector<SavedField<Field>> fields;
+    for (int d = 0; d < 3; ++d)
+        fields.push_back({flux_names[d], state.flux[d], state.flux[d], 1});
+    fields.push_back({"Ucat", &state.velocity, &state.velocity, 3});
+    fields.push_back({"P", &state.pressure, &state.pressure, 1});
+    if (id.stores_pressure_sample)
+        fields.push_back({"P_sample", &sampled_pressure, &sampled_pressure, 1});
+    if (id.inlet_history)
+        fields.push_back({"Ucat_previous", &history->previous_velocity, &state.velocity, 3});
+    if (id.time_method == GeneralTimeMethod::VWiSBDF2) {
+        for (int d = 0; d < 3; ++d)
+            fields.push_back({previous_flux_names[d], &history->previous_flux[d], state.flux[d], 1});
+    }
+    return fields;
+}
 
 void require(bool okay, std::string const& reason)
 {
@@ -136,8 +175,15 @@ std::string contract(GeneralCheckpointIdentity const& id)
 {
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<Real>::max_digits10)
-        << magic << '\n' << (id.local_conservation ? compatible_scheme : scheme);
-    if (id.energy_constraint) out << "+midpoint-energy-v1";
+        << (use_v1(id) ? magic_v1 : magic_v2) << '\n';
+    if (use_v1(id)) {
+        out << (id.local_conservation ? compatible_scheme : scheme);
+        if (id.energy_constraint) out << "+midpoint-energy-v1";
+    } else {
+        out << time_method_name(id.time_method) << ' ' << id.vwis_stencil << ' '
+            << id.inlet_history << ' ' << id.zero_padded_restart << ' ' << id.stores_pressure_sample
+            << ' ' << id.zero_padded_outlet_corners;
+    }
     out << '\n' << MetricData::discretization_version << '\n'
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real)
         << ' ' << std::numeric_limits<Real>::digits << '\n'
@@ -157,16 +203,26 @@ void check_timestamps(GeneralCheckpointIdentity const& identity, int step, Real 
     auto const slop = std::min(identity.dt / 8, 8 * std::numeric_limits<Real>::epsilon() *
                                step * (step * identity.dt));
     require(std::abs(time - step * identity.dt) <= slop &&
-            std::abs(pressure_time - (time - identity.dt / 2)) <= slop,
-            "inconsistent accepted pressure midpoint");
+            std::abs(pressure_time - accepted_pressure_time(identity.time_method, step, identity.dt)) <= slop,
+            "inconsistent accepted pressure time");
     if (sample.ready) {
         auto const target = identity.requested_pressure_sample < 0 ?
                             pressure_time : identity.requested_pressure_sample;
-        require(std::isfinite(sample.lower_time) && std::isfinite(sample.upper_time) &&
-                sample.lower_time >= identity.dt / 2 - slop &&
+        auto const pressure_step = [&](Real stamp) {
+            if (!std::isfinite(stamp) || stamp < identity.dt/2-slop || stamp > pressure_time+slop)
+                return 0;
+            if (identity.time_method == GeneralTimeMethod::VWiSBDF2 &&
+                std::abs(stamp-identity.dt/2) <= slop) return 1;
+            auto const index = std::round(stamp/identity.dt +
+                (identity.time_method == GeneralTimeMethod::VWiSBDF2 ? Real(0) : Real(0.5)));
+            if (index < 1 || index > step) return 0;
+            return std::abs(stamp-accepted_pressure_time(identity.time_method, static_cast<int>(index),
+                            identity.dt)) <= slop ? static_cast<int>(index) : 0;
+        };
+        int const lower = pressure_step(sample.lower_time), upper = pressure_step(sample.upper_time);
+        require(identity.stores_pressure_sample && lower > 0 && upper >= lower && upper-lower <= 1 &&
                 sample.lower_time <= target + slop && target <= sample.upper_time + slop &&
-                sample.upper_time <= pressure_time + slop &&
-                sample.upper_time - sample.lower_time <= identity.dt + slop,
+                (identity.requested_pressure_sample >= 0 || (lower == step && upper == step)),
                 "invalid pressure sample bracket");
     } else {
         require(sample.lower_time == -1 && sample.upper_time == -1,
@@ -176,18 +232,58 @@ void check_timestamps(GeneralCheckpointIdentity const& identity, int step, Real 
                 "missed pressure sample before checkpoint");
     }
 }
+void check_history_contract(GeneralCheckpointIdentity const& id,
+                            VWiSIncrementalHistory const* history)
+{
+    require(bool(history) == native(id) && (!id.inlet_history || history) &&
+            (!id.zero_padded_outlet_corners || (history && !id.zero_padded_restart)) &&
+            (!history || (history->zero_padded_restart == id.zero_padded_restart &&
+                          history->zero_padded_outlet_corners == id.zero_padded_outlet_corners)),
+            "invalid native history contract");
+}
+
+void check_face_copies(MultiFab const& field, amrex::Geometry const& geometry, char const* name)
+{
+    if (field.ixType().cellCentered()) return;
+    MultiFab synced(field.boxArray(), field.DistributionMap(), 1, 0);
+    MultiFab::Copy(synced, field, 0, 0, 1, 0);
+    synced.OverrideSync(geometry.periodicity());
+    MultiFab::Subtract(synced, field, 0, 0, 1, 0);
+    require(synced.norm0(0) == 0, std::string("unsynchronized ") + name);
+}
+
 }
 
 void write_general_checkpoint(
     std::string const& path, GeneralCheckpointIdentity const& id,
     GeneralAdvanceState const& state, GeneralPressureSample const& sample,
-    MultiFab const& sampled_pressure)
+    MultiFab const& sampled_pressure, VWiSIncrementalHistory const* history)
 {
+    check_history_contract(id, history);
     check_timestamps(id, state.step, state.time, state.pressure_time, sample);
-    amrex::Array<MultiFab const*, 6> const fields{
-        state.flux[0], state.flux[1], state.flux[2], &state.velocity, &state.pressure, &sampled_pressure};
-    for (std::size_t i = 0; i < fields.size(); ++i)
-        require(fields[i]->is_finite(0, components[i], 0), std::string("nonfinite ") + names[i]);
+    if (history) {
+        require(history->previous_velocity.isDefined() == id.inlet_history,
+                "unexpected or missing previous velocity");
+        bool const needs_flux = id.time_method == GeneralTimeMethod::VWiSBDF2;
+        for (auto const& previous : history->previous_flux)
+            require(previous.isDefined() == needs_flux &&
+                    (!needs_flux || previous.nGrowVect() == amrex::IntVect(0)),
+                    "unexpected or invalid previous flux history");
+        require(needs_flux || (history->previous_step == -1 && history->previous_time == 0 &&
+                               history->previous_dt == 0), "unexpected previous flux time");
+    }
+    if (id.time_method == GeneralTimeMethod::VWiSBDF2) {
+        require(history->previous_step == state.step-1 && history->previous_dt == id.dt &&
+                history->previous_time + id.dt == state.time, "invalid previous endpoint time");
+    }
+    auto const fields = fields_for(id, state, sampled_pressure, history);
+    for (auto const& saved : fields) {
+        auto const& field = *saved.field;
+        require(field.isDefined() && field.boxArray() == saved.layout->boxArray() &&
+                field.DistributionMap() == saved.layout->DistributionMap() &&
+                field.nComp() == saved.components, std::string("invalid field layout for ") + saved.name);
+        require(field.is_finite(0, saved.components, 0), std::string("nonfinite ") + saved.name);
+    }
     auto const staging = fs::path(on_io_rank([&] {
         require(!fs::exists(path), "destination already exists: " + path);
         auto pattern = path + ".staging-XXXXXX";
@@ -195,12 +291,12 @@ void write_general_checkpoint(
         return pattern;
     }));
     try {
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            auto const& field = *fields[i];
-            MultiFab valid(field.boxArray(), field.DistributionMap(), components[i], 0);
-            MultiFab::Copy(valid, field, 0, 0, components[i], 0);
+        for (auto const& saved : fields) {
+            auto const& field = *saved.field;
+            MultiFab valid(field.boxArray(), field.DistributionMap(), saved.components, 0);
+            MultiFab::Copy(valid, field, 0, 0, saved.components, 0);
             amrex::Gpu::streamSynchronize();
-            amrex::VisMF::Write(valid, (staging / names[i]).string());
+            amrex::VisMF::Write(valid, (staging / saved.name).string());
         }
         amrex::ParallelDescriptor::Barrier();
         on_io_rank([&] {
@@ -208,6 +304,9 @@ void write_general_checkpoint(
             header << contract(id) << std::setprecision(std::numeric_limits<Real>::max_digits10)
                    << state.step << ' ' << state.time << ' ' << state.pressure_time << '\n'
                    << sample.ready << ' ' << sample.lower_time << ' ' << sample.upper_time << '\n';
+            if (id.inlet_history || id.time_method == GeneralTimeMethod::VWiSBDF2)
+                header << state.step-1 << ' ' << (id.time_method == GeneralTimeMethod::VWiSBDF2 ?
+                    history->previous_time : (state.step-1)*id.dt) << '\n';
             write_text(staging / "Header", header.str());
             write_text(staging / "Manifest", manifest(staging));
             publish(staging, path);
@@ -224,8 +323,10 @@ void write_general_checkpoint(
 
 GeneralPressureSample read_general_checkpoint(
     std::string const& path, GeneralCheckpointIdentity const& id,
-    amrex::Geometry const& geometry, GeneralAdvanceState& state, MultiFab& sampled_pressure)
+    amrex::Geometry const& geometry, GeneralAdvanceState& state, MultiFab& sampled_pressure,
+    VWiSIncrementalHistory* history, int stop_after)
 {
+    check_history_contract(id, history);
     fs::path const root(path);
     auto const header = on_io_rank([&] {
         require(read_text(root / "Manifest") == manifest(root), "integrity mismatch");
@@ -240,37 +341,90 @@ GeneralPressureSample read_general_checkpoint(
     GeneralPressureSample sample;
     require(bool(data >> step >> time >> pressure_time >> sample.ready >>
                  sample.lower_time >> sample.upper_time), "malformed accepted metadata");
+    check_timestamps(id, step, time, pressure_time, sample);
+    require(step <= stop_after, "restart step is beyond the requested stop");
+    VWiSIncrementalHistory incoming_history;
+    incoming_history.zero_padded_restart = id.zero_padded_restart;
+    incoming_history.zero_padded_outlet_corners = id.zero_padded_outlet_corners;
+    if (id.inlet_history || id.time_method == GeneralTimeMethod::VWiSBDF2) {
+        int previous_step = 0;
+        Real previous_time = 0;
+        require(bool(data >> previous_step >> previous_time) && previous_step == step-1 &&
+                std::isfinite(previous_time) && previous_time >= 0, "invalid previous endpoint time");
+        if (id.time_method == GeneralTimeMethod::VWiSBDF2) {
+            require(previous_time + id.dt == time && (previous_step != 0 || previous_time == 0),
+                    "invalid previous endpoint time");
+            require(pressure_time == (step == 1 ? previous_time + id.dt/2 : time),
+                    "inconsistent accepted pressure time");
+            incoming_history.previous_step = previous_step;
+            incoming_history.previous_time = previous_time;
+            incoming_history.previous_dt = id.dt;
+        } else {
+            require(previous_time == previous_step*id.dt, "invalid previous endpoint time");
+        }
+    }
     data >> std::ws;
     require(data.eof(), "unexpected accepted metadata");
-    check_timestamps(id, step, time, pressure_time, sample);
 
-    amrex::Array<MultiFab*, 6> const fields{
-        state.flux[0], state.flux[1], state.flux[2], &state.velocity, &state.pressure, &sampled_pressure};
+    auto const fields = fields_for(id, state, sampled_pressure, &incoming_history);
+    on_io_rank([&] {
+        for (auto const& saved : fields)
+            require(fs::is_regular_file(root / (std::string(saved.name) + "_H")),
+                    std::string("missing payload for ") + saved.name);
+        if (use_v1(id)) return std::string{};
+        std::vector<bool> has_data(fields.size(), false);
+        for (auto const& entry : fs::directory_iterator(root)) {
+            auto const name = entry.path().filename().string();
+            if (name == "Header" || name == "Manifest") continue;
+            std::size_t i = 0;
+            for (; i < fields.size(); ++i) {
+                std::string const base = fields[i].name;
+                if (name == base + "_H") break;
+                if (name.rfind(base + "_D_", 0) == 0) {
+                    has_data[i] = true;
+                    break;
+                }
+            }
+            require(i != fields.size(), "unexpected payload " + name);
+        }
+        for (std::size_t i = 0; i < fields.size(); ++i)
+            require(has_data[i], std::string("missing data for ") + fields[i].name);
+        return std::string{};
+    });
     amrex::VisMF const pressure_header((root / "P").string());
     auto const boxes = pressure_header.boxArray();
     auto const domain = geometry.Domain();
     require(boxes.ixType() == domain.ixType() && boxes.isDisjoint() &&
             boxes.numPts() == domain.numPts() && domain.contains(boxes.minimalBox()),
             "saved cell boxes do not cover the accepted domain");
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        amrex::VisMF const disk((root / names[i]).string());
-        require(disk.boxArray() == amrex::convert(boxes, fields[i]->ixType()) &&
-                disk.nComp() == components[i] && disk.nGrowVect() == amrex::IntVect(0),
-                std::string("invalid payload shape for ") + names[i]);
+    for (auto const& saved : fields) {
+        amrex::VisMF const disk((root / saved.name).string());
+        require(disk.boxArray() == amrex::convert(boxes, saved.layout->ixType()) &&
+                disk.nComp() == saved.components && disk.nGrowVect() == amrex::IntVect(0),
+                std::string("invalid payload shape for ") + saved.name);
     }
-    // Complete all validation in detached storage before publishing any field.
-    amrex::Array<MultiFab, 6> restored;
+
+    // Validate the source layout before reboxing can discard a bad coincident face.
+    std::vector<MultiFab> restored(fields.size());
     for (std::size_t i = 0; i < fields.size(); ++i) {
+        auto const& saved = fields[i];
         MultiFab disk;
-        amrex::VisMF::Read(disk, (root / names[i]).string());
-        auto const& field = *fields[i];
-        restored[i].define(field.boxArray(), field.DistributionMap(), components[i], 0);
+        amrex::VisMF::Read(disk, (root / saved.name).string());
+        require(disk.is_finite(0, saved.components, 0), std::string("nonfinite ") + saved.name);
+        if (!use_v1(id)) check_face_copies(disk, geometry, saved.name);
+        restored[i].define(saved.layout->boxArray(), saved.layout->DistributionMap(), saved.components, 0);
         restored[i].ParallelCopy(disk);
-        require(restored[i].is_finite(0, components[i], 0), std::string("nonfinite ") + names[i]);
     }
-    for (std::size_t i = 0; i < fields.size(); ++i)
-        MultiFab::Copy(*fields[i], restored[i], 0, 0, components[i], 0);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        auto const& saved = fields[i];
+        if (saved.field->isDefined()) {
+            MultiFab::Copy(*saved.field, restored[i], 0, 0, saved.components, 0);
+        } else {
+            *saved.field = std::move(restored[i]);
+        }
+    }
     amrex::Gpu::streamSynchronize();
+    if (history) *history = std::move(incoming_history);
     state.step = step;
     state.time = time;
     state.pressure_time = pressure_time;

@@ -1,7 +1,7 @@
 #ifndef VWIS_NASA_BUMP_DIAGNOSTICS_H_
 #define VWIS_NASA_BUMP_DIAGNOSTICS_H_
 
-#include "AVWiSGeneralAdvance.H"
+#include "AVWiSGeneralRunOptions.H"
 #include "AVWiSMetricData.H"
 
 #include <AMReX_GpuContainers.H>
@@ -51,7 +51,7 @@ private:
 };
 
 void write_step(std::ostream& out, GeneralAdvanceState const& state,
-                StepDiagnostics const& values, GeneralAdvanceResult const& solver,
+                StepDiagnostics const& values, GeneralTimeMethod time_method, GeneralAdvanceResult const* update,
                 VWiSIncrementalAdvanceResult const* incremental,
                 amrex::Real dt, amrex::Real step_seconds, DiscreteWork const* work = nullptr);
 

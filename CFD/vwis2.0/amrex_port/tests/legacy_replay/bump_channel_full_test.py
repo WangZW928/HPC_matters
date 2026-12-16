@@ -2,11 +2,13 @@
 """Exercise fail-closed full-channel audits using a real compact report fixture."""
 
 import argparse
+from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -15,14 +17,22 @@ from bump_channel_full_audit import independent_pressure_work, kinematic_increme
 from bump_channel_full_compare import (
     layer_error, restrict_cells, restrict_face, same_numerics, same_temporal_execution, temporal_pair_metrics,
 )
-from bump_channel_full_state import KINEMATIC_ROUNDOFF, LIMITS, Geometry, read_report, recover_velocity, write_json
+from bump_channel_full_state import (
+    KINEMATIC_ROUNDOFF, LIMITS, NASA_SPATIAL_REFINEMENT_SHAPES, Geometry, checksum,
+    read_full_grid, read_report, read_snapshot, recover_velocity, write_json,
+)
 
 
 SCRIPT = Path(__file__).with_name("bump_channel_full.py")
 
 
 def corrupt_momentum(report):
-    report["series"][2]["momentum_defect"] = 10 * LIMITS["momentum_defect"]
+    row = report["series"][2]
+    row["momentum_defect"] = 10 * LIMITS["momentum_defect"]
+    work = row.get("work")
+    if work is not None:
+        # Keep a sampled work ledger consistent with the injected solver defect.
+        work["face_equation_defect_limit"] = row["momentum_defect"] + KINEMATIC_ROUNDOFF * work["face_roundoff_scale"]
 
 
 def corrupt_pressure_status(report):
@@ -42,11 +52,15 @@ def corrupt_rank_count(report):
 
 
 def corrupt_unsampled_boundary(report):
-    # A short fixture can put the injected defect outside the
-    # mandatory startup/final snapshots. Change only the snapshot cadence.
+    # Use the mandatory startup/final snapshots and keep work samples on
+    # the same schedule so the boundary defect is the only invalid value.
     last = len(report["series"]) - 1
+    kept = {0, 1, last - 1, last}
     report["snapshot_interval"] = last
-    report["snapshots"] = [row for row in report["snapshots"] if row["step"] in (0, 1, last - 1, last)]
+    report["snapshots"] = [row for row in report["snapshots"] if row["step"] in kept]
+    for row in report["series"]:
+        if row["step"] not in kept:
+            row.pop("work", None)
     report["series"][2]["boundary_flux_error"] = 5e-10
 
 
@@ -105,11 +119,14 @@ def run_audit(inputs, report, dt, output):
 
 
 def check_negatives(inputs, report, work):
-    fixture = report.read_text()
-    original = json.loads(fixture)
+    original = json.loads(report.read_text())
     dt = original["dt"]
     positive = run_audit(inputs, report, dt, work / "positive.json")
     require(positive.returncode == 0, positive.stderr)
+    # Address mutations by saved step even if a plain compact input used
+    # a different array order. The initial positive check uses the real file.
+    original["snapshots"].sort(key=lambda snapshot: snapshot["step"])
+    fixture = json.dumps(original)
     cases = [
         (corrupt_momentum, "momentum_defect=", True),
         (corrupt_pressure_status, "missing pressure or momentum convergence", False),
@@ -150,23 +167,27 @@ def check_negatives(inputs, report, work):
 
 def check_run_manifests(inputs, fixture, work):
     options = fixture["solver_options"]
+    discrete_work = int(fixture.get("audit_discrete_work", False))
     metadata = json.loads((inputs / "inputs.json").read_text())
     controls = {
         "dt": str(fixture["dt"]), "steps": str(len(fixture["series"]) - 1),
         "snapshot_interval": str(fixture["snapshot_interval"]),
         "vwis_stencil": str(int(fixture["discretization"] == "vwis")),
+        "audit_discrete_work": str(discrete_work),
         "relative_tolerance": str(options["relative_tolerance"]),
         "pressure_preconditioner": options["pressure_preconditioner"],
     }
     manifest = {"input_provenance": metadata, "controls": controls, "mpi_ranks": fixture["nprocs"]}
     wrong_preconditioner = "diagonal" if controls["pressure_preconditioner"] != "diagonal" else "normal_ldlt"
+    tolerance = options["relative_tolerance"]
+    wrong_tolerance = tolerance / 2 if tolerance else 1e-10
     cases = {
         "matching": manifest,
-        "mismatched-tolerance": {**manifest, "controls": {**controls, "relative_tolerance": "1"}},
+        "mismatched-tolerance": {**manifest, "controls": {**controls, "relative_tolerance": str(wrong_tolerance)}},
         "mismatched-preconditioner": {**manifest, "controls": {**controls,
                                                             "pressure_preconditioner": wrong_preconditioner}},
         "mismatched-ranks": {**manifest, "mpi_ranks": fixture["nprocs"] + 1},
-        "mismatched-work": {**manifest, "controls": {**controls, "audit_discrete_work": "1"}},
+        "mismatched-work": {**manifest, "controls": {**controls, "audit_discrete_work": str(1 - discrete_work)}},
     }
     for label, sidecar in cases.items():
         modified = work / f"{label}-manifest-report.json"
@@ -351,6 +372,116 @@ def check_temporal_levels():
             "temporal K-layer weights or pressure gauge are incorrect")
 
 
+def check_stretched_face_recovery():
+    # Cell (k, j, i) = (85, 18, 15) in the 177x81 startup replay
+    # exposes cancellation when the area rows differ in scale.
+    matrix = [
+        [1.1542198160687992e-06, 0.0, 0.0],
+        [-2.050052949604244e-06, 0.0018325647700312524, -0.000294836246525],
+        [1.7107087964093523e-08, -9.353124871824825e-11, 2.460321624999989e-06],
+    ]
+    integrated = [5.18108943981018e-13, 1.2088250155627023e-08, 4.998091678865175e-07]
+
+    def cell_faces(matrix):
+        areas, flux = [], []
+        for direction, (row, value) in enumerate(zip(matrix, integrated)):
+            shape = [1, 1, 1]
+            shape[2 - direction] = 2
+            areas.append(np.broadcast_to(row, (*shape, 3)))
+            flux.append(np.full(shape, value))
+        return flux, areas
+
+    def det(rows):
+        (a, b, c), (d, e, f), (g, h, i) = rows
+        return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+    # Exact rational determinants give an independent reference for the
+    # double-precision area and flux inputs.
+    exact_matrix = [[Fraction(value) for value in row] for row in matrix]
+    exact_flux = [Fraction(value) for value in integrated]
+    denominator = det(exact_matrix)
+    expected = []
+    for column in range(3):
+        numerator = [row.copy() for row in exact_matrix]
+        for row, value in zip(numerator, exact_flux):
+            row[column] = value
+        expected.append(float(det(numerator) / denominator))
+
+    flux, areas = cell_faces(matrix)
+    snapshot = {"step": 1, "velocity_time": 1.0, "pressure_time": 0.5, "pressure": [0.0],
+                "velocity": expected, **{f"flux_{axis}": f.ravel().tolist() for axis, f in zip("ijk", flux)}}
+    read_snapshot(snapshot, {**snapshot, "wall_trace_linf": 0.0},
+                  SimpleNamespace(volume=np.ones((1, 1, 1)), areas=areas))
+    recovered = recover_velocity(flux, areas)
+    require(np.max(np.abs(recovered - expected)) < 1e-15,
+            "balanced velocity recovery disagrees with exact rational equations")
+    legacy = np.linalg.solve(np.asarray(matrix)[None, None, None], np.asarray(integrated)[None, None, None, :, None])
+    require(np.array_equal(recover_velocity(flux, areas, balance_rows=False), legacy[..., 0]),
+            "seed velocity recovery changed")
+
+    for bad_row, message in (([0.0, 0.0, 0.0], "invalid or zero norm"),
+                             ([float("inf"), 0.0, 0.0], "invalid or zero norm"),
+                             (matrix[0], "singular averaged face-area system")):
+        flux, areas = cell_faces([matrix[0], bad_row, matrix[2]])
+        try:
+            recover_velocity(flux, areas)
+        except RuntimeError as error:
+            require(message in str(error), f"unexpected face-recovery rejection: {error}")
+        else:
+            raise RuntimeError(f"accepted an invalid area matrix; expected {message}")
+
+
+def check_full_177x81_dimensions(work):
+    span, stream, wall = 17, 177, 81
+    k, j, i = np.ogrid[:wall, :stream, :span]
+    coords = np.stack(np.broadcast_arrays(j, -i, k))
+    grid = work / "plot3d-177x81.dat"
+    with grid.open("w") as output:
+        output.write(f"1\n{span} {stream} {wall}\n")
+        np.savetxt(output, coords.reshape(-1, span), fmt="%d")
+    nodes = read_full_grid(grid)
+    require(nodes.shape == (stream, wall, span, 3) and np.array_equal(nodes[12, 5, 1], [-15, 5, 12]),
+            "177x81 grid did not preserve the span reversal and streamwise-to-K mapping")
+    require(NASA_SPATIAL_REFINEMENT_SHAPES == ((5, 45, 21), (9, 89, 41)),
+            "spatial refinement must retain the original full NASA mesh pair")
+
+    def reject(reader, expected):
+        try:
+            reader()
+        except RuntimeError as error:
+            require(expected in str(error), f"unexpected dimensional rejection: {error}")
+        else:
+            raise RuntimeError(f"accepted invalid NASA dimensions; expected {expected}")
+
+    invalid = work / "invalid-177x81.dat"
+    # A payload with the correct coordinate count cannot justify permuting
+    # the source axes in the header.
+    _, _, payload = grid.read_text().split("\n", 2)
+    invalid.write_text(f"1\n{span} {wall} {stream}\n" + payload)
+    reject(lambda: read_full_grid(invalid), "unexpected Plot3D dimensions")
+    invalid.write_text(f"1\n{span} {stream} {wall}\n0 1 2\n")
+    reject(lambda: read_full_grid(invalid), "invalid Plot3D payload length")
+
+    # Source metadata and solver ordering are independently checked even
+    # if the prepared file hashes themselves are present and consistent.
+    prepared = work / "prepared"
+    prepared.mkdir()
+    (prepared / "grid.dat").write_text("grid seed\n")
+    (prepared / "initial_faces.dat").write_text("face seed\n")
+    metadata = {
+        "nasa_grid": str(grid), "nasa_grid_sha256": checksum(grid), "nasa_nodes": [span, stream, wall],
+        "solver_nodes_ijk": [span, stream, wall], "solver_cells_ijk": [span - 1, stream - 1, wall - 1],
+        "outlet": "type4", "grid_sha256": checksum(prepared / "grid.dat"),
+        "initial_faces_sha256": checksum(prepared / "initial_faces.dat"),
+    }
+    manifest = prepared / "inputs.json"
+    manifest.write_text(json.dumps(metadata))
+    reject(lambda: read_report(prepared, work / "unused.json"), "NASA mesh scope and solver dimensions disagree")
+    metadata["nasa_nodes"] = [9, 89, 41]
+    manifest.write_text(json.dumps(metadata))
+    reject(lambda: read_report(prepared, work / "unused.json"), "unsupported NASA dimensions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", required=True, type=Path)
@@ -359,9 +490,12 @@ def main():
     check_layer_partition()
     check_four_to_one_restriction()
     check_kinematic_identity()
+    check_stretched_face_recovery()
     check_temporal_levels()
     with tempfile.TemporaryDirectory(prefix="avwis-negative-audit-") as directory:
-        count, has_unsampled_case = check_negatives(opts.inputs, opts.report, Path(directory))
+        work = Path(directory)
+        check_full_177x81_dimensions(work)
+        count, has_unsampled_case = check_negatives(opts.inputs, opts.report, work)
     print(f"PASS: analytic kinematic/partition/restriction checks, valid fixture, and {count} rejected corruptions")
     if not has_unsampled_case:
         print("The unsampled-step boundary regression requires a fixture with at least four advances.")

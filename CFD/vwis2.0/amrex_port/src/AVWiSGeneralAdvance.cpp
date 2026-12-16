@@ -1,4 +1,5 @@
 #include "AVWiSGeneralAdvance.H"
+#include "AVWiSFaceNonlinear.H"
 #include "AVWiSGeneralMomentum.H"
 #include "AVWiSMetricData.H"
 
@@ -9,7 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -18,6 +21,7 @@ using Faces = amrex::Array<amrex::MultiFab,3>;
 using FaceView = amrex::Array<amrex::MultiFab const*,3>;
 using FaceWrite = amrex::Array<amrex::MultiFab*,3>;
 using Boundary = GeneralVelocityBoundary;
+namespace nonlinear = avwis::nonlinear;
 
 FaceView read(Faces const& faces)
 {
@@ -142,6 +146,56 @@ Real boundary_error(Faces const& flux, Faces const& target, amrex::Geometry cons
     return maximum;
 }
 
+// Integrator::CalculateMinimumDt uses the positive logical face of each
+// cell and the magnitude of the averaged bounding area vectors. Retain its
+// cap at zero flow. This diagnostic never selects a new time step.
+void diagnose_cfl(Faces const& old, GeneralAdvanceGeometry const& grid, GeneralAdvanceResult& report)
+{
+    constexpr Real cap = 1e7;
+    auto const& volume = grid.vwis_face_metrics ?
+        grid.vwis_face_metrics->cell_jacobian_volume : grid.cell_volume;
+    if (!volume.isDefined() || volume.nComp() != 1 ||
+        volume.boxArray() != grid.cell_volume.boxArray() ||
+        volume.DistributionMap() != grid.cell_volume.DistributionMap() ||
+        (grid.vwis_face_metrics && (!finite(volume) || !(volume.min(0) > 0)))) {
+        throw std::invalid_argument("CFL diagnostic requires a positive finite cell Jacobian on the advance layout");
+    }
+    amrex::ReduceOps<amrex::ReduceOpMin,amrex::ReduceOpMin> reduce;
+    amrex::ReduceData<Real,Real> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (amrex::MFIter mfi(volume,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const v = volume.const_array(mfi);
+        amrex::GpuArray<amrex::Array4<Real const>,3> face{}, area{};
+        for (int d = 0; d < 3; ++d) {
+            face[d] = old[d].const_array(mfi);
+            area[d] = grid.face_area[d]->const_array(mfi);
+        }
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+            Real const cell_volume = v(i,j,k);
+            Real cfl = cap;
+            Real spacing = cap;
+            for (int d = 0; d < 3; ++d) {
+                int const ii = i+(d == 0), jj = j+(d == 1), kk = k+(d == 2);
+                Real const flux = std::abs(face[d](ii,jj,kk));
+                if (flux > cell_volume/cap) cfl = amrex::min(cfl,cell_volume/flux);
+                Real squared_magnitude = 0;
+                for (int c = 0; c < 3; ++c) {
+                    Real const average = 0.5*(area[d](i,j,k,c)+area[d](ii,jj,kk,c));
+                    squared_magnitude += average*average;
+                }
+                Real const magnitude = std::sqrt(squared_magnitude);
+                if (magnitude > cell_volume/cap) spacing = amrex::min(spacing,cell_volume/magnitude);
+            }
+            return {cfl,spacing};
+        });
+    }
+    auto const local = data.value();
+    Real minima[2]{std::min(cap,amrex::get<0>(local)),std::min(cap,amrex::get<1>(local))};
+    amrex::ParallelDescriptor::ReduceRealMin(minima,2);
+    report.cfl_dt = minima[0];
+    report.min_spacing = minima[1];
+}
+
 bool wall_is_stationary(amrex::MultiFab const& velocity, int d, int face)
 {
     amrex::ReduceOps<amrex::ReduceOpMax> reduce;
@@ -182,17 +236,38 @@ void validate(GeneralAdvanceState const& state, GeneralAdvanceGeometry const& gr
               GeneralAdvanceOptions const& options, FaceView const& source,
               bool vwis_incremental = false)
 {
-    if (!(options.dt > 0) || !std::isfinite(options.dt) || !nonnegative(options.viscosity) ||
-        options.max_iterations < 0 || !nonnegative(options.relative_tolerance) ||
+    constexpr int max_count = std::numeric_limits<int>::max();
+    if (!(options.dt > 0) || !std::isfinite(options.dt) || !std::isfinite(Real(1)/options.dt) ||
+        !nonnegative(options.viscosity) || options.max_iterations < 0 ||
+        options.max_iterations == max_count || !nonnegative(options.relative_tolerance) ||
         options.relative_tolerance >= 1 || !nonnegative(options.absolute_tolerance) ||
         !nonnegative(options.divergence_tolerance) || !std::isfinite(state.time) ||
         !std::isfinite(state.time+options.dt) || state.time+options.dt <= state.time ||
-        state.step < 0 || state.step == std::numeric_limits<int>::max()) {
+        state.step < 0 || state.step == max_count) {
         throw std::invalid_argument("invalid general advance options or time metadata");
     }
     if (vwis_incremental && (!grid.vwis_face_metrics || options.energy_constraint ||
                              options.audit_energy_budget || !std::isfinite(state.pressure_time))) {
         throw std::invalid_argument("VWiS incremental advance requires VWiS metrics and finite pressure time");
+    }
+    bool const newton = options.nonlinear_solver == GeneralNonlinearSolver::NewtonGMRES;
+    bool const anderson = options.nonlinear_solver == GeneralNonlinearSolver::Anderson;
+    bool const invalid_krylov = options.krylov_restart <= 0 || options.krylov_restart == max_count;
+    // Reserve report counter capacity for every Newton trial and linear
+    // iteration. The GMRES basis also has one vector beyond its restart.
+    int const iterations = std::max(1,options.max_iterations);
+    bool const invalid_newton = !vwis_incremental || options.max_linear_iterations <= 0 ||
+        options.max_linear_iterations > (max_count-1)/iterations ||
+        nonlinear::max_line_search_trials > (max_count-1)/iterations;
+    if ((!newton && !anderson && options.nonlinear_solver != GeneralNonlinearSolver::Picard) ||
+        (newton && invalid_newton) || (anderson && (vwis_incremental || options.energy_constraint)) ||
+        ((newton || anderson) && invalid_krylov)) {
+        throw std::invalid_argument("nonlinear solver is incompatible with the advance or its controls");
+    }
+    if (options.vwis_time_scheme != VWiSTimeScheme::CrankNicolson &&
+        (!vwis_incremental || options.vwis_time_scheme != VWiSTimeScheme::BDF2 ||
+         !std::isfinite(Real(1.5)/options.dt))) {
+        throw std::invalid_argument("BDF2 requires VWiS incremental advance");
     }
     auto const& cells = state.velocity.boxArray();
     auto const& dm = state.velocity.DistributionMap();
@@ -324,6 +399,7 @@ GeneralAdvanceResult advance_general_flow(
         return report;
     }
 
+    diagnose_cfl(old,grid,report);
     auto pressure_coefficients = grid.face_coefficients;
     if (grid.vwis_face_metrics) {
         for (int d = 0; d < 3; ++d) {
@@ -381,8 +457,15 @@ GeneralAdvanceResult advance_general_flow(
     GeneralPressureWorkspace step_pressure_workspace;
     auto* pressure_work = pressure_workspace ? pressure_workspace : &step_pressure_workspace;
     if (!options.reuse_pressure_preconditioner) pressure_work = nullptr;
+    nonlinear::FaceSpace const face_space(old,geometry.periodicity());
+    std::unique_ptr<nonlinear::Anderson> anderson;
+    if (options.nonlinear_solver == GeneralNonlinearSolver::Anderson) {
+        anderson = std::make_unique<nonlinear::Anderson>(old,face_space,
+            std::min(options.krylov_restart,std::max(1,options.max_iterations)));
+    }
     for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
         report.iterations = iteration;
+        ++report.nonlinear_evaluations;
         auto bc = pressure_boundary;
         for (int d = 0; d < 3; ++d) {
             predict(d,trial,trial_rate);
@@ -416,6 +499,8 @@ GeneralAdvanceResult advance_general_flow(
         }
         Real const tolerance = options.absolute_tolerance+options.relative_tolerance*scale;
         report.fixed_point_error = face_difference(candidate,trial,scratch);
+        report.final_residual_l2 = face_space.norm(scratch);
+        if (iteration == 1) report.initial_residual_l2 = report.final_residual_l2;
         momentum(candidate,candidate_rate);
         // The pressure correction used R(trial). Re-evaluate the momentum at
         // the corrected state to measure the actual CN equation defect.
@@ -505,6 +590,11 @@ GeneralAdvanceResult advance_general_flow(
             report.converged = true;
             return report;
         }
+        if (anderson && iteration < options.max_iterations) {
+            face_difference(candidate,trial,scratch);
+            anderson->mix(candidate,scratch);
+            momentum(candidate,candidate_rate);
+        }
         for (int d = 0; d < 3; ++d) {
             std::swap(trial[d],candidate[d]);
             std::swap(trial_rate[d],candidate_rate[d]);
@@ -541,12 +631,67 @@ void hold_predictor_boundary(amrex::MultiFab& predictor, amrex::MultiFab const& 
     }
 }
 
-// Only the box owning the boundary cell contributes each physical face.
-Real prescribed_inflow(Faces const& target, amrex::Geometry const& geometry, bool outlet)
+// The native Picard iteration accepts the point at which the predictor
+// map was evaluated. Its already reconstructed velocity feeds the outlet.
+bool solve_vwis_picard(Faces& trial, Faces& next, Faces& scratch,
+                       nonlinear::FaceSpace const& face_space, nonlinear::FaceOperator const& map,
+                       Real old_scale, GeneralAdvanceOptions const& options, GeneralAdvanceResult& report)
 {
-    amrex::ReduceOps<amrex::ReduceOpSum> reduce;
-    amrex::ReduceData<Real> data(reduce);
-    using Tuple = decltype(data)::Type;
+    for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
+        report.iterations = iteration;
+        ++report.nonlinear_evaluations;
+        if (!map(trial,next)) return false;
+        Real scale = old_scale;
+        for (auto const& face : next) scale = std::max(scale,face.norm0(0));
+        report.momentum_defect = face_difference(next,trial,scratch);
+        report.fixed_point_error = report.momentum_defect;
+        report.final_residual_l2 = face_space.norm(scratch);
+        if (iteration == 1) report.initial_residual_l2 = report.final_residual_l2;
+        if (report.momentum_defect <= options.absolute_tolerance+options.relative_tolerance*scale) return true;
+        std::swap(trial,next);
+    }
+    return false;
+}
+
+void validate_vwis_history(GeneralAdvanceState const& state, GeneralAdvanceOptions const& options,
+                           VWiSIncrementalHistory const& history, bool bdf2)
+{
+    if (!bdf2) {
+        if (history.previous_step != -1 || history.previous_dt != 0 || history.previous_time != 0) {
+            throw std::invalid_argument("VWiS CN and BDF2 histories cannot be interchanged");
+        }
+        for (auto const& f : history.previous_flux) {
+            if (f.isDefined()) throw std::invalid_argument("VWiS CN cannot use BDF2 face history");
+        }
+        return;
+    }
+    Real const expected_pressure_time = state.step == 1 ?
+        history.previous_time+0.5*options.dt : state.time;
+    if (history.previous_step != state.step-1 ||
+        (state.step == 0 && (history.previous_dt != 0 || history.previous_time != 0)) ||
+        (state.step > 0 && (history.previous_dt != options.dt ||
+         !std::isfinite(history.previous_time) || history.previous_time+options.dt != state.time ||
+         state.pressure_time != expected_pressure_time))) {
+        throw std::invalid_argument("VWiS BDF2 history requires consecutive endpoints at fixed dt");
+    }
+    for (int d = 0; d < 3; ++d) {
+        auto const& previous = history.previous_flux[d];
+        if (state.step == 0) {
+            if (previous.isDefined()) throw std::invalid_argument("VWiS BDF2 startup must have empty face history");
+        } else if (!previous.isDefined() || previous.boxArray() != state.flux[d]->boxArray() ||
+                   previous.DistributionMap() != state.flux[d]->DistributionMap() ||
+                   previous.nComp() != 1 || previous.nGrowVect() != amrex::IntVect(0) ||
+                   !finite(previous) || aliases(previous,*state.flux[d])) {
+            throw std::invalid_argument("VWiS BDF2 requires a distinct, finite previous face endpoint");
+        }
+    }
+}
+
+// Only the box owning the boundary cell contributes each physical face.
+template <class Visit>
+void visit_prescribed_faces(Faces const& target, amrex::Geometry const& geometry,
+                            bool outlet, Visit const& visit)
+{
     auto const& domain = geometry.Domain();
     for (int d = 0; d < 3; ++d) {
         if (geometry.isPeriodic(d)) continue;
@@ -558,14 +703,36 @@ Real prescribed_inflow(Faces const& target, amrex::Geometry const& geometry, boo
                 auto plane = mfi.tilebox();
                 if (face < plane.smallEnd(d) || face > plane.bigEnd(d)) continue;
                 plane.setRange(d,face,1);
-                auto const f = target[d].const_array(mfi);
-                reduce.eval(plane,data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
-                    return {inward*f(i,j,k)};
-                });
+                visit(plane,target[d].const_array(mfi),inward);
             }
         }
     }
-    Real inflow = amrex::get<0>(data.value());
+}
+
+template <class Op>
+Real local_inflow_reduction(Faces const& target, amrex::Geometry const& geometry, bool outlet)
+{
+    amrex::ReduceOps<Op> reduce;
+    amrex::ReduceData<Real> data(reduce);
+    using Tuple = typename decltype(data)::Type;
+    constexpr bool maximum = std::is_same_v<Op,amrex::ReduceOpMax>;
+    visit_prescribed_faces(target,geometry,outlet,[&](amrex::Box const& plane,
+                            amrex::Array4<Real const> const& f, Real inward) {
+        reduce.eval(plane,data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+            Real const flux = f(i,j,k);
+            if (maximum) {
+                constexpr Real invalid = std::numeric_limits<Real>::infinity();
+                return {std::isfinite(flux) ? std::abs(flux) : invalid};
+            }
+            return {inward*flux};
+        });
+    });
+    return amrex::get<0>(data.value());
+}
+
+Real prescribed_inflow(Faces const& target, amrex::Geometry const& geometry, bool outlet)
+{
+    Real inflow = local_inflow_reduction<amrex::ReduceOpSum>(target,geometry,outlet);
     amrex::ParallelDescriptor::ReduceRealSum(inflow);
     return inflow;
 }
@@ -580,14 +747,15 @@ amrex::GpuArray<Real,3> vwis_outlet_cell_area(amrex::Array4<Real const> const& a
             0.5*(a(i,j,k,2)+a(i,j,k-1,2))};
 }
 
-bool repair_vwis_outlet(amrex::MultiFab& predictor, amrex::MultiFab const& velocity,
-                       amrex::MultiFab const& area, int outlet_k, bool extrapolate,
-                       VWiSIncrementalAdvanceResult& report, amrex::MultiFab* raw,
-                       amrex::MultiFab* clipped)
+template <class Op>
+amrex::Array<Real,2> clip_vwis_outlet(amrex::MultiFab& predictor, amrex::MultiFab const& velocity,
+                                    amrex::MultiFab const& area, int outlet_k, bool extrapolate,
+                                    amrex::MultiFab* raw, amrex::MultiFab* clipped)
 {
-    amrex::ReduceOps<amrex::ReduceOpSum,amrex::ReduceOpSum> reduce;
+    amrex::ReduceOps<Op,Op> reduce;
     amrex::ReduceData<Real,Real> data(reduce);
-    using Tuple = decltype(data)::Type;
+    using Tuple = typename decltype(data)::Type;
+    constexpr bool maximum = std::is_same_v<Op,amrex::ReduceOpMax>;
     for (amrex::MFIter mfi(predictor,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto plane = mfi.tilebox();
         if (outlet_k < plane.smallEnd(2) || outlet_k > plane.bigEnd(2)) continue;
@@ -607,15 +775,161 @@ bool repair_vwis_outlet(amrex::MultiFab& predictor, amrex::MultiFab const& veloc
             if (r) r(i,j,k) = extrapolated;
             if (c) c(i,j,k) = after_clip;
             f(i,j,k) = after_clip;
-            return {after_clip,std::sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2])};
+            Real const magnitude = std::sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2]);
+            if (maximum) {
+                constexpr Real invalid = std::numeric_limits<Real>::infinity();
+                return {std::isfinite(after_clip) ? std::abs(after_clip) : invalid,
+                        std::isfinite(magnitude) ? magnitude : invalid};
+            }
+            return {after_clip,magnitude};
         });
     }
     auto const totals = data.value();
-    Real global[2]{amrex::get<0>(totals),amrex::get<1>(totals)};
-    amrex::ParallelDescriptor::ReduceRealSum(global,2);
-    report.outlet_area = global[1];
+    return {amrex::get<0>(totals),amrex::get<1>(totals)};
+}
+
+using FaceSumDigit = amrex::Long;
+constexpr int face_sum_digits = 4;
+using FaceSumParts = amrex::GpuArray<FaceSumDigit,face_sum_digits>;
+
+// Use common binary units so that every local digit and its MPI sum
+// are exact integers. Four 26-bit chunks give the small signed imbalance
+// room for cancellation before conversion to Real.
+struct BoundarySumScale {
+    int exponent;
+    int digit_bits;
+
+    AMREX_GPU_HOST_DEVICE
+    FaceSumParts partition(Real value) const noexcept
+    {
+        Real fraction = std::ldexp(value,-exponent);
+        FaceSumParts bin{};
+        for (int i = 0; i < face_sum_digits; ++i) {
+            fraction = std::ldexp(fraction,digit_bits);
+            bin[i] = static_cast<FaceSumDigit>(fraction);
+            fraction -= static_cast<Real>(bin[i]);
+        }
+        return bin;
+    }
+
+    Real combine(FaceSumParts digits) const noexcept
+    {
+        FaceSumDigit const radix = FaceSumDigit(1) << digit_bits;
+        for (int i = face_sum_digits-1; i > 0; --i) {
+            digits[i-1] += digits[i]/radix;
+            digits[i] %= radix;
+        }
+        // Determine the sign before borrowing, then give all digits that
+        // sign so conversion cannot subtract nearly equal floating values.
+        Real sign = 1;
+        for (auto digit : digits) {
+            if (digit != 0) {
+                if (digit < 0) sign = -1;
+                break;
+            }
+        }
+        if (sign < 0) {
+            for (auto& digit : digits) digit = -digit;
+        }
+        for (int i = face_sum_digits-1; i > 0; --i) {
+            if (digits[i] < 0) {
+                digits[i] += radix;
+                --digits[i-1];
+            }
+        }
+        Real sum = 0;
+        for (int i = face_sum_digits-1; i >= 0; --i) {
+            sum = std::ldexp(sum,-digit_bits)+static_cast<Real>(digits[i]);
+        }
+        return std::ldexp(sign*sum,exponent-digit_bits);
+    }
+};
+
+bool precise_outlet_totals(amrex::MultiFab const& predictor, amrex::MultiFab const& area,
+                           Faces const& target, amrex::Geometry const& geometry, int outlet_k,
+                           amrex::Array<Real,2> maxima, VWiSIncrementalAdvanceResult& report,
+                           Real& deficit)
+{
+    Real const inlet_max = local_inflow_reduction<amrex::ReduceOpMax>(target,geometry,true);
+    maxima[0] = std::max(Real(0),std::max(maxima[0],inlet_max));
+    maxima[1] = std::max(Real(0),maxima[1]);
+    amrex::ParallelDescriptor::ReduceRealMax(maxima.data(),2);
+    if (!nonnegative(maxima[0]) || !std::isfinite(maxima[1]) || !(maxima[1] > 0)) return false;
+
+    auto const& domain = geometry.Domain();
+    FaceSumDigit maximum_plane = 0;
+    for (int d = 0; d < 3; ++d) {
+        maximum_plane = std::max(maximum_plane,domain.numPts()/domain.length(d));
+    }
+    constexpr int sides_and_carry = 12; // Six physical sides and headroom for carry.
+    FaceSumDigit const digit_limit = std::numeric_limits<FaceSumDigit>::max()/sides_and_carry/maximum_plane;
+    int bits = std::min(26,std::numeric_limits<Real>::digits-1);
+    while (bits > 0 && (FaceSumDigit(1) << bits) > digit_limit) --bits;
+    if (bits == 0) return false;
+    BoundarySumScale const flux_scale{maxima[0] > 0 ? std::ilogb(maxima[0])+1 : 0,bits};
+    BoundarySumScale const area_scale{std::ilogb(maxima[1])+1,bits};
+
+    using Sum = amrex::ReduceOpSum;
+    using Digit = FaceSumDigit;
+    amrex::ReduceOps<Sum,Sum,Sum,Sum, Sum,Sum,Sum,Sum, Sum,Sum,Sum,Sum> reduce;
+    amrex::ReduceData<Digit,Digit,Digit,Digit, Digit,Digit,Digit,Digit, Digit,Digit,Digit,Digit> data(reduce);
+    using Tuple = decltype(data)::Type;
+    // Accumulate inflow and the signed deficit in the same binary units.
+    // The second group receives actual incoming flux and negative outgoing
+    // flux, avoiding the subtraction of two rounded totals near balance.
+    visit_prescribed_faces(target,geometry,true,[&](amrex::Box const& plane,
+                            amrex::Array4<Real const> const& f, Real inward) {
+        reduce.eval(plane,data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+            auto const x = flux_scale.partition(inward*f(i,j,k));
+            return {x[0],x[1],x[2],x[3], x[0],x[1],x[2],x[3], 0,0,0,0};
+        });
+    });
+    for (amrex::MFIter mfi(predictor,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto plane = mfi.tilebox();
+        if (outlet_k < plane.smallEnd(2) || outlet_k > plane.bigEnd(2)) continue;
+        plane.setRange(2,outlet_k,1);
+        auto const f = predictor.const_array(mfi);
+        auto const a = area.const_array(mfi);
+        reduce.eval(plane,data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+            auto const s = vwis_outlet_cell_area(a,i,j,k);
+            auto const x = flux_scale.partition(-f(i,j,k));
+            auto const w = area_scale.partition(std::sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2]));
+            return {0,0,0,0, x[0],x[1],x[2],x[3], w[0],w[1],w[2],w[3]};
+        });
+    }
+    auto const sums = data.value();
+    using amrex::get;
+    FaceSumDigit global[3*face_sum_digits]{
+        get<0>(sums),get<1>(sums),get<2>(sums),get<3>(sums),
+        get<4>(sums),get<5>(sums),get<6>(sums),get<7>(sums),
+        get<8>(sums),get<9>(sums),get<10>(sums),get<11>(sums)};
+    amrex::ParallelDescriptor::ReduceLongSum(global,3*face_sum_digits);
+    report.inlet_flux = flux_scale.combine({global[0],global[1],global[2],global[3]});
+    deficit = flux_scale.combine({global[4],global[5],global[6],global[7]});
+    report.outlet_area = area_scale.combine({global[8],global[9],global[10],global[11]});
+    return true;
+}
+
+bool repair_vwis_outlet(amrex::MultiFab& predictor, amrex::MultiFab const& velocity,
+                       amrex::MultiFab const& area, Faces const& target, amrex::Geometry const& geometry,
+                       bool extrapolate, bool reproducible, VWiSIncrementalAdvanceResult& report,
+                       amrex::MultiFab* raw, amrex::MultiFab* clipped)
+{
+    int const outlet_k = geometry.Domain().bigEnd(2)+1;
+    Real deficit = 0;
+    if (reproducible) {
+        auto const maxima = clip_vwis_outlet<amrex::ReduceOpMax>(predictor,velocity,area,outlet_k,
+                                                                extrapolate,raw,clipped);
+        if (!precise_outlet_totals(predictor,area,target,geometry,outlet_k,maxima,report,deficit)) return false;
+    } else {
+        auto global = clip_vwis_outlet<amrex::ReduceOpSum>(predictor,velocity,area,outlet_k,
+                                                          extrapolate,raw,clipped);
+        amrex::ParallelDescriptor::ReduceRealSum(global.data(),2);
+        report.outlet_area = global[1];
+        deficit = report.inlet_flux-global[0];
+    }
     if (!std::isfinite(report.outlet_area) || !(report.outlet_area > 0)) return false;
-    Real const correction = (report.inlet_flux-global[0])/report.outlet_area;
+    Real const correction = deficit/report.outlet_area;
     report.outlet_velocity_correction = correction;
     if (!std::isfinite(correction)) return false;
     // BcsUtility::FormBcs(ti,1) applies one Cartesian normal speed
@@ -648,6 +962,15 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     auto const& cells = state.velocity.boxArray();
     auto const& dm = state.velocity.DistributionMap();
     Real const dt = options.dt;
+    bool const bdf2 = options.vwis_time_scheme == VWiSTimeScheme::BDF2;
+    bool const use_bdf2 = bdf2 && state.step > 0;
+    bool const newton = options.nonlinear_solver == GeneralNonlinearSolver::NewtonGMRES;
+    validate_vwis_history(state,options,history,bdf2);
+    VWiSIncrementalAdvanceResult report;
+    report.time_coefficient = use_bdf2 ? Real(1.5) : Real(1);
+    report.pressure_time = state.time+(use_bdf2 ? dt : 0.5*dt);
+    Real const pressure_impulse = dt/report.time_coefficient;
+    Real const new_rate_impulse = use_bdf2 ? pressure_impulse : 0.5*dt;
     bool const outlet = !geometry.isPeriodic(2) && velocity_boundary.type[5] == Boundary::Outflow;
     bool inlet = false;
     for (int d = 0; d < 3; ++d) {
@@ -667,8 +990,6 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         copy(inlet_reference,previous);
         inlet_reference.FillBoundary(geometry.periodicity());
     }
-    VWiSIncrementalAdvanceResult report;
-    report.pressure_time = state.time+0.5*dt;
     Faces old, base, trial, next, rate, target, scratch;
     FaceView coefficients{};
     for (int d = 0; d < 3; ++d) {
@@ -689,6 +1010,15 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
             report.status = GeneralAdvanceResult::Status::InvalidInitialState;
             return report;
         }
+        if (use_bdf2) {
+            auto const& previous = history.previous_flux[d];
+            copy(scratch[d],previous);
+            scratch[d].OverrideSync(geometry.periodicity());
+            amrex::MultiFab::Subtract(scratch[d],previous,0,0,1,0);
+            if (scratch[d].norm0(0) != 0) {
+                throw std::invalid_argument("VWiS BDF2 face history must be synchronized");
+            }
+        }
         if (source[d]) {
             copy(scratch[d],*source[d]);
             scratch[d].OverrideSync(geometry.periodicity());
@@ -707,14 +1037,25 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         return report;
     }
 
+    if (use_bdf2) {
+        negative_net(history.previous_flux,1,rhs,&grid.cell_volume);
+        if (!finite(rhs) || rhs.norm0(0) > options.divergence_tolerance) {
+            throw std::invalid_argument("VWiS BDF2 face history must be divergence free");
+        }
+    }
+    diagnose_cfl(old,grid,report);
+
     GeneralMomentumWorkspace work;
-    auto const momentum = [&](Faces const& flux, VWiSMomentumBoundaryData const& boundary) {
+    auto const momentum = [&](Faces const& flux, Faces& flux_rate, VWiSMomentumBoundaryData const& boundary) {
         compute_general_momentum(read(flux),grid.face_area,coefficients,grid.cell_volume,
-            geometry,velocity_boundary,options.viscosity,velocity,write(target),write(rate),&work,
+            geometry,velocity_boundary,options.viscosity,velocity,write(target),write(flux_rate),&work,
             grid.vwis_face_metrics,&boundary);
     };
-    momentum(old, {inlet_reference.isDefined() ? &inlet_reference : nullptr,
-                   state.step == 0 && history.zero_padded_restart});
+    VWiSMomentumBoundaryData const old_boundary{
+        inlet_reference.isDefined() ? &inlet_reference : nullptr,
+        state.step == 0 && history.zero_padded_restart,
+        state.step == 0 && history.zero_padded_outlet_corners};
+    momentum(old,rate,old_boundary);
     report.max_boundary_flux_error = boundary_error(old,target,geometry,velocity_boundary);
     if (report.max_boundary_flux_error > options.absolute_tolerance) {
         report.status = GeneralAdvanceResult::Status::InvalidInitialState;
@@ -729,8 +1070,18 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     VWiSIncrementalDiagnostics snapshots;
     copy(old_pressure,state.pressure);
     old_pressure.FillBoundary(geometry.periodicity());
+    // CN starts at F^n. BDF2 starts at F^n+(F^n-F^(n-1))/3, preserving
+    // a bitwise steady endpoint before applying pressure and source.
+    if (use_bdf2) {
+        for (int d = 0; d < 3; ++d) {
+            copy(next[d],old[d]);
+            amrex::MultiFab::Subtract(next[d],history.previous_flux[d],0,0,1,0);
+            next[d].mult(Real(1)/3,0,1,0);
+            amrex::MultiFab::Add(next[d],old[d],0,0,1,0);
+        }
+    }
     correct_general_pressure_flux(old_pressure,coefficients,geometry,pressure_boundary,
-        read(old),dt,write(base));
+        use_bdf2 ? read(next) : read(old),pressure_impulse,write(base));
     if (diagnostics) {
         for (int d = 0; d < 3; ++d) {
             snapshots.old_momentum_rate[d].define(rate[d].boxArray(),dm,1,0);
@@ -748,62 +1099,99 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     for (int d = 0; d < 3; ++d) {
         copy(trial[d],old[d]);
         old_scale = std::max(old_scale,old[d].norm0(0));
-        amrex::MultiFab::Saxpy(base[d],0.5*dt,rate[d],0,0,1,0);
-        if (source[d]) amrex::MultiFab::Saxpy(base[d],dt,*source[d],0,0,1,0);
+        if (!use_bdf2) amrex::MultiFab::Saxpy(base[d],0.5*dt,rate[d],0,0,1,0);
+        if (source[d]) amrex::MultiFab::Saxpy(base[d],pressure_impulse,*source[d],0,0,1,0);
         hold_predictor_boundary(base[d],target[d],old[d],d,geometry,velocity_boundary);
+        if (newton) hold_predictor_boundary(trial[d],target[d],old[d],d,geometry,velocity_boundary);
     }
 
-    // Solve F* = F^n + dt((R^n+R*)/2 - G(P^n) + source). Convergence
-    // measures the equation defect at trial, whose velocity is already
-    // available for the outlet extrapolation.
-    momentum(trial,predictor_boundary);
-    bool predictor_converged = false;
-    for (int iteration = 1; iteration <= options.max_iterations; ++iteration) {
-        report.iterations = iteration;
-        if (iteration > 1) momentum(trial,predictor_boundary);
-        Real scale = old_scale;
+    // Hold all exterior normal faces at their prescribed or incoming
+    // values. The high-K clip and mass repair are applied after the root.
+    auto const evaluate_momentum = [&](Faces const& x, Faces& r) {
+        if (!newton) {
+            momentum(x,r,predictor_boundary);
+            return true;
+        }
+        try {
+            momentum(x,r,predictor_boundary);
+            return true;
+        } catch (std::runtime_error const&) {
+            // Geometry and the old endpoint have already been evaluated.
+            // A nonfinite trial momentum may be rejected by globalization.
+            return false;
+        }
+    };
+    nonlinear::FaceOperator const map = [&](Faces const& x, Faces& mapped) {
+        if (!evaluate_momentum(x,rate)) return false;
         for (int d = 0; d < 3; ++d) {
-            copy(next[d],base[d]);
-            amrex::MultiFab::Saxpy(next[d],0.5*dt,rate[d],0,0,1,0);
-            hold_predictor_boundary(next[d],target[d],old[d],d,geometry,velocity_boundary);
-            if (!next[d].is_finite(0,1,0)) return report;
-            scale = std::max(scale,next[d].norm0(0));
+            copy(mapped[d],base[d]);
+            amrex::MultiFab::Saxpy(mapped[d],new_rate_impulse,rate[d],0,0,1,0);
+            hold_predictor_boundary(mapped[d],target[d],old[d],d,geometry,velocity_boundary);
         }
-        report.momentum_defect = face_difference(next,trial,scratch);
-        report.fixed_point_error = report.momentum_defect;
-        if (report.momentum_defect <= options.absolute_tolerance+options.relative_tolerance*scale) {
-            predictor_converged = true;
-            break;
+        return nonlinear::finite(mapped);
+    };
+    nonlinear::FaceSpace const face_space(old,geometry.periodicity());
+    if (newton) {
+        auto sample = nonlinear::make_faces(old);
+        auto plus = nonlinear::make_faces(old);
+        for (auto& f : scratch) f.setVal(0);
+        Real const reference_flux = std::max(face_space.norm(old),face_space.norm(base));
+        nonlinear::FaceOperator const free_momentum = [&](Faces const& x, Faces& r) {
+            if (!evaluate_momentum(x,r)) return false;
+            for (int d = 0; d < 3; ++d) {
+                hold_predictor_boundary(r[d],scratch[d],scratch[d],d,geometry,velocity_boundary);
+            }
+            return true;
+        };
+        nonlinear::FaceOperator const residual = [&](Faces const& x, Faces& r) {
+            if (!map(x,next)) return false;
+            nonlinear::assign(r,x);
+            nonlinear::axpy(r,-1,next);
+            return nonlinear::finite(r);
+        };
+        nonlinear::FaceOperator const jacobian = [&](Faces const& direction, Faces& r) {
+            Real const direction_norm = face_space.norm(direction);
+            if (direction_norm == 0) {
+                for (auto& f : r) f.setVal(0);
+                return true;
+            }
+            Real const perturbation = (reference_flux > 0 ? reference_flux : Real(1))/direction_norm;
+            return nonlinear::centered_jacobian(trial,direction,perturbation,new_rate_impulse,
+                                               free_momentum,sample,plus,r);
+        };
+        if (!nonlinear::newton_gmres(trial,face_space,residual,jacobian,old_scale,options,report)) {
+            return report;
         }
-        std::swap(trial,next);
+    } else if (!solve_vwis_picard(trial,next,scratch,face_space,map,old_scale,options,report)) {
+        return report;
     }
-    if (!predictor_converged) return report;
 
-    report.inlet_flux = prescribed_inflow(target,geometry,outlet);
+    if (!outlet || !newton) report.inlet_flux = prescribed_inflow(target,geometry,outlet);
     if (outlet) {
         if (diagnostics) {
             snapshots.outlet_flux_raw.define(trial[2].boxArray(),dm,1,0);
             snapshots.outlet_flux_clipped.define(trial[2].boxArray(),dm,1,0);
         }
-        int const high_k = geometry.Domain().bigEnd(2)+1;
-        if (!repair_vwis_outlet(trial[2],velocity,*grid.face_area[2],high_k,state.step != 0,report,
+        if (!repair_vwis_outlet(trial[2],velocity,*grid.face_area[2],target,geometry,
+                               state.step != 0,newton,report,
                                diagnostics ? &snapshots.outlet_flux_raw : nullptr,
                                diagnostics ? &snapshots.outlet_flux_clipped : nullptr)) return report;
     }
 
-    negative_net(trial,dt,rhs,nullptr);
+    negative_net(trial,pressure_impulse,rhs,nullptr);
     if (!finite(rhs)) return report;
-    // The native solver removes the roundoff constant in its integrated RHS.
-    // First check mass compatibility in units of the net flux divided by dt.
+    // Check mass compatibility in units of net flux divided by the
+    // projection impulse, then project the roundoff constant from the RHS.
+    // Native PoissonSolver::RemoveNullspace operates on the solution.
     Real const rhs_sum = rhs.sum(0);
-    Real const balance_scale = rhs.norm1(0)+std::abs(report.inlet_flux)/dt;
+    Real const balance_scale = rhs.norm1(0)+std::abs(report.inlet_flux)/pressure_impulse;
     if (std::abs(rhs_sum) > 64*std::numeric_limits<Real>::epsilon()*balance_scale) {
         report.status = GeneralAdvanceResult::Status::PressureFailure;
         report.pressure.status = GeneralPressureSolveResult::Status::Incompatible;
         report.pressure.integrated_compatibility_defect = rhs_sum;
         return report;
     }
-    rhs.plus(-rhs_sum/geometry.Domain().numPts(),0,1,0);
+    rhs.plus(-rhs_sum/static_cast<Real>(geometry.Domain().numPts()),0,1,0);
 
     ++report.pressure_solves;
     report.pressure = solve_general_pressure(rhs,grid.cell_volume,coefficients,geometry,
@@ -818,7 +1206,7 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     }
 
     phi.FillBoundary(geometry.periodicity());
-    correct_general_pressure_flux(phi,coefficients,geometry,pressure_boundary,read(trial),dt,write(next));
+    correct_general_pressure_flux(phi,coefficients,geometry,pressure_boundary,read(trial),pressure_impulse,write(next));
     amrex::MultiFab::Add(old_pressure,phi,0,0,1,0);
     negative_net(next,1,rhs,&grid.cell_volume);
     report.max_divergence = rhs.norm0(0);
@@ -834,6 +1222,12 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     for (int d = 0; d < 3; ++d) copy(*state.flux[d],next[d]);
     copy(state.velocity,velocity,2);
     copy(state.pressure,old_pressure);
+    if (bdf2) {
+        history.previous_flux = std::move(old);
+        history.previous_step = state.step;
+        history.previous_time = state.time;
+        history.previous_dt = dt;
+    }
     state.time += dt;
     ++state.step;
     state.pressure_time = report.pressure_time;

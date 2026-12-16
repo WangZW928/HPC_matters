@@ -70,7 +70,7 @@ template<class Values>
 void write_array(std::ostream& out, Values const& values)
 {
     out << '[';
-    for (std::size_t d = 0; d < values.size(); ++d) {
+    for (decltype(values.size()) d = 0; d < values.size(); ++d) {
         if (d) out << ',';
         out << values[d];
     }
@@ -210,10 +210,11 @@ StepDiagnostics ChannelDiagnostics::measure(GeneralAdvanceState const& state, Me
 }
 
 void write_step(std::ostream& out, GeneralAdvanceState const& state,
-                StepDiagnostics const& values, GeneralAdvanceResult const& solver,
+                StepDiagnostics const& values, GeneralTimeMethod time_method, GeneralAdvanceResult const* update,
                 VWiSIncrementalAdvanceResult const* incremental, Real dt, Real step_seconds,
                 DiscreteWork const* work)
 {
+    auto const& solver = update ? *update : GeneralAdvanceResult{};
     Real const q_in = values.section_flux.front();
     Real const q_out = values.section_flux.back();
     Real section_error = 0;
@@ -232,7 +233,7 @@ void write_step(std::ostream& out, GeneralAdvanceState const& state,
         << ",\"pressure_time\":";
     if (state.step == 0) out << "null";
     else out << state.pressure_time;
-    out << ",\"pressure_status\":" << (state.step == 0 ? "null" : "\"converged\"")
+    out << ",\"pressure_status\":" << (update ? "\"converged\"" : "null")
         << ",\"divergence\":" << values.divergence
         << ",\"boundary_flux_error\":" << values.boundary_flux_error
         << ",\"wall_trace_linf\":" << values.wall_trace_linf
@@ -269,8 +270,9 @@ void write_step(std::ostream& out, GeneralAdvanceState const& state,
     out << ',';
     write_array(out, values.wall[1].shear_force);
     out << ']';
-    if (incremental && state.step > 0) {
-        Real const residual = incremental->momentum_defect/dt;
+    if (update) write_time_diagnostics(out, time_method, solver);
+    if (incremental) {
+        Real const residual = incremental->time_coefficient*incremental->momentum_defect/dt;
         if (!std::isfinite(incremental->outlet_area) ||
             !std::isfinite(incremental->outlet_velocity_correction) || !std::isfinite(residual)) {
             throw std::runtime_error("non-finite incremental channel report scalar");

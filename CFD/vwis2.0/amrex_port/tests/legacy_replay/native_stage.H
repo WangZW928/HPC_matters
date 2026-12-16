@@ -2,6 +2,7 @@
 #define AVWIS_REPLAY_NATIVE_STAGE_H_
 
 #include <petscdm.h>
+#include <petscsnes.h>
 #include <petscvec.h>
 
 // Each call writes the existing global vector with the restart layout.
@@ -35,6 +36,21 @@ inline void replay_write_local_stage(const char* field, PetscInt ti, DM dm, Vec 
     check(DMLocalToGlobalEnd(dm, local, INSERT_VALUES, snapshot));
     replay_write_stage(field, ti, snapshot);
     check(VecDestroy(&snapshot));
+}
+
+// PETSc retains the residual vector evaluated at the accepted SNES iterate.
+inline void replay_observe_snes_function(SNES snes, PetscInt ti)
+{
+    MPI_Comm const comm = PetscObjectComm(reinterpret_cast<PetscObject>(snes));
+    auto const check = [comm](PetscErrorCode error) { CHKERRABORT(comm, error); };
+    Vec function;
+    PetscInt linear_iterations, evaluations;
+    check(SNESGetFunction(snes, &function, nullptr, nullptr));
+    check(SNESGetLinearSolveIterations(snes, &linear_iterations));
+    check(SNESGetNumberFunctionEvals(snes, &evaluations));
+    replay_write_stage("snes-function", ti, function);
+    check(PetscPrintf(comm, "REPLAY_SNES_WORK ti=%d linear_iterations=%d nonlinear_evaluations=%d\n",
+                      static_cast<int>(ti), static_cast<int>(linear_iterations), static_cast<int>(evaluations)));
 }
 
 #endif
