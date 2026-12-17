@@ -5,7 +5,10 @@ import math
 import numpy as np
 
 from vwis_time_restart_audit import field_l2_difference
-from vwis_time_series_audit import LES_STATISTICS, LES_WORK_RTOL, check_les_step, les_configuration, require
+from vwis_time_series_audit import (
+    LES_STATISTICS, LES_WORK_RTOL, check_les_step, les_configuration, les_treatment_metadata,
+    requested_les_treatments, require,
+)
 
 
 LES_DEFAULTS = {"filter": "full", "average": "local", "cs2": .01, "max_cs2": .5, "epsilon": 1e-7}
@@ -14,12 +17,15 @@ WORK_STATISTICS = ("discrete_work", "interior_work", "boundary_work", "outlet_wo
 
 def restart_les_configuration(args):
     model = getattr(args, "les_model", "none")
+    treatments = requested_les_treatments(args)
+    metadata = les_treatment_metadata(model, **treatments)
     values = {key: getattr(args, f"les_{key}", None) for key in LES_DEFAULTS}
     if model == "none":
         require(all(value is None for value in values.values()), "LES parameters require an enabled --les-model")
         return None
-    options = {**LES_DEFAULTS, **{key: value for key, value in values.items() if value is not None}, "model": model}
-    return les_configuration({"les": options}, model)
+    options = {**LES_DEFAULTS, **{key: value for key, value in values.items() if value is not None},
+               "model": model, **metadata}
+    return les_configuration({"les": options}, model, **treatments)
 
 
 def les_field_sizes(shape, configuration):

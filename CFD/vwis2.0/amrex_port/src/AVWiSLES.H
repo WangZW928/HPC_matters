@@ -3,9 +3,15 @@
 
 #include "AVWiSGeneralVelocityBoundary.H"
 
+#include <AMReX_GpuContainers.H>
+#include <stdexcept>
+#include <vector>
+
 enum class LESModel { None, Smagorinsky, Dynamic };
 enum class LESFilter { Full, IK };
 enum class LESAverage { Local, I, J, K, IK };
+enum class LESTimeTreatment { Frozen, Implicit };
+enum class LESWallTreatment { None, MixingLength };
 
 struct LESOptions {
     LESModel model = LESModel::None;
@@ -15,6 +21,8 @@ struct LESOptions {
     amrex::Real cs2 = 0.01;
     amrex::Real max_cs2 = 0.5;
     amrex::Real epsilon = 1.e-7;
+    LESTimeTreatment time_treatment = LESTimeTreatment::Frozen;
+    LESWallTreatment wall_treatment = LESWallTreatment::None;
 };
 
 void validate_les_options(LESOptions const& options, amrex::Geometry const* geometry = nullptr);
@@ -37,18 +45,31 @@ struct LESDiagnostics {
     amrex::MultiFab lm, mm; // raw Germano contractions for the dynamic model
 };
 
-// One workspace owns one time step's frozen coefficients and old-state diagnostics.
+// Raised collectively for a nonfinite trial closure so that the solver
+// can reject a trial without catching input errors or allocation failures.
+struct NonfiniteLESTrial : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// One workspace owns the old-endpoint diagnostics and reusable trial fields.
 struct LESWorkspace {
-    explicit LESWorkspace(LESOptions config) : options(config) {}
+    explicit LESWorkspace(LESOptions config, amrex::MultiFab const* distance = nullptr)
+        : options(config), wall_distance(distance) {}
     // Drop old-state fields once their work audit has been computed.
-    // Trials continue to use the frozen eddy viscosity.
+    // Frozen trials still need the old-endpoint eddy viscosity.
     void release_snapshot();
 
     LESOptions const options;
+    amrex::MultiFab const* const wall_distance;
     bool native_type4_outlet = false;
     bool frozen = false;
     LESStatistics statistics;
     LESDiagnostics diagnostics;
+    struct TrialFields {
+        amrex::MultiFab strain, filter, cs2, lm, mm, eddy_viscosity;
+        amrex::Gpu::DeviceVector<amrex::Real> section_totals;
+        std::vector<amrex::Real> host_totals;
+    } trial;
 };
 
 // Freeze from valid, reconstructed Cartesian velocity and one fresh layer of
@@ -57,6 +78,17 @@ struct LESWorkspace {
 // the model width and gradient scale. Physical volume supplies the integral
 // of modeled dissipation and the gradient scale for a general metric.
 void freeze_les_model(
+    amrex::MultiFab const& velocity,
+    amrex::Array<amrex::MultiFab const*,3> const& face_area,
+    amrex::MultiFab const& physical_volume,
+    amrex::Geometry const& geometry,
+    amrex::MultiFab const* native_jacobian_volume,
+    LESWorkspace& workspace);
+
+// Update an initialized implicit workspace on the same layout and immutable
+// geometry using freshly reconstructed trial velocity and boundary halos.
+// Writes trial scratch and leaves old-state diagnostics intact.
+void update_les_trial(
     amrex::MultiFab const& velocity,
     amrex::Array<amrex::MultiFab const*,3> const& face_area,
     amrex::MultiFab const& physical_volume,

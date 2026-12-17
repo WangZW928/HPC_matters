@@ -34,9 +34,10 @@ private:
 };
 
 // F(x) = x - base - impulse*R(x) with fixed face values, frozen metrics and
-// inlet ghosts. R is quadratic along a homogeneous face direction. The
-// centered difference therefore needs no asymptotically small perturbation.
-// The caller supplies scratch for two momentum evaluations / one sample.
+// inlet ghosts. Frozen R is quadratic along a homogeneous face direction,
+// allowing an exact central difference with a macroscopic perturbation.
+// An implicit SGS closure requires a local finite difference. The caller
+// supplies scratch for two momentum evaluations and one sample.
 bool centered_jacobian(Faces const& x, Faces const& direction, Real perturbation,
                        Real impulse, FaceOperator const& momentum,
                        Faces& sample, Faces& plus, Faces& out);

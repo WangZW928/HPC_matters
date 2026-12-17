@@ -99,6 +99,16 @@ LESOptions read_general_les_options(amrex::ParmParse const& input)
     input.query("les_cs2", options.cs2);
     input.query("les_max_cs2", options.max_cs2);
     input.query("les_epsilon", options.epsilon);
+    std::string time = "frozen", wall = "none";
+    bool const has_time = input.query("les_time", time);
+    bool const has_wall = input.query("les_wall", wall);
+    if (time == "implicit") options.time_treatment = LESTimeTreatment::Implicit;
+    else if (time != "frozen") throw std::invalid_argument("les_time must be frozen or implicit");
+    if (wall == "mixing_length") options.wall_treatment = LESWallTreatment::MixingLength;
+    else if (wall != "none") throw std::invalid_argument("les_wall must be none or mixing_length");
+    if (options.model == LESModel::None && (has_time || has_wall)) {
+        throw std::invalid_argument("les_time and les_wall require an LES model");
+    }
     validate_les_options(options);
     return options;
 }
@@ -134,6 +144,30 @@ char const* les_average_name(LESAverage average)
     throw std::invalid_argument("unknown LES average");
 }
 
+char const* les_time_name(LESTimeTreatment treatment)
+{
+    switch (treatment) {
+    case LESTimeTreatment::Frozen: return "frozen";
+    case LESTimeTreatment::Implicit: return "implicit";
+    }
+    throw std::invalid_argument("unknown LES time treatment");
+}
+
+char const* les_wall_name(LESWallTreatment treatment)
+{
+    switch (treatment) {
+    case LESWallTreatment::None: return "none";
+    case LESWallTreatment::MixingLength: return "mixing_length";
+    }
+    throw std::invalid_argument("unknown LES wall treatment");
+}
+
+bool has_opt_in_les_treatment(LESOptions const& options)
+{
+    return options.time_treatment != LESTimeTreatment::Frozen ||
+           options.wall_treatment != LESWallTreatment::None;
+}
+
 void write_les_options(std::ostream& out, LESOptions const& options)
 {
     if (options.model == LESModel::None) return;
@@ -141,7 +175,12 @@ void write_les_options(std::ostream& out, LESOptions const& options)
         << "\",\"filter\":\"" << les_filter_name(options.filter)
         << "\",\"average\":\"" << les_average_name(options.average) << '"'
         << ",\"cs2\":" << options.cs2 << ",\"max_cs2\":" << options.max_cs2
-        << ",\"epsilon\":" << options.epsilon << '}';
+        << ",\"epsilon\":" << options.epsilon;
+    if (has_opt_in_les_treatment(options)) {
+        out << ",\"time_treatment\":\"" << les_time_name(options.time_treatment)
+            << "\",\"wall_treatment\":\"" << les_wall_name(options.wall_treatment) << '"';
+    }
+    out << '}';
 }
 
 void write_les_statistics(std::ostream& out, GeneralLESStep const& les)

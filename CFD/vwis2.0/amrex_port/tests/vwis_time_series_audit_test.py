@@ -96,6 +96,26 @@ class TimeSeriesAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "CN discrete work"):
             check_header({**report, "audit_discrete_work": True}, self.args, self.inputs, "example")
 
+    def test_les_treatments_match_exactly(self):
+        self.args.les_time = "frozen"
+        with self.assertRaisesRegex(RuntimeError, "require an enabled --les-model"):
+            check_header(self.report, self.args, self.inputs, "example")
+        self.args.les_model = "smagorinsky"
+        legacy = dict(model="smagorinsky", filter="full", average="local", cs2=.01, max_cs2=.5, epsilon=1e-7)
+        self.assertEqual(check_header({**self.report, "les": legacy}, self.args, self.inputs, "example"), legacy)
+        for time, wall in (("implicit", "none"), ("frozen", "mixing_length"), ("implicit", "mixing_length")):
+            self.args.les_time, self.args.les_wall = time, wall
+            active = {**legacy, "time_treatment": time, "wall_treatment": wall}
+            self.assertEqual(check_header({**self.report, "les": active}, self.args, self.inputs, "example"),
+                             active)
+            for wrong in (legacy, {**legacy, "time_treatment": time}, {**active, "wall_treatment": "bad"}):
+                with self.subTest(time=time, wall=wall, wrong=wrong):
+                    with self.assertRaisesRegex(RuntimeError, "mismatched metadata"):
+                        check_header({**self.report, "les": wrong}, self.args, self.inputs, "example")
+        self.args.les_time, self.args.les_wall = "frozen", "none"
+        with self.assertRaisesRegex(RuntimeError, "unexpected or mismatched metadata"):
+            check_header({**self.report, "les": active}, self.args, self.inputs, "example")
+
     def test_les_old_clock_and_work(self):
         configuration = dict(model="dynamic", cs2=.01, max_cs2=.5)
         les = dict(time=0, cs2_min=0, cs2_max=.1, eddy_viscosity_min=0, eddy_viscosity_max=.02,

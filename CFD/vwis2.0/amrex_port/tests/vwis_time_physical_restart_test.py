@@ -12,10 +12,10 @@ import numpy as np
 
 from vwis_les_restart import les_field_sizes, restart_les_configuration
 from vwis_time_physical_restart import (
-    Launch, OPTIONS, check_report, compare_reports, field_sizes, reuse_continuous, save,
+    Launch, OPTIONS, check_les_checkpoint, check_report, compare_reports, field_sizes, reuse_continuous, save,
 )
 from vwis_time_restart_audit import CHANNEL_RESTART_FIELDS
-from vwis_time_series_audit import checksum
+from vwis_time_series_audit import checksum, les_runtime_controls
 
 
 def step(n):
@@ -229,7 +229,8 @@ class PhysicalRestartTest(unittest.TestCase):
             compare_reports(report, resumed, 0, False, "dynamic")
 
     def test_les_controls_and_seed_in_reuse_contract(self):
-        config = restart_les_configuration(Namespace(les_model="dynamic", les_filter="ik", les_average="i"))
+        config = restart_les_configuration(Namespace(les_model="dynamic", les_filter="ik", les_average="i",
+                                                     les_time="implicit", les_wall="mixing_length"))
         self.assertEqual((config["filter"], config["average"], config["cs2"]), ("ik", "i", .01))
         for args in (Namespace(les_model="smagorinsky", les_filter="ik"),
                      Namespace(les_model="dynamic", les_cs2=.02),
@@ -247,9 +248,33 @@ class PhysicalRestartTest(unittest.TestCase):
             self.assertTrue(reuse_continuous(path, launch, contract)["reused"])
             for new_contract in ({**contract, "initial_faces_sha256": "different"},
                                  {**contract, "les": {**config, "average": "local"}},
+                                 {**contract, "les": {**config, "time_treatment": "frozen"}},
+                                 {**contract, "les": {**config, "wall_treatment": "none"}},
                                  {"grid_sha256": "grid", "initial_faces_sha256": "curl"}):
                 with self.subTest(contract=new_contract), self.assertRaisesRegex(RuntimeError, "provenance"):
                     reuse_continuous(path, launch, new_contract)
+
+    def test_treatments_in_launch_and_checkpoint(self):
+        active = restart_les_configuration(Namespace(les_model="smagorinsky", les_wall="mixing_length"))
+        flags = les_runtime_controls(active)
+        self.assertIn("les_time=frozen", flags)
+        self.assertIn("les_wall=mixing_length", flags)
+        legacy = restart_les_configuration(Namespace(les_model="smagorinsky", les_time="frozen", les_wall="none"))
+        self.assertEqual(les_runtime_controls(legacy), [flag for flag in flags
+                                                        if not flag.startswith(("les_time=", "les_wall="))])
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            header = folder / "Header"
+            header.write_text("avwis-general-checkpoint-v3\nvwis_bdf2 1 1 0 0 1\nLES parameters\n")
+            check_les_checkpoint(folder, legacy)
+            with self.assertRaisesRegex(RuntimeError, "missing LES treatment checkpoint contract"):
+                check_les_checkpoint(folder, active)
+            header.write_text("avwis-general-checkpoint-v4\nvwis_bdf2 1 1 0 0 1\nLES parameters\nfrozen mixing_length\n")
+            check_les_checkpoint(folder, active)
+            with self.assertRaisesRegex(RuntimeError, "treatments do not match"):
+                check_les_checkpoint(folder, {**active, "wall_treatment": "none"})
+            with self.assertRaisesRegex(RuntimeError, "missing LES checkpoint contract"):
+                check_les_checkpoint(folder, legacy)
 
     def test_cuda_and_cpu_report_identity(self):
         header, args, fixture, cpu = self.report_fixture()

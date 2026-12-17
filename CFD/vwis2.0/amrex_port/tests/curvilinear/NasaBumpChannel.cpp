@@ -5,6 +5,7 @@
 #include "AVWiSLegacyGrid.H"
 #include "AVWiSGeneralMomentum.H"
 #include "AVWiSMetricData.H"
+#include "AVWiSLESWallDistance.H"
 
 #include <AMReX.H>
 #include <AMReX_Gpu.H>
@@ -489,6 +490,11 @@ void run(ChannelRun const& controls)
     velocity_bc.type[3] = GeneralVelocityBoundary::NoSlipWall;
     velocity_bc.type[4] = GeneralVelocityBoundary::Inlet;
     velocity_bc.velocity[4] = &inlet;
+    std::optional<MultiFab> wall_distance;
+    if (options.les.wall_treatment == LESWallTreatment::MixingLength) {
+        wall_distance.emplace(build_les_wall_distance(metric, geometry, velocity_bc));
+        grid.wall_distance = &*wall_distance;
+    }
     GeneralPressureBoundaryData pressure_bc;
     if (!vwis_incremental) pressure_bc.type[5] = GeneralPressureBoundary::Dirichlet;
     std::string const fingerprint = legacy ? legacy->fingerprint() : identity.id();

@@ -99,6 +99,15 @@ class NativeRefinementTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "expected LES model"):
                 checked(trajectory("vwis_bdf2"))
             self.assertEqual(checked(report)["les"]["configuration"], report["les"])
+            implicit = deepcopy(report)
+            implicit["les"].update(time_treatment="implicit", wall_treatment="none")
+            with self.assertRaisesRegex(RuntimeError, "mismatched metadata"):
+                checked(implicit)
+            measures = check_report(implicit, "vwis_bdf2", 8, "cpu", 1, "normal_ldlt", model, time="implicit")
+            self.assertEqual(measures["les"]["configuration"], implicit["les"])
+            with self.assertRaisesRegex(RuntimeError, "mismatched metadata"):
+                check_report(implicit, "vwis_bdf2", 8, "cpu", 1, "normal_ldlt", model,
+                             time="implicit", wall="mixing_length")
             for mutation, reason in (
                 (lambda r: r["series"][3].pop("les"), "missing.*statistics"),
                 (lambda r: r["series"][1]["les"].update(time=.01), "incoming velocity endpoint"),
@@ -130,6 +139,14 @@ class NativeRefinementTest(unittest.TestCase):
                 refinement_steps(model, 5)
         with self.assertRaisesRegex(RuntimeError, "3 or 5 levels"):
             refinement_steps("none", 9)
+        with self.assertRaisesRegex(RuntimeError, "require an enabled --les-model"):
+            refinement_steps("none", 3, time="frozen")
+        self.assertEqual(refinement_steps("smagorinsky", 3, time="implicit"), (8, 16, 32))
+        self.assertEqual(refinement_steps("dynamic", None, time="implicit", wall="mixing_length"),
+                         (8, 16, 32, 64, 128))
+        self.assertEqual(refinement_steps("dynamic", 9, wall="mixing_length"), LES_LEVEL_STEPS)
+        with self.assertRaisesRegex(RuntimeError, "3 or 5 levels"):
+            refinement_steps("dynamic", 9, time="implicit", wall="mixing_length")
 
     def test_les_refinement_uses_the_finest_triplet_and_field_scale(self):
         fields = []

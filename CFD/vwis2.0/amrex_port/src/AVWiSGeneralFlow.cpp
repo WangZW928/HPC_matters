@@ -2,6 +2,7 @@
 #include "AVWiSGeneralCheckpoint.H"
 #include "AVWiSLegacyGrid.H"
 #include "AVWiSMetricData.H"
+#include "AVWiSLESWallDistance.H"
 
 #include <AMReX.H>
 #include <AMReX_Arena.H>
@@ -604,7 +605,12 @@ void run()
     GeneralAdvanceState state{{&flux[0], &flux[1], &flux[2]}, velocity, pressure, 0, 0};
     std::optional<VWiSFaceMetrics> native_metrics;
     if (native) native_metrics.emplace(build_vwis_face_metrics(metric));
-    GeneralAdvanceGeometry grid{geometry, volume, areas, coefficients, native_metrics ? &*native_metrics : nullptr};
+    std::optional<MultiFab> wall_distance;
+    if (options.les.wall_treatment == LESWallTreatment::MixingLength) {
+        wall_distance.emplace(build_les_wall_distance(metric, geometry, velocity_bc));
+    }
+    GeneralAdvanceGeometry grid{geometry, volume, areas, coefficients,
+        native_metrics ? &*native_metrics : nullptr, wall_distance ? &*wall_distance : nullptr};
     VWiSIncrementalHistory native_history;
     native_history.zero_padded_restart = zero_padded_restart;
     auto* history = native ? &native_history : nullptr;

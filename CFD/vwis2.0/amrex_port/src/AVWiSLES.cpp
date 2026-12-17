@@ -1,4 +1,5 @@
 #include "AVWiSLES.H"
+#include "AVWiSLESClosure.H"
 
 #include <AMReX_Gpu.H>
 #include <AMReX_GpuAtomic.H>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -133,6 +135,7 @@ void build_strain(MultiFab const& velocity, MultiFab const& jacobian,
                   Array<MultiFab const*,3> const& face_area, Geometry const& geometry, MultiFab& strain)
 {
     auto const domain = bounds(geometry);
+    const bool magnitude_only = strain.nComp() == 1;
     for (MFIter mfi(strain,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const u = velocity.const_array(mfi), v = jacobian.const_array(mfi);
         auto const s = strain.array(mfi);
@@ -144,8 +147,13 @@ void build_strain(MultiFab const& velocity, MultiFab const& jacobian,
             const bool valid = volume > 0 && Math::isfinite(volume);
             const auto cell_strain = valid ? center_strain(u,center_cofactors(area,index),volume,index,domain)
                                            : Strain{};
-            for (int n = 0; n < 6; ++n) s(i,j,k,n) = cell_strain[n];
-            s(i,j,k,magnitude_component) = valid ? strain_magnitude(cell_strain) : invalid;
+            const Real magnitude = valid ? strain_magnitude(cell_strain) : invalid;
+            if (magnitude_only) {
+                s(i,j,k) = magnitude;
+            } else {
+                for (int n = 0; n < 6; ++n) s(i,j,k,n) = cell_strain[n];
+                s(i,j,k,magnitude_component) = magnitude;
+            }
         });
     }
     if (strain.nGrow() > 0) {
@@ -299,21 +307,21 @@ Real dynamic_coefficient(Real lm, Real mm, Real epsilon, Real upper)
     return amrex::min(amrex::max((0.5*lm)/denominator,Real(0)),upper);
 }
 
-void local_coefficients(MultiFab const& filter, Geometry const& geometry, LESWorkspace& workspace)
+void local_coefficients(MultiFab const& filter, Geometry const& geometry, LESWorkspace const& workspace,
+                        MultiFab& lm_field, MultiFab& mm_field, MultiFab& coefficient)
 {
-    auto& fields = workspace.diagnostics;
     const auto domain = bounds(geometry);
     const bool type4 = workspace.native_type4_outlet;
     const bool ik = workspace.options.filter == LESFilter::IK;
     const Real epsilon = workspace.options.epsilon, upper = workspace.options.max_cs2;
-    for (auto* contraction : {&fields.lm,&fields.mm}) {
+    for (auto* contraction : {&lm_field,&mm_field}) {
         contraction->setBndry(0);
         contraction->FillBoundary(geometry.periodicity());
     }
-    for (MFIter mfi(fields.cs2,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const lm = fields.lm.const_array(mfi), mm = fields.mm.const_array(mfi);
+    for (MFIter mfi(coefficient,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const lm = lm_field.const_array(mfi), mm = mm_field.const_array(mfi);
         auto const f = filter.const_array(mfi);
-        auto const cs = fields.cs2.array(mfi);
+        auto const cs = coefficient.array(mfi);
         ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
             Real numerator = 0, denominator = 0, weights = 0;
             if (type4) {
@@ -350,9 +358,10 @@ int section_index(Index const& cell, Index const& origin, Index const& stride)
     return (cell[0]-origin[0])*stride[0]+(cell[1]-origin[1])*stride[1]+(cell[2]-origin[2])*stride[2];
 }
 
-void homogeneous_coefficients(Geometry const& geometry, LESWorkspace& workspace)
+void homogeneous_coefficients(Geometry const& geometry, LESWorkspace const& workspace,
+                              MultiFab const& lm_field, MultiFab const& mm_field, MultiFab& coefficient,
+                              Gpu::DeviceVector<Real>& totals, std::vector<Real>& host)
 {
-    auto& fields = workspace.diagnostics;
     const auto average = workspace.options.average;
     const Index collapsed{average == LESAverage::I || average == LESAverage::IK,
                           average == LESAverage::J,
@@ -373,10 +382,10 @@ void homogeneous_coefficients(Geometry const& geometry, LESWorkspace& workspace)
 
     // One contribution per section per box. Each thread reads the portion of
     // its line or plane in that box and emits its sums and count once.
-    Gpu::DeviceVector<Real> totals(3*sections,Real(0));
+    totals.assign(3*sections,Real(0));
     auto* const sums = totals.data();
-    for (MFIter mfi(fields.lm); mfi.isValid(); ++mfi) {
-        auto const lm = fields.lm.const_array(mfi), mm = fields.mm.const_array(mfi);
+    for (MFIter mfi(lm_field); mfi.isValid(); ++mfi) {
+        auto const lm = lm_field.const_array(mfi), mm = mm_field.const_array(mfi);
         const auto box = mfi.validbox();
         auto retained = box;
         Index lengths{};
@@ -405,14 +414,14 @@ void homogeneous_coefficients(Geometry const& geometry, LESWorkspace& workspace)
     // Only the retained line/plane summaries cross the device/host and MPI boundaries.
     // Ranks with no boxes still participate with all-zero contributions.
     if (ParallelDescriptor::NProcs() > 1) {
-        std::vector<Real> host(totals.size());
+        host.resize(totals.size());
         Gpu::copy(Gpu::deviceToHost,totals.begin(),totals.end(),host.begin());
         ParallelDescriptor::ReduceRealSum(host.data(),static_cast<int>(host.size()));
         Gpu::copy(Gpu::hostToDevice,host.begin(),host.end(),totals.begin());
     }
     const Real epsilon = workspace.options.epsilon, upper = workspace.options.max_cs2;
-    for (MFIter mfi(fields.cs2,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const cs = fields.cs2.array(mfi);
+    for (MFIter mfi(coefficient,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const cs = coefficient.array(mfi);
         ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
             const int section = 3*section_index(Index{i,j,k},origin,stride);
             const Real count = sums[section+2];
@@ -423,27 +432,30 @@ void homogeneous_coefficients(Geometry const& geometry, LESWorkspace& workspace)
 
 void dynamic_cs2(MultiFab const& velocity, MultiFab const& jacobian,
                  Array<MultiFab const*,3> const& face_area, Geometry const& geometry,
-                 MultiFab const& strain, LESWorkspace& workspace)
+                 MultiFab const& strain, LESWorkspace const& workspace,
+                 MultiFab& filter, MultiFab& lm, MultiFab& mm, MultiFab& coefficient,
+                 Gpu::DeviceVector<Real>& totals, std::vector<Real>& host)
 {
     const bool local = workspace.options.average == LESAverage::Local;
-    const int halos = local ? 1 : 0;
-    auto const& boxes = velocity.boxArray();
-    auto const& dm = velocity.DistributionMap();
-    auto& fields = workspace.diagnostics;
-    fields.lm.define(boxes,dm,1,halos);
-    fields.mm.define(boxes,dm,1,halos);
-
-    MultiFab filter(boxes,dm,4,1);
+    if (!filter.isDefined()) {
+        const int halos = local ? 1 : 0;
+        auto const& boxes = velocity.boxArray();
+        auto const& dm = velocity.DistributionMap();
+        lm.define(boxes,dm,1,halos);
+        mm.define(boxes,dm,1,halos);
+        filter.define(boxes,dm,4,1);
+    }
     build_filter_data(velocity,jacobian,face_area,geometry,filter);
-    build_germano(velocity,filter,strain,face_area,workspace.options.filter == LESFilter::IK,fields.lm,fields.mm);
-    if (local) local_coefficients(filter,geometry,workspace);
-    else homogeneous_coefficients(geometry,workspace);
+    build_germano(velocity,filter,strain,face_area,workspace.options.filter == LESFilter::IK,lm,mm);
+    if (local) local_coefficients(filter,geometry,workspace,lm,mm,coefficient);
+    else homogeneous_coefficients(geometry,workspace,lm,mm,coefficient,totals,host);
 }
 
 void complete_model(MultiFab const& strain, MultiFab const& jacobian, MultiFab const& physical_volume,
                     Geometry const& geometry, LESWorkspace& workspace)
 {
     auto& fields = workspace.diagnostics;
+    const bool limit_wall = workspace.options.wall_treatment == LESWallTreatment::MixingLength;
     ReduceOps<ReduceOpMin,ReduceOpMax,ReduceOpMin,ReduceOpMax,ReduceOpSum,ReduceOpMax> reduce;
     ReduceData<Real,Real,Real,Real,Real,int> data(reduce);
     using Tuple = decltype(data)::Type;
@@ -452,14 +464,18 @@ void complete_model(MultiFab const& strain, MultiFab const& jacobian, MultiFab c
         auto const v = jacobian.const_array(mfi), physical = physical_volume.const_array(mfi);
         auto const nut = fields.eddy_viscosity.array(mfi), magnitude = fields.strain_magnitude.array(mfi);
         auto const stress = fields.stress.array(mfi);
+        Field const wall = limit_wall ? workspace.wall_distance->const_array(mfi) : Field{};
         reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
             const Real coefficient = c(i,j,k);
             const Real jacobian_volume = v(i,j,k);
             const bool usable_jacobian = jacobian_volume > 0 && Math::isfinite(jacobian_volume);
             const Real delta = usable_jacobian ? std::cbrt(jacobian_volume) : 0;
             const Real abs_s = s(i,j,k,magnitude_component);
-            const Real eddy = coefficient*delta*delta*abs_s;
             const Real volume = physical(i,j,k);
+            const Real distance = limit_wall ? wall(i,j,k) : 0;
+            const bool valid_distance = distance >= 0 && Math::isfinite(distance);
+            const Real eddy = limit_wall ? wall_limited_eddy_viscosity(coefficient,jacobian_volume,abs_s,distance)
+                                         : coefficient*delta*delta*abs_s;
             const Real dissipation = volume*eddy*abs_s*abs_s;
             bool valid = usable_jacobian && volume > 0 && Math::isfinite(volume) && Math::isfinite(coefficient) &&
                          Math::isfinite(eddy) && Math::isfinite(dissipation);
@@ -470,7 +486,8 @@ void complete_model(MultiFab const& strain, MultiFab const& jacobian, MultiFab c
                 stress(i,j,k,n) = tau;
                 valid = valid && Math::isfinite(tau);
             }
-            return {coefficient,coefficient,eddy,eddy,dissipation,valid ? 0 : 1};
+            return {coefficient,coefficient,eddy,eddy,dissipation,
+                    valid_distance ? (valid ? 0 : 1) : 2};
         });
     }
     const auto result = data.value();
@@ -482,6 +499,9 @@ void complete_model(MultiFab const& strain, MultiFab const& jacobian, MultiFab c
     ParallelDescriptor::ReduceRealMin(minima,2);
     ParallelDescriptor::ReduceRealMax(maxima,2);
     ParallelDescriptor::ReduceRealSum(dissipation);
+    if (bad == 2) {
+        throw std::invalid_argument("LES wall distance must be finite and nonnegative");
+    }
     if (bad != 0 || !std::isfinite(dissipation)) {
         throw std::runtime_error("LES model is nonfinite or its cell geometry is singular");
     }
@@ -507,6 +527,18 @@ void validate_les_options(LESOptions const& options, amrex::Geometry const* geom
     switch (options.average) {
     case LESAverage::Local: case LESAverage::I: case LESAverage::J: case LESAverage::K: case LESAverage::IK: break;
     default: throw std::invalid_argument("invalid LES averaging");
+    }
+    switch (options.time_treatment) {
+    case LESTimeTreatment::Frozen: case LESTimeTreatment::Implicit: break;
+    default: throw std::invalid_argument("invalid LES time treatment");
+    }
+    switch (options.wall_treatment) {
+    case LESWallTreatment::None: case LESWallTreatment::MixingLength: break;
+    default: throw std::invalid_argument("invalid LES wall treatment");
+    }
+    if (options.model == LESModel::None &&
+        (options.time_treatment != LESTimeTreatment::Frozen || options.wall_treatment != LESWallTreatment::None)) {
+        throw std::invalid_argument("LES time and wall treatments require an enabled LES model");
     }
     if (options.model != LESModel::Dynamic &&
         (options.filter != LESFilter::Full || options.average != LESAverage::Local)) {
@@ -537,6 +569,10 @@ void LESWorkspace::release_snapshot()
     diagnostics.stress.clear();
     diagnostics.lm.clear();
     diagnostics.mm.clear();
+    if (options.time_treatment == LESTimeTreatment::Implicit && diagnostics.eddy_viscosity.isDefined()) {
+        if (trial.eddy_viscosity.isDefined()) diagnostics.eddy_viscosity.clear();
+        else trial.eddy_viscosity = std::move(diagnostics.eddy_viscosity);
+    }
     for (auto& traction : diagnostics.traction) traction.clear();
 }
 
@@ -564,6 +600,10 @@ void freeze_les_model(MultiFab const& velocity, Array<MultiFab const*,3> const& 
         !matching_volume(physical_volume) || !matching_volume(jacobian)) {
         throw std::invalid_argument("invalid LES velocity or cell volume layout");
     }
+    if (workspace.options.wall_treatment == LESWallTreatment::MixingLength &&
+        (!workspace.wall_distance || !matching_volume(*workspace.wall_distance))) {
+        throw std::invalid_argument("LES mixing length requires matching physical cell wall distances");
+    }
     for (int d = 0; d < 3; ++d) {
         auto const* area = face_area[d];
         if (!area || area->nComp() != 3 || area->nGrowVect().min() < 1 ||
@@ -579,10 +619,72 @@ void freeze_les_model(MultiFab const& velocity, Array<MultiFab const*,3> const& 
     const bool dynamic = workspace.options.model == LESModel::Dynamic;
     MultiFab strain(boxes,dm,7,dynamic ? 1 : 0);
     build_strain(velocity,jacobian,face_area,geometry,strain);
-    if (dynamic) dynamic_cs2(velocity,jacobian,face_area,geometry,strain,workspace);
-    else fields.cs2.setVal(workspace.options.cs2);
+    if (dynamic) {
+        MultiFab filter;
+        Gpu::DeviceVector<Real> totals;
+        std::vector<Real> host;
+        dynamic_cs2(velocity,jacobian,face_area,geometry,strain,workspace,filter,
+                    fields.lm,fields.mm,fields.cs2,totals,host);
+    } else {
+        fields.cs2.setVal(workspace.options.cs2);
+    }
     complete_model(strain,jacobian,physical_volume,geometry,workspace);
     workspace.frozen = true;
+}
+
+void update_les_trial(MultiFab const& velocity, Array<MultiFab const*,3> const& face_area,
+                      MultiFab const& physical_volume, Geometry const& geometry,
+                      MultiFab const* native_jacobian_volume, LESWorkspace& workspace)
+{
+    if (!workspace.frozen || workspace.options.time_treatment != LESTimeTreatment::Implicit) {
+        throw std::invalid_argument("LES trial update requires an initialized implicit workspace");
+    }
+    auto& trial = workspace.trial;
+    const bool dynamic = workspace.options.model == LESModel::Dynamic;
+    if (!trial.strain.isDefined()) {
+        auto const& boxes = velocity.boxArray();
+        auto const& dm = velocity.DistributionMap();
+        trial.strain.define(boxes,dm,dynamic ? 7 : 1,dynamic ? 1 : 0);
+        if (!trial.eddy_viscosity.isDefined()) trial.eddy_viscosity.define(boxes,dm,1,1);
+        if (dynamic) trial.cs2.define(boxes,dm,1,0);
+    }
+    auto const& jacobian = native_jacobian_volume ? *native_jacobian_volume : physical_volume;
+    build_strain(velocity,jacobian,face_area,geometry,trial.strain);
+    if (dynamic) {
+        dynamic_cs2(velocity,jacobian,face_area,geometry,trial.strain,workspace,trial.filter,
+                    trial.lm,trial.mm,trial.cs2,trial.section_totals,trial.host_totals);
+    }
+
+    const bool limit_wall = workspace.options.wall_treatment == LESWallTreatment::MixingLength;
+    const Real constant_cs2 = workspace.options.cs2;
+    ReduceOps<ReduceOpMax> reduce;
+    ReduceData<int> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (MFIter mfi(trial.strain,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const strain = trial.strain.const_array(mfi);
+        auto const volume = jacobian.const_array(mfi);
+        Field const wall = limit_wall ? workspace.wall_distance->const_array(mfi) : Field{};
+        Field const cs2 = dynamic ? trial.cs2.const_array(mfi) : Field{};
+        auto const nut = trial.eddy_viscosity.array(mfi);
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
+            const Real coefficient = dynamic ? cs2(i,j,k) : constant_cs2;
+            const Real abs_s = strain(i,j,k,dynamic ? magnitude_component : 0);
+            const Real cell_volume = volume(i,j,k);
+            Real eddy;
+            if (limit_wall) {
+                eddy = wall_limited_eddy_viscosity(coefficient,cell_volume,abs_s,wall(i,j,k));
+            } else {
+                const Real delta = std::cbrt(cell_volume);
+                eddy = coefficient*delta*delta*abs_s;
+            }
+            nut(i,j,k) = eddy;
+            return {Math::isfinite(eddy) ? 0 : 1};
+        });
+    }
+    int bad = amrex::get<0>(data.value());
+    ParallelDescriptor::ReduceIntMax(bad);
+    if (bad != 0) throw NonfiniteLESTrial("LES trial closure is nonfinite");
+    trial.eddy_viscosity.FillBoundary(geometry.periodicity());
 }
 
 void measure_les_work(amrex::MultiFab const& velocity, amrex::Geometry const& geometry,

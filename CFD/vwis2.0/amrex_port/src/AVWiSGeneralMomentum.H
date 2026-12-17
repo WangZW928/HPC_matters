@@ -38,9 +38,9 @@ amrex::Real general_viscous_dissipation(
 // VWiS metrics select the original two-point traction and the transfer of
 // integrated cell forces with the face dual-volume Jacobian. Optional native
 // boundary data hold the inlet Cartesian ghost value across the predictor.
-// An enabled LES workspace is frozen by the old-state call with
-// evaluate_les_at_old_state=true. All trial evaluations consume the same
-// eddy viscosity and recompute the face gradient from the trial velocity.
+// An enabled LES workspace is initialized by the old-state call with
+// evaluate_les_at_old_state=true. Trials recompute the face gradients and
+// use either frozen old-state or freshly evaluated eddy viscosity.
 void compute_general_momentum(
     amrex::Array<amrex::MultiFab const*,3> const& flux,
     amrex::Array<amrex::MultiFab const*,3> const& face_area,

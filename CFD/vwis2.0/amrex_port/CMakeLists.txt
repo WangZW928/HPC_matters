@@ -914,7 +914,8 @@ if (BUILD_TESTING)
 endif()
 
 # Checkpoint and imported geometry I/O for the general-flow driver.
-set(general_run_io_sources src/AVWiSGeneralCheckpoint.cpp src/AVWiSGeneralRunOptions.cpp)
+set(general_run_io_sources src/AVWiSGeneralCheckpoint.cpp src/AVWiSGeneralRunOptions.cpp
+    src/AVWiSLESWallDistance.cpp)
 add_library(avwis_general_run_io STATIC ${general_run_io_sources})
 target_link_libraries(avwis_general_run_io PUBLIC avwis_general_advance)
 target_link_libraries(avwis_general_flow PRIVATE avwis_general_run_io avwis_legacy_grid)
@@ -1117,6 +1118,18 @@ if (BUILD_TESTING)
                          --work "${CMAKE_CURRENT_BINARY_DIR}/vwis_time_refinement")
             set_tests_properties(avwis_vwis_time_refinement PROPERTIES TIMEOUT 180)
         endif()
+        if (NOT AMReX_MPI AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
+            foreach(les_time_model IN ITEMS smagorinsky dynamic)
+                set(les_time_test avwis_vwis_time_refinement_implicit_${les_time_model})
+                add_test(NAME ${les_time_test}
+                         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_refinement.py"
+                                 --exe $<TARGET_FILE:avwis_general_flow> --levels 3
+                                 --les-time implicit --les-wall mixing_length --les-model ${les_time_model}
+                                 --preconditioner geometric_mg
+                                 --work "${CMAKE_CURRENT_BINARY_DIR}/${les_time_test}")
+                set_tests_properties(${les_time_test} PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+            endforeach()
+        endif()
         add_test(NAME avwis_native_time_oracle_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_test.py")
         add_test(NAME avwis_native_les_oracle_contract
@@ -1138,6 +1151,19 @@ if (BUILD_TESTING)
                      --work "${CMAKE_CURRENT_BINARY_DIR}/les_flow_audit_mpi"
                      --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
         set_tests_properties(avwis_les_flow_audit_mpi PROPERTIES TIMEOUT 180 PROCESSORS 2)
+    endif()
+    add_test(NAME avwis_les_controls_audit
+             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/les_controls_audit.py"
+                 --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                 --work "${CMAKE_CURRENT_BINARY_DIR}/les_controls_audit")
+    set_tests_properties(avwis_les_controls_audit PROPERTIES TIMEOUT 180)
+    if (AMReX_MPI)
+        add_test(NAME avwis_les_controls_audit_mpi
+                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/les_controls_audit.py"
+                     --flow $<TARGET_FILE:avwis_general_flow> --channel $<TARGET_FILE:avwis_nasa_bump_channel>
+                     --work "${CMAKE_CURRENT_BINARY_DIR}/les_controls_audit_mpi"
+                     --mpi-exec "${MPIEXEC_EXECUTABLE}" --ranks 2)
+        set_tests_properties(avwis_les_controls_audit_mpi PROPERTIES TIMEOUT 180 PROCESSORS 2)
     endif()
     add_test(NAME avwis_vwis_time_restart_audit
              COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_restart_audit.py"

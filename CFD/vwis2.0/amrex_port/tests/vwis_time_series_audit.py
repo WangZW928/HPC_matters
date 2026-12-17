@@ -43,6 +43,8 @@ SOLVER_METRICS = ("pressure_residual_l2", "initial_residual_l2", "final_residual
 
 
 LES_MODELS = ("none", "smagorinsky", "dynamic")
+LES_TIME_TREATMENTS = ("frozen", "implicit")
+LES_WALL_TREATMENTS = ("none", "mixing_length")
 LES_STATISTICS = ("time", "cs2_min", "cs2_max", "eddy_viscosity_min", "eddy_viscosity_max",
                   "modeled_dissipation", "discrete_work", "boundary_work", "outlet_work",
                   "interior_work", "work_residual")
@@ -53,14 +55,40 @@ def require_no_les(record, label):
     require("les" not in record, f"{label}: unexpected LES data")
 
 
-def les_configuration(report, model):
+def add_les_treatment_arguments(parser):
+    parser.add_argument("--les-time", choices=LES_TIME_TREATMENTS, help="LES time treatment (default: frozen)")
+    parser.add_argument("--les-wall", choices=LES_WALL_TREATMENTS, help="LES wall treatment (default: none)")
+
+
+def requested_les_treatments(args):
+    return {"time": getattr(args, "les_time", None), "wall": getattr(args, "les_wall", None)}
+
+
+def les_treatment_metadata(model, *, time=None, wall=None):
+    require(model != "none" or (time is None and wall is None),
+            "--les-time and --les-wall require an enabled --les-model")
+    time = "frozen" if time is None else time
+    wall = "none" if wall is None else wall
+    require(time in LES_TIME_TREATMENTS and wall in LES_WALL_TREATMENTS, "invalid LES treatment selection")
+    return {"time_treatment": time, "wall_treatment": wall} if (time, wall) != ("frozen", "none") else {}
+
+
+def les_runtime_controls(configuration, prefix=""):
+    names = {"time_treatment": "time", "wall_treatment": "wall"}
+    return [f"{prefix}les_{names.get(key, key)}={value}" for key, value in configuration.items()]
+
+
+def les_configuration(report, model, *, time=None, wall=None):
+    treatments = les_treatment_metadata(model, time=time, wall=wall)
     if model == "none":
         require_no_les(report, "report")
         return None
     les = report.get("les")
     require(isinstance(les, dict) and les.get("model") == model, f"report: expected LES model {model}")
-    require(set(les) == {"model", "filter", "average", "cs2", "max_cs2", "epsilon"} and
-            les["filter"] in ("full", "ik") and les["average"] in ("local", "i", "j", "k", "ik") and
+    require(set(les) == {"model", "filter", "average", "cs2", "max_cs2", "epsilon"} | treatments.keys() and
+            all(les[key] == value for key, value in treatments.items()),
+            "invalid LES configuration with missing, unexpected or mismatched metadata")
+    require(les["filter"] in ("full", "ik") and les["average"] in ("local", "i", "j", "k", "ik") and
             all(type(les[key]) in (int, float) and math.isfinite(les[key])
                 for key in ("cs2", "max_cs2", "epsilon")) and
             les["cs2"] >= 0 and les["max_cs2"] >= 0 and les["epsilon"] > 0, "invalid LES configuration")
@@ -207,7 +235,7 @@ def check_header(report, args, inputs, fingerprint):
             report["pressure_preconditioner"] == options["pressure_preconditioner"],
             "invalid pressure preconditioner")
     work = report["audit_discrete_work"]
-    configuration = les_configuration(report, getattr(args, "les_model", "none"))
+    configuration = les_configuration(report, getattr(args, "les_model", "none"), **requested_les_treatments(args))
     require(type(work) is bool and
             (not work or (configuration is None and args.scheme != "vwis_bdf2" and
                           report["discretization"] == "vwis")), "CN discrete work is incompatible with the report")
@@ -481,11 +509,16 @@ def main():
     parser.add_argument("--expect-zero-outlet-corners", action="store_true")
     parser.add_argument("--les-model", choices=LES_MODELS, default="none",
                         help="expected LES model in the report (default: none)")
+    add_les_treatment_arguments(parser)
     parser.add_argument("--les-seed", type=Path,
                         help="explicit three-dimensional face flux file for an enabled LES run")
     args = parser.parse_args()
     if not (args.steps >= 2 and math.isfinite(args.dt) and args.dt > 0 and (args.ranks is None or args.ranks > 0)):
         parser.error("use at least two steps, a finite positive dt, and a positive rank count")
+    try:
+        les_treatment_metadata(args.les_model, **requested_les_treatments(args))
+    except RuntimeError as failure:
+        parser.error(str(failure))
     try:
         result = audit(args)
         write_json(args.output, result)

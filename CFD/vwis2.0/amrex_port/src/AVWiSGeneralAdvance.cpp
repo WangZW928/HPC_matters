@@ -412,7 +412,7 @@ GeneralAdvanceResult advance_general_flow(
     }
     GeneralMomentumWorkspace workspace;
     std::optional<LESWorkspace> les;
-    if (options.les.model != LESModel::None) les.emplace(options.les);
+    if (options.les.model != LESModel::None) les.emplace(options.les,grid.wall_distance);
     auto* les_work = les ? &*les : nullptr;
     auto const momentum = [&](Faces const& flux, Faces& rate, bool old_endpoint = false) {
         compute_general_momentum(read(flux),grid.face_area,pressure_coefficients,grid.cell_volume,
@@ -420,6 +420,19 @@ GeneralAdvanceResult advance_general_flow(
             grid.vwis_face_metrics,nullptr,les_work,old_endpoint);
     };
     momentum(old,old_rate,les.has_value());
+    const bool implicit_les = options.les.time_treatment == LESTimeTreatment::Implicit;
+    auto const trial_momentum = [&](Faces const& flux, Faces& rate) {
+        try {
+            momentum(flux,rate);
+        } catch (NonfiniteLESTrial const&) {
+            return false;
+        }
+        if (!implicit_les) return true;
+        int bad = 0;
+        for (auto const& face : rate) bad |= !face.is_finite(true);
+        amrex::ParallelDescriptor::ReduceIntMax(bad);
+        return bad == 0;
+    };
     report.max_boundary_flux_error = boundary_error(old,target,geometry,velocity_boundary);
     // The constraint direction must have homogeneous normal boundary flux.
     Real const initial_boundary_tolerance = options.energy_constraint ? 0 : options.absolute_tolerance;
@@ -510,7 +523,7 @@ GeneralAdvanceResult advance_general_flow(
         report.fixed_point_error = face_difference(candidate,trial,scratch);
         report.final_residual_l2 = face_space.norm(scratch);
         if (iteration == 1) report.initial_residual_l2 = report.final_residual_l2;
-        momentum(candidate,candidate_rate);
+        if (!trial_momentum(candidate,candidate_rate)) return report;
         // The pressure correction used R(trial). Re-evaluate the momentum at
         // the corrected state to measure the actual CN equation defect.
         report.momentum_defect = 0.5*dt*face_difference(candidate_rate,trial_rate,scratch);
@@ -606,7 +619,7 @@ GeneralAdvanceResult advance_general_flow(
         if (anderson && iteration < options.max_iterations) {
             face_difference(candidate,trial,scratch);
             anderson->mix(candidate,scratch);
-            momentum(candidate,candidate_rate);
+            if (!trial_momentum(candidate,candidate_rate)) return report;
         }
         for (int d = 0; d < 3; ++d) {
             std::swap(trial[d],candidate[d]);
@@ -1061,7 +1074,7 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     GeneralMomentumWorkspace work;
     std::optional<LESWorkspace> les;
     if (options.les.model != LESModel::None) {
-        les.emplace(options.les);
+        les.emplace(options.les,grid.wall_distance);
         les->native_type4_outlet = outlet;
     }
     auto* les_work = les ? &*les : nullptr;
@@ -1075,8 +1088,8 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         inlet_reference.isDefined() ? &inlet_reference : nullptr,
         state.step == 0 && history.zero_padded_restart,
         state.step == 0 && history.zero_padded_outlet_corners};
-    // Even when the BDF2 residual has no old rate, this evaluation establishes
-    // the inlet reference and freezes the old-endpoint LES coefficients.
+    // BDF2 still needs the old endpoint for the inlet reference and diagnostic
+    // snapshots. Its predictor equation only uses the trial momentum rate.
     momentum(old,rate,old_boundary,les.has_value());
     report.max_boundary_flux_error = boundary_error(old,target,geometry,velocity_boundary);
     if (report.max_boundary_flux_error > options.absolute_tolerance) {
@@ -1131,18 +1144,16 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
 
     // Hold all exterior normal faces at their prescribed or incoming
     // values. The high-K clip and mass repair are applied after the root.
+    const bool implicit_les = options.les.time_treatment == LESTimeTreatment::Implicit;
     auto const evaluate_momentum = [&](Faces const& x, Faces& r) {
-        if (!newton) {
-            momentum(x,r,predictor_boundary);
-            return true;
-        }
         try {
             momentum(x,r,predictor_boundary);
             return true;
-        } catch (std::runtime_error const&) {
-            // Geometry and the old endpoint have already been evaluated.
-            // A nonfinite trial momentum may be rejected by globalization.
+        } catch (NonfiniteLESTrial const&) {
             return false;
+        } catch (std::runtime_error const&) {
+            if (newton && !implicit_les) return false;
+            throw;
         }
     };
     nonlinear::FaceOperator const map = [&](Faces const& x, Faces& mapped) {
@@ -1179,7 +1190,11 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
                 for (auto& f : r) f.setVal(0);
                 return true;
             }
-            Real const perturbation = (reference_flux > 0 ? reference_flux : Real(1))/direction_norm;
+            // The frozen momentum operator is quadratic in flux, so its
+            // central difference is exact for any perturbation. Implicit
+            // SGS requires a local difference for the nonquadratic closure.
+            Real const step_scale = implicit_les ? std::cbrt(std::numeric_limits<Real>::epsilon()) : Real(1);
+            Real const perturbation = step_scale*(reference_flux > 0 ? reference_flux : Real(1))/direction_norm;
             return nonlinear::centered_jacobian(trial,direction,perturbation,new_rate_impulse,
                                                free_momentum,sample,plus,r);
         };

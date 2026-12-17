@@ -175,9 +175,10 @@ void compute_face_fluxes(
     Array<MultiFab const*,3> const& face_coefficients, MultiFab const& cell_volume,
     MultiFab const& velocity, Array<MultiFab*,3> const& target_flux,
     GeneralMomentumWorkspace& work, VWiSFaceMetrics const* vwis_face_metrics,
-    Real viscosity, LESWorkspace* les)
+    Real viscosity, LESWorkspace* les, MultiFab const* eddy_viscosity = nullptr)
 {
     const bool vwis_stencil = vwis_face_metrics != nullptr;
+    const bool zero_wall_traction = ApplyLES && les->options.wall_treatment == LESWallTreatment::MixingLength;
     for (int d = 0; d < 3; ++d) {
         for (MFIter mfi(work.momentum_flux[d]); mfi.isValid(); ++mfi) {
             const auto result = work.momentum_flux[d].array(mfi);
@@ -187,7 +188,7 @@ void compute_face_fluxes(
             const auto vwis_metric = vwis_stencil ? vwis_face_metrics->traction[d].const_array(mfi) : Field{};
             Field eddy{};
             Array4<Real> sgs_flux{};
-            if constexpr (ApplyLES) eddy = les->diagnostics.eddy_viscosity.const_array(mfi);
+            if constexpr (ApplyLES) eddy = eddy_viscosity->const_array(mfi);
             if constexpr (RecordLES) sgs_flux = les->diagnostics.traction[d].array(mfi);
             Fields area{};
             for (int m = 0; m < 3; ++m) area[m] = face_area[m]->const_array(mfi);
@@ -198,8 +199,10 @@ void compute_face_fluxes(
                 const int side = exterior_side(grid,right,d);
                 const bool prescribed = side >= 0 && grid.type[side] != GeneralVelocityBoundary::Outflow;
                 const Real flow = prescribed ? value(target,right) : value(f,right);
+                const bool omit_wall_sgs = zero_wall_traction && side >= 0 &&
+                    grid.type[side] == GeneralVelocityBoundary::NoSlipWall;
                 Real nut = 0;
-                if (ApplyLES) {
+                if (ApplyLES && !omit_wall_sgs) {
                     // The boundary face uses the adjacent interior cell.
                     if (side < 0) nut = 0.5*value(eddy,left)+0.5*value(eddy,right);
                     else nut = value(eddy,side%2 == 0 ? right : left);
@@ -209,7 +212,7 @@ void compute_face_fluxes(
                 for (int c = 0; c < 3; ++c) {
                     result(i,j,k,c) = -0.5*flow*(left_u[c]+right_u[c])+viscosity*stress[c];
                     if (ApplyLES) {
-                        const Real turbulent = nut*stress[c];
+                        const Real turbulent = omit_wall_sgs ? 0 : nut*stress[c];
                         result(i,j,k,c) += turbulent;
                         if (RecordLES) sgs_flux(i,j,k,c) = turbulent;
                     }
@@ -357,10 +360,13 @@ void compute_general_momentum(
         (use_les && les->frozen == evaluate_les_at_old_state)) {
         throw std::invalid_argument("LES momentum requires one old-state evaluation before trials");
     }
-    if (use_les && !evaluate_les_at_old_state &&
-        (les->diagnostics.eddy_viscosity.boxArray() != cells ||
-         les->diagnostics.eddy_viscosity.DistributionMap() != dm)) {
-        throw std::invalid_argument("LES trials require the frozen old-state layout");
+    const bool implicit_les = use_les && les->options.time_treatment == LESTimeTreatment::Implicit;
+    auto const* eddy = use_les ? &les->diagnostics.eddy_viscosity : nullptr;
+    if (use_les && !evaluate_les_at_old_state) {
+        auto const& reference = eddy->isDefined() ? *eddy : les->trial.eddy_viscosity;
+        if (reference.boxArray() != cells || reference.DistributionMap() != dm) {
+            throw std::invalid_argument("LES trials require the old-state layout");
+        }
     }
     GeneralMomentumWorkspace local_work;
     auto& work = workspace ? *workspace : local_work;
@@ -370,15 +376,27 @@ void compute_general_momentum(
     reconstruct_general_cell_velocity(flux,face_area,velocity);
     fill_general_velocity_boundary(velocity,face_area,geometry,boundary,target_flux,vwis_boundary);
 
+    auto const* jacobian = vwis_stencil ? &vwis_face_metrics->cell_jacobian_volume : nullptr;
     if (evaluate_les_at_old_state) {
+        if (les->options.wall_treatment == LESWallTreatment::MixingLength) {
+            bool has_no_slip_wall = false;
+            for (int d = 0; d < 3; ++d) {
+                has_no_slip_wall |= !geometry.isPeriodic(d) &&
+                    (boundary.type[2*d] == GeneralVelocityBoundary::NoSlipWall ||
+                     boundary.type[2*d+1] == GeneralVelocityBoundary::NoSlipWall);
+            }
+            if (!has_no_slip_wall) throw std::invalid_argument("LES mixing length requires a physical no-slip wall");
+        }
         if (les->native_type4_outlet && boundary.type[5] != GeneralVelocityBoundary::Outflow) {
             throw std::invalid_argument("LES type-4 averaging requires a high K outflow");
         }
-        auto const* jacobian = vwis_stencil ? &vwis_face_metrics->cell_jacobian_volume : nullptr;
         freeze_les_model(velocity,face_area,cell_volume,geometry,jacobian,*les);
         for (int d = 0; d < 3; ++d) {
             les->diagnostics.traction[d].define(work.momentum_flux[d].boxArray(),dm,3,0);
         }
+    } else if (implicit_les) {
+        update_les_trial(velocity,face_area,cell_volume,geometry,jacobian,*les);
+        eddy = &les->trial.eddy_viscosity;
     }
 
     if (!use_les) {
@@ -386,11 +404,11 @@ void compute_general_momentum(
             velocity,target_flux,work,vwis_face_metrics,viscosity,nullptr);
     } else if (evaluate_les_at_old_state) {
         compute_face_fluxes<true,true>(grid,period,flux,face_area,face_coefficients,cell_volume,
-            velocity,target_flux,work,vwis_face_metrics,viscosity,les);
+            velocity,target_flux,work,vwis_face_metrics,viscosity,les,eddy);
         measure_les_work(velocity,geometry,boundary,*les);
     } else {
         compute_face_fluxes<true,false>(grid,period,flux,face_area,face_coefficients,cell_volume,
-            velocity,target_flux,work,vwis_face_metrics,viscosity,les);
+            velocity,target_flux,work,vwis_face_metrics,viscosity,les,eddy);
     }
 
     for (MFIter mfi(work.acceleration); mfi.isValid(); ++mfi) {

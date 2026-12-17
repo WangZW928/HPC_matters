@@ -5,6 +5,7 @@
 #include <AMReX_GpuContainers.H>
 #include <AMReX_MFParallelFor.H>
 #include <AMReX_Print.H>
+#include <AMReX_iMultiFab.H>
 
 #include <algorithm>
 #include <cmath>
@@ -444,6 +445,44 @@ void check_dynamic(LESOptions const& options, Index const& periodic, bool type4,
     require(work.statistics.cs2_max > 0 && work.statistics.eddy_viscosity_max > 0,
             "nonzero dynamic mode");
     if (options.max_cs2 < 1.e-4) close(work.statistics.cs2_max,options.max_cs2,0,"upper clipping");
+
+    // Scaling velocity scales the Germano contractions by the fourth
+    // power, with LM changing sign under velocity reversal.
+    auto implicit_options = options;
+    implicit_options.time_treatment = LESTimeTreatment::Implicit;
+    LESWorkspace implicit(implicit_options);
+    implicit.native_type4_outlet = type4;
+    freeze_les_model(velocity,area,volume,geometry,&jacobian,implicit);
+    auto trial_lm = lm, trial_mm = mm, trial_cs2 = cs2, trial_nut = nut;
+    Real velocity_scale = 1;
+    Real const old_work = implicit.statistics.modeled_dissipation;
+    for (Real scale : {Real(0.16),Real(-2.75)}) {
+        velocity.mult(scale,0,3,1);
+        velocity_scale *= scale;
+        const Real fourth = std::pow(velocity_scale,4);
+        for (int c = 0; c < grid.count; ++c) {
+            trial_lm[c] = lm[c]*std::copysign(fourth,velocity_scale);
+            trial_mm[c] = mm[c]*fourth;
+        }
+        for (int k = 0; k < grid.size[2]; ++k) {
+            for (int j = 0; j < grid.size[1]; ++j) {
+                for (int i = 0; i < grid.size[0]; ++i) {
+                    Index const cell{i,j,k};
+                    const int n = flat(grid.size,i,j,k);
+                    const auto averages = reference_average(grid,cell,options,type4,trial_lm,trial_mm);
+                    trial_cs2[n] = std::clamp(0.5*averages[0]/(averages[1]+options.epsilon),
+                                              Real(0),options.max_cs2);
+                    trial_nut[n] = trial_cs2[n]*std::pow(grid.jacobian(cell),Real(2)/3)*
+                        magnitude[n]*std::abs(velocity_scale);
+                }
+            }
+        }
+        update_les_trial(velocity,area,volume,geometry,&jacobian,implicit);
+        compare(implicit.trial.cs2,grid.size,trial_cs2,4.e-13,"trial dynamic coefficient");
+        compare(implicit.trial.eddy_viscosity,grid.size,trial_nut,5.e-13,"trial dynamic eddy viscosity");
+    }
+    compare(implicit.diagnostics.eddy_viscosity,grid.size,nut,5.e-13,"unchanged diagnostic eddy viscosity");
+    close(implicit.statistics.modeled_dissipation,old_work,0,"unchanged old modeled dissipation");
 }
 
 void check_linear_model()
@@ -726,6 +765,68 @@ void check_frozen_momentum()
     close(open.statistics.outlet_work,outlet_work,1.e-15,"analytical SGS outlet work");
     close(open.statistics.boundary_work,outlet_work,1.e-15,"stationary wall SGS work");
     close(open.statistics.work_residual,0,5.e-16,"open-boundary conservative work");
+
+    MultiFab wall_distance(boxes,dm,1,0);
+    const Real dz = wave.h[2];
+    for (MFIter mfi(wall_distance); mfi.isValid(); ++mfi) {
+        auto const distance = wall_distance.array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            distance(i,j,k) = (k+0.5)*dz;
+        });
+    }
+    auto limited_options = options;
+    limited_options.cs2 = 0.25;
+    LESWorkspace unlimited(limited_options);
+    compute_general_momentum(f,s,q,volume,open_geometry,open_boundary,0,velocity,prescribed,rate,&scratch,
+                             nullptr,nullptr,&unlimited,true);
+    limited_options.wall_treatment = LESWallTreatment::MixingLength;
+    LESWorkspace limited(limited_options,&wall_distance);
+    compute_general_momentum(f,s,q,volume,open_geometry,open_boundary,0,velocity,prescribed,rate,&scratch,
+                             nullptr,nullptr,&limited,true);
+    MultiFab error(boxes,dm,2,0);
+    const Real grid_length_squared = options.cs2*std::pow(wave.volume,Real(2)/3);
+    const Real limited_grid_length_squared = grid_length_squared*limited_options.cs2/options.cs2;
+    for (MFIter mfi(error); mfi.isValid(); ++mfi) {
+        auto const err = error.array(mfi);
+        auto const dist = wall_distance.const_array(mfi);
+        auto const strain = unlimited.diagnostics.strain_magnitude.const_array(mfi);
+        auto const nut = limited.diagnostics.eddy_viscosity.const_array(mfi);
+        auto const old_nut = unlimited.diagnostics.eddy_viscosity.const_array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            const Real length = 0.41*dist(i,j,k);
+            err(i,j,k,0) = nut(i,j,k)-amrex::min(limited_grid_length_squared,length*length)*strain(i,j,k);
+            err(i,j,k,1) = old_nut(i,j,k)-nut(i,j,k);
+        });
+    }
+    close(error.norm0(0),0,6.e-15,"physical wall mixing-length cap");
+    require(error.max(1) > 1.e-3,"near-wall fixture activates the mixing-length cap");
+    auto const& limited_traction = limited.diagnostics.traction[2];
+    iMultiFab wall_faces(limited_traction.boxArray(),dm,1,0);
+    for (MFIter mfi(wall_faces); mfi.isValid(); ++mfi) {
+        auto const mask = wall_faces.array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            mask(i,j,k) = k == 0;
+        });
+    }
+    for (int c = 0; c < 3; ++c) {
+        close(limited_traction.norm0(wall_faces,c),0,0,"zero SGS traction at a no-slip wall");
+    }
+    auto const& unlimited_traction = unlimited.diagnostics.traction[2];
+    require(unlimited_traction.norm0(wall_faces,0) > 1.e-4,"unlimited fixture has nonzero wall traction");
+    close(limited.statistics.outlet_work,unlimited.statistics.outlet_work,2.e-15,
+          "inactive cap preserves outlet SGS work");
+    close(limited.statistics.work_residual,0,2.e-15,"wall-limited discrete work identity");
+
+    wall_distance.setVal(-1);
+    LESWorkspace bad_distance(limited_options,&wall_distance);
+    rejected = false;
+    try {
+        compute_general_momentum(f,s,q,volume,open_geometry,open_boundary,0,velocity,prescribed,rate,&scratch,
+                                 nullptr,nullptr,&bad_distance,true);
+    } catch (std::invalid_argument const&) {
+        rejected = true;
+    }
+    require(rejected,"negative wall distance was accepted");
 
 }
 

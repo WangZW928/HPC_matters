@@ -117,7 +117,8 @@ Array<MultiFab*,3> edit(Faces& faces)
 void check_vwis_equation(VWiSIncrementalDiagnostics const& stages, Faces const& old,
                          Faces const* previous, MultiFab const& frozen_velocity,
                          GeneralAdvanceGeometry const& grid, GeneralVelocityBoundaryData const& boundary,
-                         GeneralAdvanceOptions const& options, VWiSIncrementalAdvanceResult const& result)
+                         GeneralAdvanceOptions const& options, VWiSIncrementalAdvanceResult const& result,
+                         MultiFab const* old_inlet_reference = nullptr)
 {
     auto predictor = nonlinear::make_faces(old);
     nonlinear::assign(predictor,stages.predictor_flux);
@@ -137,13 +138,37 @@ void check_vwis_equation(VWiSIncrementalDiagnostics const& stages, Faces const& 
     GeneralMomentumWorkspace workspace;
     VWiSMomentumBoundaryData const native_bc{&frozen_velocity};
     auto const& coeff = grid.vwis_face_metrics->pressure_coefficients;
-    auto const momentum = [&](Faces const& flux, Faces& out) {
+    auto const momentum = [&](Faces const& flux, Faces& out, LESWorkspace* les = nullptr, bool old = false) {
         compute_general_momentum(view(flux),grid.face_area,view(coeff),grid.cell_volume,
             grid.geometry,boundary,options.viscosity,velocity,edit(target),edit(out),&workspace,
-            grid.vwis_face_metrics,&native_bc);
+            grid.vwis_face_metrics,&native_bc,les,old);
         return true;
     };
-    momentum(predictor,rate);
+    const bool use_les = options.les.model != LESModel::None;
+    if (use_les) {
+        // Evaluate the closure at the accepted predictor using a fresh
+        // workspace, then check that freezing the old LES changes the rate.
+        LESWorkspace predictor_les(options.les);
+        predictor_les.native_type4_outlet = true;
+        momentum(predictor,rate,&predictor_les,true);
+        auto frozen_options = options.les;
+        frozen_options.time_treatment = LESTimeTreatment::Frozen;
+        LESWorkspace frozen(frozen_options);
+        frozen.native_type4_outlet = true;
+        auto frozen_rate = nonlinear::make_faces(old);
+        VWiSMomentumBoundaryData const old_bc{old_inlet_reference};
+        compute_general_momentum(view(old),grid.face_area,view(coeff),grid.cell_volume,
+            grid.geometry,boundary,options.viscosity,velocity,edit(target),edit(frozen_rate),&workspace,
+            grid.vwis_face_metrics,&old_bc,&frozen,true);
+        check(result.les && result.les->statistics.discrete_work == frozen.statistics.discrete_work,
+              "dynamic SGS work does not describe the incoming closure");
+        momentum(predictor,frozen_rate,&frozen);
+        Real rate_change = 0;
+        for (int d = 0; d < 3; ++d) rate_change = std::max(rate_change,difference(rate[d],frozen_rate[d]));
+        check(rate_change > 1e-8,"dynamic predictor fixture does not distinguish updated and frozen SGS");
+    } else {
+        momentum(predictor,rate);
+    }
     ReduceOps<ReduceOpSum> reduce;
     ReduceData<Real> data(reduce);
     using Tuple = decltype(data)::Type;
@@ -177,7 +202,7 @@ void check_vwis_equation(VWiSIncrementalDiagnostics const& stages, Faces const& 
     check(std::abs(std::sqrt(residual)-result.final_residual_l2) < 2e-15,
           "independently evaluated native face residual disagrees with its report");
 
-    if (bdf2) return;
+    if (bdf2 || use_les) return;
     auto direction = nonlinear::make_faces(old);
     for (int d = 0; d < 3; ++d) {
         for (MFIter mfi(direction[d]); mfi.isValid(); ++mfi) {
@@ -319,7 +344,7 @@ void check_outlet_corner_rhs(VWiSIncrementalDiagnostics const& stages, Faces con
           "native corner seed must affect only the first old outlet RHS and leave the physical inlet intact");
 }
 
-void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
+void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false, bool implicit_dynamic = false)
 {
     Box const domain({0,0,0},{n-1,n-1,n-1});
     RealBox const unit({0,0,0},{1,1,1});
@@ -381,6 +406,10 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
         options.nonlinear_solver = GeneralNonlinearSolver::NewtonGMRES;
         options.krylov_restart = 4;
     }
+    if (implicit_dynamic) {
+        options.les.model = LESModel::Dynamic;
+        options.les.time_treatment = LESTimeTreatment::Implicit;
+    }
     VWiSIncrementalHistory history;
     history.zero_padded_outlet_corners = seed_outlet_corners;
     GeneralPressureWorkspace workspace;
@@ -406,7 +435,7 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
                 for (int d = 0; d < 3; ++d) previous[d] = snapshot(history.previous_flux[d]);
             }
         }
-        if (bdf2) {
+        if (bdf2 && !implicit_dynamic) {
             auto reject_nonlinear = options;
             reject_nonlinear.max_iterations = 1;
             auto const result = advance_vwis_incremental_flow(state,grid,boundary,reject_nonlinear,
@@ -499,8 +528,14 @@ void run(bool bdf2, bool empty_rank, bool seed_outlet_corners = false)
             check(result.linear_iterations > 0 && result.final_residual_l2 <=
                   options.absolute_tolerance+options.relative_tolerance*result.initial_residual_l2,
                   "Newton did not meet the true unique-face residual tolerance");
+            MultiFab old_reference;
+            if (implicit_dynamic && old_history.isDefined()) {
+                old_reference.define(cells,dm,3,2);
+                MultiFab::Copy(old_reference,old_history,0,0,3,0);
+                old_reference.FillBoundary(geometry.periodicity());
+            }
             check_vwis_equation(stages,old_flux,use_bdf2 ? &previous : nullptr,history.previous_velocity,
-                                grid,boundary,options,result);
+                grid,boundary,options,result,old_reference.isDefined() ? &old_reference : nullptr);
             check(history.previous_step == nstep-1 && history.previous_time == time &&
                   history.previous_dt == options.dt,"BDF2 history metadata do not describe the accepted input");
             for (int d = 0; d < 3; ++d) {
@@ -747,6 +782,152 @@ void check_time_refinement(bool empty_rank)
     }
 }
 
+void check_implicit_shear(bool empty_rank)
+{
+    Box const domain({0,0,0},{n-1,n-1,n-1});
+    RealBox const unit({0,0,0},{1,1,1});
+    int const periodic[3]{1,1,1};
+    Geometry const geometry(domain,&unit,CoordSys::cartesian,periodic);
+    BoxArray cells(domain);
+    cells.maxSize(4);
+    DistributionMapping const dm = empty_rank ? DistributionMapping(Vector<int>(cells.size(),0)) :
+        DistributionMapping(cells);
+    MetricData metric;
+    metric.define(cells,dm,2);
+    metric.build(IdentityCoordinateMapping{},LogicalGrid::from_cartesian_geometry(geometry),geometry);
+    auto const metrics = build_vwis_face_metrics(metric);
+    GeneralAdvanceGeometry grid{geometry,metric.cell_volume_cc(),{},{}};
+    GeneralVelocityBoundaryData boundary;
+    MultiFab velocity(cells,dm,3,2), pressure(cells,dm,1,0);
+    Faces faces, mode;
+    for (int d = 0; d < 3; ++d) {
+        auto const layout = convert(cells,IntVect::TheDimensionVector(d));
+        faces[d].define(layout,dm,1,0);
+        mode[d].define(layout,dm,1,0);
+        mode[d].setVal(0);
+        grid.face_area[d] = &metric.face_area_vector_fc(d);
+        grid.face_coefficients[d] = &metric.face_gradient_metric_fc(d);
+    }
+    // The repeating shear profile (+1,+1,-1,-1) has centered strain
+    // magnitude A/h and second difference -2U/h². The SGS viscosity is
+    // uniform in space and changes with the amplitude A(t).
+    for (MFIter mfi(mode[0]); mfi.isValid(); ++mfi) {
+        auto const f = mode[0].array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            f(i,j,k) = j%4 < 2 ? h*h : -h*h;
+        });
+    }
+    GeneralAdvanceOptions options;
+    options.viscosity = 0.012;
+    options.les.model = LESModel::Smagorinsky;
+    options.les.cs2 = 0.13;
+    options.les.time_treatment = LESTimeTreatment::Implicit;
+    options.relative_tolerance = 1e-12;
+    options.absolute_tolerance = 1e-15;
+    options.max_iterations = 60;
+    Real const a = 2*options.viscosity/(h*h);
+    Real const b = 2*options.les.cs2/h;
+    Real const final_time = 0.25;
+    Real const decay = std::exp(-a*final_time);
+    auto exact = snapshot(mode[0]);
+    exact.mult(a*decay/(a+b*(1-decay)));
+    for (int method = 0; method < 3; ++method) {
+        const bool coupled = method == 0;
+        grid.vwis_face_metrics = coupled ? nullptr : &metrics;
+        options.vwis_time_scheme = method == 2 ? VWiSTimeScheme::BDF2 : VWiSTimeScheme::CrankNicolson;
+        options.nonlinear_solver = coupled ? GeneralNonlinearSolver::Picard : GeneralNonlinearSolver::NewtonGMRES;
+        Real prior_error = 0;
+        for (int steps : {4,8,16}) {
+            options.dt = final_time/steps;
+            velocity.setVal(0);
+            pressure.setVal(0);
+            nonlinear::assign(faces,mode);
+            GeneralAdvanceState state{edit(faces),velocity,pressure};
+            VWiSIncrementalHistory history;
+            GeneralPressureWorkspace workspace;
+            LESDiagnostics les;
+            Real previous_amplitude = 1;
+            for (int step = 0; step < steps; ++step) {
+                const Real incoming = state.time;
+                const Real amplitude = faces[0].norm0(0)/(h*h);
+                GeneralAdvanceResult result;
+                if (coupled) {
+                    result = advance_general_flow(state,grid,boundary,{},options,{},&workspace,&les);
+                } else {
+                    result = advance_vwis_incremental_flow(state,grid,boundary,options,history,{},&workspace,nullptr,&les);
+                }
+                check(result.converged && result.les && result.les->time == incoming,
+                      "implicit SGS shear did not advance or publish its incoming LES snapshot");
+                const auto& statistics = result.les->statistics;
+                const Real old_nut = options.les.cs2*h*amplitude;
+                const Real dissipation = old_nut*(amplitude/h)*(amplitude/h);
+                check(std::abs(statistics.eddy_viscosity_max-old_nut) < 3e-15 &&
+                      std::abs(les.eddy_viscosity.min(0)-old_nut) < 3e-15 &&
+                      std::abs(statistics.modeled_dissipation-dissipation) < 2e-13 &&
+                      std::abs(statistics.discrete_work+dissipation*2) < 2e-13 &&
+                      std::abs(statistics.work_residual) < 2e-13,
+                      "implicit SGS changed the incoming diagnostic or work snapshot");
+
+                const Real next = faces[0].norm0(0)/(h*h);
+                const auto rate = [=](Real x) { return (-a-b*x)*x; };
+                const bool bdf2 = method == 2 && step > 0;
+                const Real residual = bdf2 ?
+                    1.5*next-2*amplitude+0.5*previous_amplitude-options.dt*rate(next) :
+                    next-amplitude-0.5*options.dt*(rate(amplitude)+rate(next));
+                check(std::abs(residual) < 2e-12 && faces[1].norm0(0) < 1e-14 && faces[2].norm0(0) < 1e-14,
+                      "trial momentum does not use the updated SGS viscosity");
+                previous_amplitude = amplitude;
+            }
+            const Real error = difference(faces[0],exact);
+            if (prior_error > 0) {
+                check(prior_error/error > 3.25 && prior_error/error < 4.6,
+                      "implicit SGS did not show second-order temporal convergence");
+            }
+            prior_error = error;
+
+            // Finite divergence-free source drives a finite flux trial whose
+            // squared strain overflows. Reject it before publishing anything.
+            auto const old_velocity = snapshot(velocity);
+            auto const old_pressure = snapshot(pressure);
+            auto const old_nut = snapshot(les.eddy_viscosity);
+            auto old_faces = nonlinear::make_faces(faces);
+            nonlinear::assign(old_faces,faces);
+            auto old_history = nonlinear::make_faces(faces);
+            if (method == 2) nonlinear::assign(old_history,history.previous_flux);
+            auto source = snapshot(mode[0]);
+            source.mult(std::sqrt(std::numeric_limits<Real>::max())*1.e4);
+            auto rejected = options;
+            rejected.nonlinear_solver = GeneralNonlinearSolver::Picard;
+            GeneralAdvanceResult failed;
+            const Real pressure_time = state.pressure_time;
+            if (coupled) {
+                failed = advance_general_flow(state,grid,boundary,{},rejected,{&source,nullptr,nullptr},
+                                              &workspace,&les);
+            } else {
+                failed = advance_vwis_incremental_flow(state,grid,boundary,rejected,history,
+                    {&source,nullptr,nullptr},&workspace,nullptr,&les);
+            }
+            check(!failed.converged && !failed.les && failed.nonlinear_evaluations >= (coupled ? 1 : 2) &&
+                  state.step == steps && state.time == final_time && state.pressure_time == pressure_time &&
+                  difference(old_velocity,velocity) == 0 && difference(old_pressure,pressure) == 0 &&
+                  difference(old_nut,les.eddy_viscosity) == 0,
+                  "nonfinite SGS trial changed the accepted state or diagnostic snapshot");
+            for (int d = 0; d < 3; ++d) {
+                check(difference(old_faces[d],faces[d]) == 0,"rejected SGS trial changed face flux");
+                if (method == 2) {
+                    check(difference(old_history[d],history.previous_flux[d]) == 0,
+                          "rejected SGS trial changed BDF2 face history");
+                }
+            }
+            if (method == 2) {
+                check(history.previous_step == steps-1 && history.previous_dt == options.dt &&
+                      history.previous_time == state.time-options.dt,
+                      "rejected SGS trial changed BDF2 history metadata");
+            }
+        }
+    }
+}
+
 }
 
 int main(int argc,char** argv)
@@ -759,7 +940,9 @@ int main(int argc,char** argv)
         run(false,empty_rank);
         run(true,empty_rank);
         run(true,empty_rank,true);
+        run(true,empty_rank,false,true);
         check_time_refinement(empty_rank);
+        check_implicit_shear(empty_rank);
         check_outlet_cancellation(empty_rank);
         amrex::Print() << "VWiS incremental advance contract passed\n";
     } catch (std::exception const& error) {

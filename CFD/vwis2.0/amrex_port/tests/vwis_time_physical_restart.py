@@ -20,9 +20,9 @@ from vwis_time_restart_audit import (
 )
 from vwis_les_restart import check_full_les, les_field_sizes, les_step_differences, restart_les_configuration
 from vwis_time_series_audit import (
-    LES_MODELS, LIMITS, PRESSURE_PRECONDITIONERS, VISCOSITY, audit_geometry, checksum, full_initial_fields,
-    les_configuration, read_les_seed, recover_velocity, require_no_les, staged_flux, validate_les_seed,
-    vwis_reconstruction_geometry,
+    LES_MODELS, LIMITS, PRESSURE_PRECONDITIONERS, VISCOSITY, add_les_treatment_arguments, audit_geometry,
+    checksum, full_initial_fields, les_configuration, les_runtime_controls, read_les_seed, recover_velocity,
+    requested_les_treatments, require_no_les, staged_flux, validate_les_seed, vwis_reconstruction_geometry,
 )
 
 
@@ -75,7 +75,7 @@ def run_case(work, name, launch, args, identity, extra):
     run_dir = work / name
     run_dir.mkdir()
     report = run_dir / "report.json"
-    les_controls = [f"les_{key}={value}" for key, value in identity.get("les", {}).items()]
+    les_controls = les_runtime_controls(identity.get("les", {}))
     command = [
         *launch.mpi, str(launch.executable), f"grid={args.inputs / 'grid.dat'}",
         f"box_size={launch.box_size}", f"time_scheme={args.scheme}", "nonlinear_solver=newton_gmres",
@@ -162,7 +162,7 @@ def check_report(report, args, geometry, launch, role, first, last, old_time=Non
     if expected_les is None:
         require_no_les(report, role)
     else:
-        configuration = les_configuration(report, expected_les["model"])
+        configuration = les_configuration(report, expected_les["model"], **requested_les_treatments(args))
         require(configuration == expected_les, f"{role}: report uses unexpected LES controls")
         old_time = 0 if first == 0 else old_time
         require(type(old_time) in (int, float) and math.isclose(old_time, first*args.dt, abs_tol=1e-16) and
@@ -234,12 +234,13 @@ def check_report(report, args, geometry, launch, role, first, last, old_time=Non
             old_time, old_velocity = row["velocity_time"], row["velocity"]
 
 
-def compare_reports(direct, resumed, split, same_layout, les_model="none"):
+def compare_reports(direct, resumed, split, same_layout, les_model="none", *, time=None, wall=None):
     for original, continued in zip(direct["series"][split:], resumed["series"]):
         require(all(original[key] == continued[key] for key in ("velocity_time", "pressure_time")),
                 "continuous and resumed records use different accepted clocks")
-    configuration = les_configuration(direct, les_model)
-    require(configuration == les_configuration(resumed, les_model), "continuation has different LES controls")
+    configuration = les_configuration(direct, les_model, time=time, wall=wall)
+    require(configuration == les_configuration(resumed, les_model, time=time, wall=wall),
+            "continuation has different LES controls")
     comparisons = channel_step_differences(direct, resumed, split, same_layout)
     if configuration is not None:
         comparisons = chain(comparisons, les_step_differences(direct, resumed, split, same_layout, configuration))
@@ -275,6 +276,19 @@ def prepare_les_restart_seed(args, inputs, geometry):
         "path": str(args.les_seed), "sha256": digest, "prepared_faces_sha256": inputs["initial_faces_sha256"],
         "reconstruction_area_differences": differences, **checks,
     }
+
+
+def check_les_checkpoint(path, configuration):
+    with (path / "Header").open() as header:
+        version = header.readline().strip()
+        if "time_treatment" not in configuration:
+            require(version == "avwis-general-checkpoint-v3", "missing LES checkpoint contract")
+            return
+        require(version == "avwis-general-checkpoint-v4", "missing LES treatment checkpoint contract")
+        header.readline()
+        header.readline()
+        require(header.readline().split() == [configuration["time_treatment"], configuration["wall_treatment"]],
+                "LES checkpoint treatments do not match the run")
 
 
 def audit(args, work):
@@ -326,8 +340,7 @@ def audit(args, work):
         check_report(writer_report, args, geometry, writer, "writer", 0, args.split, old_velocity=seed_velocity)
         require(checkpoint.is_dir(), "writer did not publish a checkpoint")
         if configuration is not None:
-            with (checkpoint / "Header").open() as header:
-                require(header.readline().strip() == "avwis-general-checkpoint-v3", "missing LES checkpoint contract")
+            check_les_checkpoint(checkpoint, configuration)
             summary["checkpoint_manifest_sha256"] = checksum(checkpoint / "Manifest")
         resumed = run_case(work, "reader", reader, args, run_contract, [f"restart_file={checkpoint}"])
         summary["runs"].append(resumed)
@@ -347,10 +360,12 @@ def audit(args, work):
         if any(compensated.values()):
             summary["pressure_compensated_steps"] = compensated
         model = "none" if configuration is None else configuration["model"]
-        fields, failures = compare_reports(direct, continued, args.split, strict_comparison, model)
+        treatments = requested_les_treatments(args)
+        fields, failures = compare_reports(direct, continued, args.split, strict_comparison, model, **treatments)
         if configuration is not None:
             prefix = {**direct, "series": direct["series"][:args.split]}
-            writer_fields, writer_failures = compare_reports(prefix, writer_report, 0, strict_comparison, model)
+            writer_fields, writer_failures = compare_reports(
+                prefix, writer_report, 0, strict_comparison, model, **treatments)
             summary.update(writer_fields=writer_fields, writer_failed_comparisons=writer_failures)
             failures.extend(writer_failures)
         summary.update(fields=fields, failed_comparisons=failures, status="FAIL" if failures else "PASS")
@@ -385,6 +400,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=600, help="process timeout in seconds")
     parser.add_argument("--continuous-report", type=Path, help="reuse a report produced by this script with matching run-status.json")
     parser.add_argument("--les-model", choices=LES_MODELS, default="none")
+    add_les_treatment_arguments(parser)
     parser.add_argument("--les-seed", type=Path, help="three-dimensional initial face flux file for LES")
     parser.add_argument("--les-filter", choices=("full", "ik"))
     parser.add_argument("--les-average", choices=("local", "i", "j", "k", "ik"))

@@ -36,6 +36,7 @@ using amrex::ParallelDescriptor::IOProcessorNumber;
 constexpr char magic_v1[] = "avwis-general-checkpoint-v1";
 constexpr char magic_v2[] = "avwis-general-checkpoint-v2";
 constexpr char magic_v3[] = "avwis-general-checkpoint-v3";
+constexpr char magic_v4[] = "avwis-general-checkpoint-v4";
 constexpr char scheme[] = "general-crank-nicolson-full-midpoint-v1";
 constexpr char compatible_scheme[] = "compatible-cell-implicit-midpoint-v1";
 constexpr char const* flux_names[]{"Fx", "Fy", "Fz"};
@@ -176,8 +177,11 @@ void publish(fs::path const& staged, fs::path const& path)
 std::string contract(GeneralCheckpointIdentity const& id)
 {
     std::ostringstream out;
-    out << std::setprecision(std::numeric_limits<Real>::max_digits10)
-        << (id.les.model != LESModel::None ? magic_v3 : use_v1(id) ? magic_v1 : magic_v2) << '\n';
+    char const* version = magic_v2;
+    if (has_opt_in_les_treatment(id.les)) version = magic_v4;
+    else if (id.les.model != LESModel::None) version = magic_v3;
+    else if (use_v1(id)) version = magic_v1;
+    out << std::setprecision(std::numeric_limits<Real>::max_digits10) << version << '\n';
     if (use_v1(id)) {
         out << (id.local_conservation ? compatible_scheme : scheme);
         if (id.energy_constraint) out << "+midpoint-energy-v1";
@@ -192,6 +196,10 @@ std::string contract(GeneralCheckpointIdentity const& id)
             << ' ' << id.les.epsilon;
         // Ucat and inlet history were reconstructed with this face arithmetic.
         if (id.vwis_stencil) out << " vwis-reconstruction-area-v1";
+        if (has_opt_in_les_treatment(id.les)) {
+            out << '\n' << les_time_name(id.les.time_treatment) << ' '
+                << les_wall_name(id.les.wall_treatment);
+        }
     }
     out << '\n' << MetricData::discretization_version << '\n'
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real)
@@ -346,7 +354,8 @@ GeneralPressureSample read_general_checkpoint(
     });
     auto const prefix = contract(id);
     if (header.compare(0, prefix.size(), prefix) != 0) {
-        bool const les_contract = id.les.model != LESModel::None || header.rfind(magic_v3, 0) == 0;
+        bool const les_contract = id.les.model != LESModel::None ||
+            header.rfind(magic_v3, 0) == 0 || header.rfind(magic_v4, 0) == 0;
         require(false, les_contract ?
                 "geometry, boundary, precision, or advance contract mismatch (including LES controls)" :
                 "geometry, boundary, precision, or advance contract mismatch");

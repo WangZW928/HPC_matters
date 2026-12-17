@@ -18,6 +18,9 @@ LESOptions read_general_les_options(amrex::ParmParse const& input);
 char const* les_model_name(LESModel model);
 char const* les_filter_name(LESFilter filter);
 char const* les_average_name(LESAverage average);
+char const* les_time_name(LESTimeTreatment treatment);
+char const* les_wall_name(LESWallTreatment treatment);
+bool has_opt_in_les_treatment(LESOptions const& options);
 
 // The options are a top-level report field; the statistics are the contents
 // of a step's LES object, to which a full report can append field arrays.

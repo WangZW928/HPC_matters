@@ -26,6 +26,9 @@ struct GeneralAdvanceGeometry {
     // An explicit VWiS discretization uses these pressure coefficients and
     // traction on the same mesh as the integrated area and cell volume.
     VWiSFaceMetrics const* vwis_face_metrics = nullptr;
+    // Minimum positive inward projection distance from each valid cell center
+    // to the no-slip wall-face tangent planes in its logical columns.
+    amrex::MultiFab const* wall_distance = nullptr;
 };
 
 enum class VWiSTimeScheme { CrankNicolson, BDF2 };
@@ -115,8 +118,8 @@ struct GeneralAdvanceResult {
  * the integrated viscous dissipation. The constraint and the power audit
  * require unforced flow with periodic or homogeneous stationary walls.
  * The scalar correction can change total linear momentum on periodic grids.
- * With LES, the incoming reconstructed velocity determines the coefficients
- * once, and all momentum evaluations in this step use that eddy viscosity.
+ * Crank–Nicolson with implicit LES evaluates the closure at both velocity
+ * endpoints. Frozen LES uses the incoming eddy viscosity for all evaluations.
  * An optional LES snapshot receives valid old-endpoint fields only on success.
  * A supplied pressure workspace also retains setup across time steps.
  */
@@ -191,8 +194,9 @@ struct VWiSIncrementalDiagnostics {
  * with inlets requires a separate copy of the previous velocity endpoint in
  * history. State, history, and diagnostics remain intact on failure. A
  * pressure workspace can retain setup across steps and retries independently
- * of checkpoint data. LES also uses the old momentum boundary data and
- * retains those coefficients throughout the predictor, including BDF2.
+ * of checkpoint data. Implicit LES uses the old and predictor closures
+ * in CN and only the predictor closure in BDF2. Old LES diagnostics use
+ * the incoming momentum boundary data with either time treatment.
  */
 VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
     GeneralAdvanceState& state, GeneralAdvanceGeometry const& grid,
