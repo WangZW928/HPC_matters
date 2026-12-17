@@ -18,6 +18,7 @@ from vwis_turbulent_channel_audit import check_mac_restart_source, mac_source_id
 METHODS = ("vwis_cn", "vwis_bdf2")
 FIELDS = ("Ucat", "F", "P")
 ORDER_RANGE = (1.9, 2.1)
+NEAR_WALL_Y_PLUS = 50
 # The host-serialized AMReX 26.04 VisMF checkpoint holds one native IEEE
 # little-endian binary64 FAB per field on a single box. Both CPU and CUDA
 # use this serialization. Reject other layouts and encodings.
@@ -85,10 +86,14 @@ def check_checkpoint(directory, row, method):
     return sha256(path)
 
 
-def physical_rms(values, widths):
+def weighted_cell_square(values, widths):
     require(values.ndim == 4 and values.shape[2] == len(widths), "cell field does not match the wall-normal mesh")
     mean_square = np.mean(np.square(values), axis=(0, 1, 3))
-    return float(np.sqrt(np.sum(mean_square*widths)/sum(widths)))
+    return np.sum(mean_square*widths)
+
+
+def physical_rms(values, widths):
+    return float(np.sqrt(weighted_cell_square(values, widths)/sum(widths)))
 
 
 def align_pressure(lower, upper, widths, t, lo, hi):
@@ -125,24 +130,120 @@ def endpoint_fields(directory, shape, lx, lz, widths, div_tolerance):
     return {"Ucat": u, "F": unique_flux}, divergence
 
 
-def refinement_orders(samples, steps, widths):
+def order_from_differences(jumps, coarsest_rms, steps, name):
+    floor = 512*np.finfo(np.float64).eps*coarsest_rms
+    require(math.isfinite(floor) and all(math.isfinite(x) for x in jumps), f"{name}: nonfinite refinement signal")
+    triples = []
+    for n, (a, b) in enumerate(zip(jumps, jumps[1:])):
+        ratio = a/b if min(a, b) > floor else None
+        if ratio is not None and (ratio <= 0 or not math.isfinite(ratio)):
+            ratio = None
+        order = math.log2(ratio) if ratio is not None else None
+        triples.append({"steps": list(steps[n:n+3]), "ratio": ratio, "observed_order": order,
+                        "second_order": order is not None and ORDER_RANGE[0] <= order <= ORDER_RANGE[1]})
+    return {"successive_differences_rms": jumps, "signal_floor_rms": floor, "triples": triples}
+
+
+def refinement_orders(samples, steps, widths, *, additional_norms=None):
     result = {}
     for name in FIELDS:
-        def rms(a):
-            if name == "F":
+        if name == "F":
+            def rms(a):
                 return float(np.sqrt(np.mean(np.square(a))))
-            return physical_rms(a, widths)
-        jumps = [rms(left[name]-right[name]) for left, right in zip(samples, samples[1:])]
-        floor = 512*np.finfo(np.float64).eps*rms(samples[0][name])
-        require(math.isfinite(floor) and all(math.isfinite(x) for x in jumps), f"{name}: nonfinite refinement signal")
-        triples = []
-        for n, (a, b) in enumerate(zip(jumps, jumps[1:])):
-            ratio = a/b if min(a, b) > floor else None
-            order = math.log2(ratio) if ratio is not None else None
-            triples.append({"steps": list(steps[n:n+3]), "ratio": ratio, "observed_order": order,
-                            "second_order": order is not None and ORDER_RANGE[0] <= order <= ORDER_RANGE[1]})
-        result[name] = {"successive_differences_rms": jumps, "signal_floor_rms": floor, "triples": triples}
+        else:
+            def rms(a):
+                return physical_rms(a, widths)
+        norms = {name: rms, **(additional_norms or {}).get(name, {})}
+        jumps = {key: [] for key in norms}
+        for left, right in zip(samples, samples[1:]):
+            delta = left[name]-right[name]
+            for key, norm in norms.items():
+                jumps[key].append(norm(delta))
+        for key, norm in norms.items():
+            result[key] = order_from_differences(jumps[key], norm(samples[0][name]), steps, key)
     return result
+
+
+def channel_refinement_orders(samples, steps, widths, runs):
+    require(len(samples) == len(steps) == len(runs) >= 3, "incomplete near-wall refinement levels")
+    geometry = runs[0]
+    nx, ny, nz = geometry["shape"]
+    require(all(type(n) is int and n > 0 for n in (nx, ny, nz)) and ny >= 2,
+            "invalid near-wall cell shape")
+    faces = np.asarray(geometry["y_faces"], dtype=float)
+    centers = np.asarray(geometry["y_centers"], dtype=float)
+    retau, nu = geometry["retau"], geometry["viscosity"]
+    require(faces.shape == (ny+1,) and centers.shape == (ny,)
+            and np.isfinite(faces).all() and np.isfinite(centers).all()
+            and all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (retau, nu)),
+            "invalid near-wall mesh or flow parameters")
+    dy = np.diff(faces)
+    half_height = (faces[-1]-faces[0])/2
+    tolerance = 8*np.finfo(np.float64).eps
+    require(np.isfinite(dy).all() and np.all(dy > 0) and math.isclose(half_height, 1, rel_tol=tolerance)
+            and np.array_equal(widths, dy) and np.all(faces[:-1] < centers) and np.all(centers < faces[1:])
+            and np.array_equal(centers, .5*(faces[:-1]+faces[1:])),
+            "invalid near-wall wall-normal geometry or cell midpoints")
+    require(math.isclose(retau*nu, 1, rel_tol=tolerance), "near-wall Re_tau and viscosity disagree with unit channel forcing")
+    y_plus = retau*(np.minimum(centers-faces[0], faces[-1]-centers)/half_height)
+    selected = y_plus <= NEAR_WALL_Y_PLUS
+    indices = np.flatnonzero(selected)
+    edges = np.flatnonzero(np.diff(np.r_[False, selected, False]))
+    slabs = [slice(lo, hi) for lo, hi in zip(edges[::2], edges[1::2])]
+    selected_width = float(np.sum(dy[selected]))
+    factors = (2*nu/dy[0], -2*nu/dy[-1])
+    require(all(math.isfinite(x) and x != 0 for x in factors), "invalid near-wall shear factors")
+
+    def wall_planes(velocity):
+        return velocity[0, :, 0, :], velocity[0, :, -1, :]
+
+    def wall_shear_rms(velocity):
+        # The two walls have the same x-z face area. Each face in both
+        # planes therefore contributes equally to the streamwise shear RMS.
+        squares = [np.mean(np.square(scale*plane)) for scale, plane in zip(factors, wall_planes(velocity))]
+        return float(np.sqrt(sum(squares)/2))
+
+    def near_cell_rms(values):
+        # Slice whole layers selected by the actual center distances. This
+        # retains each layer's full physical volume, including at the cutoff.
+        square = sum(weighted_cell_square(values[:, :, slab, :], dy[slab]) for slab in slabs)
+        return float(np.sqrt(square/selected_width))
+
+    wall_means = []
+    geometry_keys = ("shape", "y_faces", "y_centers", "retau", "viscosity")
+    for step, fields, row in zip(steps, samples, runs):
+        require(all(row[key] == geometry[key] for key in geometry_keys), "near-wall mesh changed between levels")
+        velocity, pressure = fields["Ucat"], fields["P"]
+        require(velocity.shape == (3, nz, ny, nx) and pressure.shape == (1, nz, ny, nx),
+                "near-wall fields do not match the channel mesh")
+        means = [float(scale*np.mean(plane)) for scale, plane in zip(factors, wall_planes(velocity))]
+        for side, mean in zip(("lower", "upper"), means):
+            expected = row[f"wall_shear_{side}"]
+            require(type(expected) in (int, float) and math.isfinite(expected) and math.isfinite(mean)
+                    and math.isclose(mean, expected, rel_tol=5e-12, abs_tol=5e-12),
+                    f"{step} steps: reconstructed {side} wall shear mean disagrees with endpoint report")
+        wall_means.append({"steps": step, "lower": means[0], "upper": means[1]})
+
+    additional_norms = {"Ucat": {"wall_shear": wall_shear_rms}}
+    if slabs:
+        additional_norms["Ucat"]["near_wall_Ucat"] = near_cell_rms
+        # Pressure has already been aligned and gauged on the full mesh.
+        additional_norms["P"] = {"near_wall_P": near_cell_rms}
+    orders = refinement_orders(samples, steps, widths, additional_norms=additional_norms)
+    near_fields = {"wall_shear": {"status": "available", **orders.pop("wall_shear")}}
+    for name in ("Ucat", "P"):
+        near_fields[name] = ({"status": "available", **orders.pop("near_wall_"+name)} if slabs else
+                             {"status": "unavailable", "reason": f"no cell center with y+ at most {NEAR_WALL_Y_PLUS}"})
+    return orders, {
+        "y_plus_limit": NEAR_WALL_Y_PLUS,
+        "selected_cell_indices": indices.tolist(),
+        "selected_wall_normal_width": selected_width,
+        "wall_shear_means": wall_means,
+        "fields": near_fields,
+        "all_orders_second_order": all(field["status"] == "available"
+                                       and all(t["second_order"] for t in field["triples"])
+                                       for field in near_fields.values()),
+    }
 
 
 def launch(args, directory, controls):
@@ -250,6 +351,7 @@ def run_level(args, work, seed, method, n):
                 "streamwise_acceleration": report["streamwise_acceleration"], "y_faces": report["y_faces"],
                 "y_centers": report["y_centers"], "mac_source": report["initial_checkpoint"], "les": report["les"],
                 "pressure_bracket": [lo, hi], "velocity_time": row["time"], "max_serialized_divergence": divergence,
+                "wall_shear_lower": row["wall_shear_lower"], "wall_shear_upper": row["wall_shear_upper"],
                 "report_sha256": sha256(directory/"run.json"), "checkpoint_header_sha256": checkpoint_sha}
     if following_sha is not None:
         metadata["following_checkpoint_header_sha256"] = following_sha
@@ -269,7 +371,10 @@ def main():
     parser.add_argument("--preconditioner", choices=("geometric_mg", "diagonal", "normal_ldlt"), default="geometric_mg")
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--timeout", type=int, default=1800, help="time limit for one executable launch in seconds")
-    parser.add_argument("--require-second-order", action="store_true", help="fail unless every observed order is in [1.9,2.1]")
+    parser.add_argument("--require-second-order", action="store_true",
+                        help="fail unless every full-domain Ucat, F and P order is in [1.9,2.1]")
+    parser.add_argument("--require-near-wall-second-order", action="store_true",
+                        help="fail if near-wall velocity, aligned pressure or wall shear is unavailable or outside [1.9,2.1]")
     args = parser.parse_args()
     if not (0 < args.final_time < math.inf and args.timeout > 0 and args.box_size > 0 and
             len(args.steps) >= 3 and min(args.steps) >= 2 and
@@ -283,6 +388,7 @@ def main():
     print(f"Native turbulent time-refinement evidence in {work}", flush=True)
     summary = {"status": "FAIL", "final_time": args.final_time, "steps": list(args.steps), "order_range": ORDER_RANGE,
                "backend": args.backend, "require_second_order": args.require_second_order,
+               "require_near_wall_second_order": args.require_near_wall_second_order,
                "rms": {"Ucat": "physical cell volume", "F": "unique integrated faces", "P": "physical volume, zero mean"},
                "methods": {}}
     try:
@@ -308,13 +414,17 @@ def main():
                 require(common == contract, "mesh, LES controls or MAC source changed between refinement runs")
                 samples.append(fields)
                 record["runs"].append(metadata)
-            record["fields"] = refinement_orders(samples, args.steps, widths)
+            record["fields"], record["near_wall"] = channel_refinement_orders(samples, args.steps, widths, record["runs"])
         require(sha256(seed) == summary["initial_checkpoint_sha256"] and
                 sha256(args.exe) == summary["executable_sha256"], "solver executable or saved MAC input changed")
         second_order = all(t["second_order"] for method in summary["methods"].values()
                            for field in method["fields"].values() for t in field["triples"])
+        near_second_order = all(method["near_wall"]["all_orders_second_order"] for method in summary["methods"].values())
         summary["all_orders_second_order"] = second_order
+        summary["all_near_wall_orders_second_order"] = near_second_order
         require(second_order or not args.require_second_order, "at least one observed order is outside [1.9,2.1] or unresolved")
+        require(near_second_order or not args.require_near_wall_second_order,
+                "at least one near-wall order is unavailable, unresolved or outside [1.9,2.1]")
         summary["status"] = "PASS"
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         summary["error"] = str(error)
