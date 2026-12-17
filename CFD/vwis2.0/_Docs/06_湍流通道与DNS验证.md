@@ -155,7 +155,27 @@ run_channel_restart() {
 }
 ~~~
 
-`channel_gpu_aware_mpi=0` 经页锁定主机内存交换。`1` 直接把设备指针交给 MPI，要求运行时支持 CUDA 缓冲区，实际传输路线由 MPI 选择。切换前在相同分配中运行 `python3 -B "$src/tests/turbulent_channel_dual_gpu.py" --exe "$AVWIS_BUILD/avwis_turbulent_channel" --work "$work/aware-check" --mpi-exec mpirun --gpu-aware-mpi`。两种方式的[数据依赖和时间对照](05_可移植性与GPU优化分析.md#平板通道的投影与统计)只适用于交错网格驱动器。
+双卡有三种传输配置。两项开关都默认为 0，且不能同时取 1。单卡不设置这两项。
+
+| `channel_shared_pinned` | `channel_gpu_aware_mpi` | 主循环的数据路径 |
+| ---: | ---: | --- |
+| 0 | 0 | 普通页锁定主机缓冲，MPI 传输有效载荷 |
+| 1 | 0 | 两进程通过同一节点的 MPI 共享窗口交换数据，MPI 点对点通信只传序号和字节数 |
+| 0 | 1 | 把 CUDA 设备指针交给 MPI，运行时须支持 CUDA 缓冲区。实际传输路径取决于 MPI 配置 |
+
+双 A100 的[五轮对照](05_可移植性与GPU优化分析.md#同节点双卡性能)使用第二行配置。先确认运行时支持 MPI 共享窗口和 `MPI_WIN_UNIFIED`，两个进程都支持 `cudaHostRegister`，锁页额度充足。显式选择后若注册失败，程序会报错退出。可将两个开关恢复为 0 使用普通缓冲。
+
+~~~bash
+python3 -B "$src/tests/turbulent_channel_dual_gpu.py" \
+  --exe "$AVWIS_BUILD/avwis_turbulent_channel" --work "$work/shared-check" \
+  --mpi-exec mpirun --shared-pinned
+~~~
+
+回归通过后，在 `run_channel_restart` 中 `channel_gpus=2` 后加上 `channel_shared_pinned=1`，保持 `channel_gpu_aware_mpi=0`。日志中应有 `shared pinned host`。若使用 CUDA-aware MPI，将上面的回归选项改为 `--gpu-aware-mpi`，选择独立测试目录，并在运行时按表中第三行设置。两种可选路径都要先验证所用的 MPI 运行环境。
+
+发布前用单卡结果验证了三种传输配置。`full512` 从第 22,400 步恢复后推进 256 步，三组终态检查点均与单卡逐字节一致，数值诊断最大绝对差为 0。另用共享缓冲检查输出冲突。若写入进程发现采样文件已存在，双进程会报错退出，保留原文件，不生成成功报告。异常展开期间跳过需要对端参与的窗口释放，避免写入进程在通知其他进程终止前阻塞。
+
+还从正式结果 `T=60`（第 192,000 步）在独立目录做了带统计的重启测试。单卡连续推进 256 步。双卡在第 192,128 步保存尚未完成的动量收支窗口，重启后于第 192,160 步输出唯一一条完整的 160 步采样，至第 192,256 步保留下一窗口的 96 步累积量。采样记录与终态检查点均与单卡逐字节一致，终态和采样诊断最大绝对差为 0，最大绝对散度约为 $1.00\times10^{-13}$。测试未向正式轨迹追加数据。
 
 ### 近壁一维能谱
 
