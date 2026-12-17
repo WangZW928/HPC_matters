@@ -68,13 +68,14 @@ def sample_rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def verify_bindings(output, gpu_aware):
+def verify_bindings(output, gpu_aware, shared_pinned):
     matches = re.findall(r"Channel rank=(\d) cuda_device=(\d+) cuda_uuid=([0-9a-f]{32}) "
                          r"y=\[(\d+),(\d+)\)", output)
     require([(rank, begin, end) for rank, _, _, begin, end in matches]
             == [("0", "0", "7"), ("1", "7", "15")], f"Unexpected slab assignment\n{output}")
     require(matches[0][2] != matches[1][2], f"CUDA UUIDs overlap\n{output}")
-    require("channel_gpus=2" in output and f"channel_gpu_aware_mpi={int(gpu_aware)}" in output,
+    require("channel_gpus=2" in output and f"channel_gpu_aware_mpi={int(gpu_aware)}" in output
+            and f"channel_shared_pinned={int(shared_pinned)}" in output,
             f"Unexpected GPU count or transport mode\n{output}")
 
 
@@ -85,7 +86,8 @@ def audit(args, work):
             command = [args.mpi_exec, args.mpi_numproc_flag, str(ranks), *args.mpi_preflag,
                        *command, *args.mpi_postflag]
         if dual:
-            command += ["channel_gpus=2", f"channel_gpu_aware_mpi={int(args.gpu_aware_mpi)}"]
+            command += ["channel_gpus=2", f"channel_gpu_aware_mpi={int(args.gpu_aware_mpi)}",
+                        f"channel_shared_pinned={int(args.shared_pinned)}"]
         command += settings
         launch_env = os.environ.copy() if env is None else env
         launch_env["AMREX_THE_ARENA_INIT_SIZE"] = "134217728"
@@ -97,7 +99,7 @@ def audit(args, work):
         else:
             require(result.returncode == 0, f"{command}\n{result.stdout}")
             if dual:
-                verify_bindings(result.stdout, args.gpu_aware_mpi)
+                verify_bindings(result.stdout, args.gpu_aware_mpi, args.shared_pinned)
 
     seed = ("nx=13", "ny=15", "nz=11", "steps=3", "spinup=4", "sample_interval=6")
     run(*seed, "report=seed.json", "checkpoint=seed.chk")
@@ -141,6 +143,13 @@ def audit(args, work):
         expected_error="channel_gpu_aware_mpi=1 requires channel_gpus=2")
     run("channel_gpus=2", "channel_gpu_aware_mpi=2", "report=invalid.json", ranks=2,
         expected_error="channel_gpu_aware_mpi must be 0 or 1")
+    run("channel_shared_pinned=1", "report=invalid.json",
+        expected_error="channel_shared_pinned=1 requires channel_gpus=2")
+    run("channel_gpus=2", "channel_shared_pinned=2", "report=invalid.json", ranks=2,
+        expected_error="channel_shared_pinned must be 0 or 1")
+    run("channel_gpus=2", "channel_shared_pinned=1", "channel_gpu_aware_mpi=1",
+        "report=invalid.json", ranks=2,
+        expected_error="channel_shared_pinned=1 and channel_gpu_aware_mpi=1 are mutually exclusive")
     run("channel_gpus=2", "report=invalid.json",
         expected_error="channel_gpus=2 requires exactly two ranks")
     run("report=invalid.json", ranks=2,
@@ -163,7 +172,9 @@ def main():
     parser.add_argument("--mpi-numproc-flag", default="-n")
     parser.add_argument("--mpi-preflag", action="append", default=[])
     parser.add_argument("--mpi-postflag", action="append", default=[])
-    parser.add_argument("--gpu-aware-mpi", action="store_true")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--gpu-aware-mpi", action="store_true")
+    transport.add_argument("--shared-pinned", action="store_true")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.work) as name:

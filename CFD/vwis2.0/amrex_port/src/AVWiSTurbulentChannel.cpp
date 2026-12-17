@@ -49,6 +49,8 @@ Execution
   channel_gpus=2          Use two CUDA MPI ranks on one node, one GPU per rank
   channel_gpu_aware_mpi   With two GPUs, 0 stages transfers in pinned host memory (default)
                           and 1 uses CUDA-aware MPI
+  channel_shared_pinned   With two GPUs, 1 uses shared pinned host buffers instead of MPI
+                          payload transfers (default 0). Requires channel_gpu_aware_mpi=0
 
 Grid and physics
   nx=96 ny=64 nz=64      Streamwise, wall-normal and spanwise cell counts
@@ -88,6 +90,17 @@ int read_gpu_count()
     }
     if (gpu_aware_mpi == 1 && gpus != 2) {
         throw std::runtime_error("channel_gpu_aware_mpi=1 requires channel_gpus=2");
+    }
+    int shared_pinned = 0;
+    p.query("channel_shared_pinned",shared_pinned);
+    if (shared_pinned != 0 && shared_pinned != 1) {
+        throw std::runtime_error("channel_shared_pinned must be 0 or 1");
+    }
+    if (shared_pinned == 1 && gpus != 2) {
+        throw std::runtime_error("channel_shared_pinned=1 requires channel_gpus=2");
+    }
+    if (shared_pinned == 1 && gpu_aware_mpi == 1) {
+        throw std::runtime_error("channel_shared_pinned=1 and channel_gpu_aware_mpi=1 are mutually exclusive");
     }
 #if !defined(AMREX_USE_CUDA) || !defined(AMREX_USE_MPI)
     if (gpus == 2) {
@@ -632,12 +645,17 @@ void run_channel()
         print_progress(o,state,statistics);
     }
 
+    std::optional<amrex::FArrayBox> next_velocity;
+    if (slab != nullptr && state.step < o.steps) {
+        next_velocity.emplace(mesh.velocity_box,3,amrex::The_Device_Arena());
+    }
     const auto start = std::chrono::steady_clock::now();
     while (state.step < o.steps) {
         ++state.step;
         auto* active_budget = state.step > o.spinup ? budget.get() : nullptr;
         if (slab != nullptr) {
-            advance_channel_slab_step(velocity,residual,eddy,active_budget,pressure,mesh,o.dt,*slab);
+            advance_channel_slab_step(velocity,*next_velocity,residual,eddy,active_budget,
+                                      pressure,mesh,o.dt,*slab);
         } else {
             advance_channel_step(velocity,residual,eddy,active_budget,pressure,mesh,o.dt);
         }

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 namespace avwis::channel {
 
@@ -385,9 +386,11 @@ void compute_eddy_region(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocit
     });
 }
 
+template <bool UpdateVelocity = false>
 void channel_residual_region(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
                              const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
-                             const Mesh& mesh, const amrex::Box& region, Real carry, Real weight)
+                             const Mesh& mesh, const amrex::Box& region, Real carry, Real weight,
+                             amrex::Array4<Real> next = {}, Real coefficient = 0.0)
 {
     const auto r = residual.array();
     const auto u = velocity.const_array();
@@ -401,9 +404,17 @@ void channel_residual_region(amrex::FArrayBox& residual, amrex::FArrayBox* face_
         const Real rx = momentum_x(u,nut,g,i,j,k,lower.shear(),upper.shear());
         const Real ry = j == 0 ? 0.0 : momentum_y(u,nut,g,i,j,k);
         const Real rz = momentum_z(u,nut,g,i,j,k);
-        r(i,j,k,x) = carry == 0.0 ? rx : carry*r(i,j,k,x)+rx;
-        r(i,j,k,y) = carry == 0.0 ? ry : carry*r(i,j,k,y)+ry;
-        r(i,j,k,z) = carry == 0.0 ? rz : carry*r(i,j,k,z)+rz;
+        const Real stage_x = carry == 0.0 ? rx : carry*r(i,j,k,x)+rx;
+        const Real stage_y = carry == 0.0 ? ry : carry*r(i,j,k,y)+ry;
+        const Real stage_z = carry == 0.0 ? rz : carry*r(i,j,k,z)+rz;
+        r(i,j,k,x) = stage_x;
+        r(i,j,k,y) = stage_y;
+        r(i,j,k,z) = stage_z;
+        if (UpdateVelocity) {
+            next(i,j,k,x) = u(i,j,k,x)+coefficient*stage_x;
+            next(i,j,k,y) = u(i,j,k,y)+coefficient*stage_y;
+            next(i,j,k,z) = u(i,j,k,z)+coefficient*stage_z;
+        }
         if (collect) {
             accumulate_flux(budget,i,j,k,lower,weight);
             if (j+1 == g.ny) {
@@ -469,17 +480,21 @@ void advance_channel_step(amrex::FArrayBox& velocity, amrex::FArrayBox& residual
     }
 }
 
-void advance_channel_slab_step(amrex::FArrayBox& velocity, amrex::FArrayBox& residual,
-                               amrex::FArrayBox& eddy, amrex::FArrayBox* face_budget,
+void advance_channel_slab_step(amrex::FArrayBox& velocity, amrex::FArrayBox& next_velocity,
+                               amrex::FArrayBox& residual, amrex::FArrayBox& eddy,
+                               amrex::FArrayBox* face_budget,
                                ChannelProjection& pressure, const Mesh& mesh,
                                Real dt, ChannelSlab& slab)
 {
     const auto cells = slab_cells(mesh.cells,slab);
     for (int stage = 0; stage < 3; ++stage) {
         compute_slab_eddy(eddy,velocity,mesh,slab);
-        channel_residual_region(residual,face_budget,velocity,eddy,mesh,cells,
-                                rk_carry[stage],rk_flux_weight[stage]);
-        add_residual(velocity,residual,cells,dt*rk_update[stage]);
+        // The stencil reads only the old field. Reuse its storage as the
+        // destination after this stage, without copying either FAB.
+        channel_residual_region<true>(residual,face_budget,velocity,eddy,mesh,cells,
+                                      rk_carry[stage],rk_flux_weight[stage],
+                                      next_velocity.array(),dt*rk_update[stage]);
+        std::swap(velocity,next_velocity);
         fill_slab_local_boundary(velocity,mesh,slab);
         // The upper slab owns the shared y face. Its tentative value is needed
         // by divergence on the last lower-slab cell before projection.

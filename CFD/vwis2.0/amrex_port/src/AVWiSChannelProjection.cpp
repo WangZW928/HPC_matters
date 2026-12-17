@@ -147,27 +147,58 @@ void solve_slab_pressure(ChannelSlab& slab, MeshView g, int modes,
     auto* received_zero_rhs = received_plane+modes;
     const bool lower = slab.lower();
 
-    const int work = lower ? std::max(modes,rows) : rows;
+    // Start at the spectral tail so its forward values and the packed zero
+    // mode are contiguous in the first message. Mode zero stays in the head.
+    const int tail_modes = modes/2;
+    const int head_modes = modes-tail_modes;
+    const int work = lower ? std::max(tail_modes,rows) : rows;
     amrex::ParallelFor(work,[=] AMREX_GPU_DEVICE(int n) noexcept {
         if (n < rows) {
             zero_rhs[n] = spectral[n*modes];
         }
-        if (lower && n > 0 && n < modes) {
-            eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,n,begin,end,
+        if (lower && n < tail_modes) {
+            eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,head_modes+n,begin,end,
                                     cufftDoubleComplex{0.0,0.0});
         }
     });
 
-    // Forward elimination crosses the interface once. The reverse exchange
-    // carries the upper slab's solved first plane for lower back substitution.
-    // exchange completes the producing stream before MPI and makes the
-    // received data available to that stream before returning.
     const int peer_rows = g.ny-rows;
+    const auto tail_bytes = tail_modes*complex_bytes;
+    const auto head_bytes = head_modes*complex_bytes;
     if (lower) {
-        slab.exchange(last_plane,(modes+rows)*complex_bytes,
-                        received_zero_rhs,peer_rows*complex_bytes);
-        slab.exchange(nullptr,0,received_plane,modes*complex_bytes);
-        amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+        slab.exchange(last_plane+head_modes,tail_bytes+rows*complex_bytes,
+                      received_zero_rhs,peer_rows*complex_bytes);
+    } else {
+        slab.exchange(zero_rhs,rows*complex_bytes,
+                      received_plane+head_modes,tail_bytes+peer_rows*complex_bytes);
+    }
+
+    if (tail_modes == 0) {
+        amrex::ParallelFor(1,[=] AMREX_GPU_DEVICE(int) noexcept {
+            solve_zero_mode(spectral,received_zero_rhs,g,modes,begin,end);
+        });
+        return;
+    }
+
+    // While the upper slab solves the tail, the lower slab eliminates the
+    // head. The next exchange hands off both results in a single round.
+    // Each exchange makes the preceding work visible to the peer.
+    if (lower) {
+        amrex::ParallelFor(head_modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+            if (mode > 0) {
+                eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,mode,begin,end,
+                                        cufftDoubleComplex{0.0,0.0});
+            }
+        });
+        slab.exchange(last_plane,head_bytes,received_plane+head_modes,tail_bytes);
+
+        // The lower tail back substitution now overlaps the upper head solve.
+        amrex::ParallelFor(tail_modes,[=] AMREX_GPU_DEVICE(int n) noexcept {
+            const int mode = head_modes+n;
+            substitute_pressure_rows(spectral,scaled_upper,modes,mode,rows,received_plane[mode]);
+        });
+        slab.exchange(nullptr,0,received_plane,head_bytes);
+        amrex::ParallelFor(head_modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
             if (mode == 0) {
                 solve_zero_mode(spectral,received_zero_rhs,g,modes,begin,end);
             } else {
@@ -175,9 +206,14 @@ void solve_slab_pressure(ChannelSlab& slab, MeshView g, int modes,
             }
         });
     } else {
-        slab.exchange(zero_rhs,rows*complex_bytes,
-                        received_plane,(modes+peer_rows)*complex_bytes);
-        amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+        amrex::ParallelFor(tail_modes,[=] AMREX_GPU_DEVICE(int n) noexcept {
+            const int mode = head_modes+n;
+            const auto last = eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,mode,
+                                                      begin,end,received_plane[mode]);
+            substitute_pressure_rows(spectral,scaled_upper,modes,mode,rows-1,last);
+        });
+        slab.exchange(spectral+head_modes,tail_bytes,received_plane,head_bytes);
+        amrex::ParallelFor(head_modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
             if (mode == 0) {
                 solve_zero_mode(spectral,received_zero_rhs,g,modes,begin,end);
             } else {
@@ -186,7 +222,7 @@ void solve_slab_pressure(ChannelSlab& slab, MeshView g, int modes,
                 substitute_pressure_rows(spectral,scaled_upper,modes,mode,rows-1,last);
             }
         });
-        slab.exchange(spectral,modes*complex_bytes,nullptr,0);
+        slab.exchange(spectral,head_bytes,nullptr,0);
     }
 }
 #endif
