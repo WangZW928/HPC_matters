@@ -22,7 +22,8 @@
 namespace vwis_channel {
 namespace {
 namespace fs = std::filesystem;
-constexpr char version[] = "avwis-vwis-turbulent-channel-checkpoint-v1";
+constexpr char version_v1[] = "avwis-vwis-turbulent-channel-checkpoint-v1";
+constexpr char version_v2[] = "avwis-vwis-turbulent-channel-checkpoint-v2";
 
 std::ifstream open_metadata(fs::path const& path)
 {
@@ -39,9 +40,10 @@ std::string contract_text(NativeContract const& contract)
 {
     auto const& grid = contract.mac.grid;
     auto const& origin = contract.mac;
+    bool const damped = contract.wall_damping == WallDamping::VanDriest;
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<amrex::Real>::max_digits10)
-        << version << ' ' << contract.run_id << ' '
+        << (damped ? version_v2 : version_v1) << ' ' << contract.run_id << ' '
         << grid.nx << ' ' << grid.ny << ' ' << grid.nz << ' '
         << grid.lx << ' ' << grid.lz << ' ' << grid.stretch << ' '
         << grid.retau << ' ' << grid.cs << ' ' << grid.dt << ' '
@@ -51,6 +53,7 @@ std::string contract_text(NativeContract const& contract)
         << contract.dt << ' ' << contract.time_scheme << ' ' << contract.les_model << ' '
         << contract.les_filter << ' ' << contract.les_average << ' '
         << contract.cs2 << ' ' << contract.max_cs2 << ' ' << contract.epsilon;
+    if (damped) out << " van_driest " << van_driest_a_plus;
     return out.str();
 }
 
@@ -83,8 +86,17 @@ NativeContract read_native_contract(std::string const& directory)
                 >> contract.dt >> contract.time_scheme >> contract.les_model
                 >> contract.les_filter >> contract.les_average
                 >> contract.cs2 >> contract.max_cs2 >> contract.epsilon) ||
-        schema != version || contract.run_id == 0 || origin.state.run_id == 0 || origin.state.step < 0) {
+        (schema != version_v1 && schema != version_v2) ||
+        contract.run_id == 0 || origin.state.run_id == 0 || origin.state.step < 0) {
         throw std::runtime_error("invalid native turbulent-channel checkpoint contract");
+    }
+    if (schema == version_v2) {
+        std::string damping;
+        int a_plus = 0;
+        if (!(input >> damping >> a_plus) || damping != "van_driest" || a_plus != van_driest_a_plus) {
+            throw std::runtime_error("invalid native channel checkpoint wall damping controls");
+        }
+        contract.wall_damping = WallDamping::VanDriest;
     }
     input >> std::ws;
     if (!input.eof()) throw std::runtime_error("unexpected native turbulent-channel checkpoint metadata");

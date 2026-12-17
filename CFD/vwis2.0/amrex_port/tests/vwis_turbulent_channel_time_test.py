@@ -3,9 +3,11 @@
 
 from contextlib import redirect_stdout
 import io
+import json
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,8 +15,8 @@ import numpy as np
 
 from vwis_turbulent_channel_audit import MAC_TRANSFER_ERRORS, check_mac_restart_source, mac_source_identity
 from vwis_turbulent_channel_time import (
-    FAB_DESCRIPTOR, NODAL, align_pressure, channel_refinement_orders, endpoint_fields, main,
-    order_from_differences, physical_rms, read_fab, refinement_orders,
+    FAB_DESCRIPTOR, NODAL, align_pressure, channel_refinement_orders, check_checkpoint, check_run, endpoint_fields,
+    main, order_from_differences, physical_rms, read_fab, refinement_orders, run_level, sha256,
 )
 
 
@@ -28,6 +30,65 @@ def fixture_fab(directory, name, mesh, field, descriptor=FAB_DESCRIPTOR):
     path = directory/data_name
     path.write_bytes(f"FAB {descriptor}{box} {components}\n".encode() + np.asarray(field, dtype="<f8").tobytes())
     return path
+
+
+def channel_report(method, model, damping, first=0, last=2):
+    dt = .005
+    steps = 2 + (method == "vwis_cn")
+    origin = {"run_id": "17", "step": 40, "time": 2., "dt": .05, "mac_max_divergence": 2e-15,
+              "mac_bulk_velocity": 8., "mac_kinetic_energy": 32., "plane_moment_max_scaled_error": 1e-15,
+              "wall_shear_max_scaled_error": 2e-15}
+    rows = []
+    for step in range(first, last+1):
+        bdf2 = method == "vwis_bdf2" and step > 1
+        pressure_time = step*dt if bdf2 or step == 0 else (step-.5)*dt
+        rows.append({"step": step, "time": step*dt, "pressure_time": pressure_time, "pressure_linf": 0.,
+                     "fluctuation_kinetic_energy": .3, "advance_status": "Converged",
+                     "time_coefficient": 1.5 if bdf2 else 1.,
+                     "wall_shear_lower": .7, "wall_shear_upper": -.7,
+                     "les": {"time": (step-1)*dt, "eddy_viscosity_max": .001}})
+    report = {"schema": "avwis-vwis-turbulent-channel-v1", "status": "COMPLETED" if last == steps else "CHECKPOINTED",
+              "initial_step": first, "stop_after": last, "steps": steps, "time_scheme": method,
+              "nonlinear_solver": "newton_gmres", "backend": "cpu", "box_count": 1, "run_id": "21",
+              "dt": dt, "streamwise_acceleration": 1., "pressure_preconditioner": "geometric_mg",
+              "initialization": "native_checkpoint" if first else "mac_checkpoint",
+              "initial_checkpoint": origin, "shape": [4, 2, 4], "lx": 3., "lz": 2., "stretch": 1., "retau": 200.,
+              "viscosity": .005, "y_faces": [0., 1., 2.], "y_centers": [.5, 1.5],
+              "solver_options": {"divergence_tolerance": 1e-9}, "series": rows,
+              "les": {"model": model, "time_treatment": "implicit", "wall_treatment": "mixing_length",
+                      "filter": "full", "average": "ik" if model == "dynamic" else "local",
+                      "cs2": .01, "max_cs2": .5, "epsilon": 1e-7}}
+    if damping == "van_driest":
+        report.update(schema="avwis-vwis-turbulent-channel-v2", wall_damping=damping, wall_damping_a_plus=26)
+    return report
+
+
+def fixture_channel_checkpoint(directory, report):
+    method, source, les = (report[k] for k in ("time_scheme", "initial_checkpoint", "les"))
+    state = directory/"State"
+    state.mkdir(parents=True)
+    row = report["series"][-1]
+    damped = report.get("wall_damping") == "van_driest"
+    contract = " ".join(map(str, [
+        f"avwis-vwis-turbulent-channel-checkpoint-{'v2' if damped else 'v1'}", report["run_id"], *report["shape"],
+        *[report[k] for k in ("lx", "lz", "stretch", "retau")], .12, source["dt"], source["run_id"], source["step"],
+        *[source[k] for k in ("mac_max_divergence", "mac_bulk_velocity", "mac_kinetic_energy",
+                             "plane_moment_max_scaled_error", "wall_shear_max_scaled_error")],
+        report["dt"], method, *[les[k] for k in ("model", "filter", "average", "cs2", "max_cs2", "epsilon")],
+        *(["van_driest", 26] if damped else []),
+    ]))
+    (directory/"Channel").write_text(contract+"\n")
+    fields = " ".join(str(les[k]) for k in ("model", "filter", "average", "cs2", "max_cs2", "epsilon"))
+    header = ["avwis-general-checkpoint-v4", f"{method} 1 0 0 0 0", fields+" vwis-reconstruction-area-v1",
+              "implicit mixing_length", "avwis-shared-triangle-metric-v1", '"26.04" 3 8 53',
+              f'"mac-tanh-channel" "{contract}"', "4 1 2 0 4 1 ",
+              '"periodic" "periodic" "stationary-no-slip/derived-neumann" "stationary-no-slip/derived-neumann" "periodic" "periodic" ',
+              f"{report['dt']} {report['viscosity']} -1", f"{row['step']} {row['time']} {row['pressure_time']}",
+              "0 -1 -1"]
+    if method == "vwis_bdf2":
+        header.append(f"{row['step']-1} {(row['step']-1)*report['dt']}")
+    (state/"Header").write_text("\n".join(header)+"\n")
+    return state
 
 
 class MacSourceTest(unittest.TestCase):
@@ -145,6 +206,106 @@ class TurbulentTimeTest(unittest.TestCase):
         self.assertTrue(all(t["observed_order"] is None and not t["second_order"] for t in order["F"]["triples"]))
 
 
+class WallDampingTimeTest(unittest.TestCase):
+    def args(self, model, wall_damping):
+        return SimpleNamespace(backend="cpu", preconditioner="geometric_mg", les_model=model, les_filter="full",
+                               wall_damping=wall_damping, final_time=.01, box_size=128)
+
+    def test_report_rejects_missing_malformed_or_mismatched_damping(self):
+        args = self.args("smagorinsky", "van_driest")
+        for corruption in ({"schema": "avwis-vwis-turbulent-channel-v1"}, {"wall_damping": "none"},
+                           {"wall_damping_a_plus": 25}, {"wall_damping_a_plus": "26"}, {"wall_damping_a_plus": math.nan}):
+            report = channel_report("vwis_cn", "smagorinsky", "van_driest")
+            report.update(corruption)
+            with self.subTest(corruption=corruption), self.assertRaisesRegex(RuntimeError, "wall damping configuration"):
+                check_run(report, args, "vwis_cn", 0, 2, 3, .005)
+        legacy = channel_report("vwis_cn", "smagorinsky", "none")
+        with self.assertRaisesRegex(RuntimeError, "wall damping configuration"):
+            check_run(legacy, args, "vwis_cn", 0, 2, 3, .005)
+        self.assertEqual(check_run(legacy, self.args("smagorinsky", "none"), "vwis_cn", 0, 2, 3, .005)["step"], 2)
+        legacy["wall_damping"] = "none"
+        with self.assertRaisesRegex(RuntimeError, "wall damping configuration"):
+            check_run(legacy, self.args("smagorinsky", "none"), "vwis_cn", 0, 2, 3, .005)
+
+    def test_report_rejects_wall_damping_nested_in_les(self):
+        for mode in ("none", "van_driest"):
+            for field, value in (("wall_damping", mode), ("wall_damping_a_plus", 26)):
+                report = channel_report("vwis_cn", "dynamic", mode)
+                report["les"][field] = value
+                with self.subTest(mode=mode, field=field), self.assertRaisesRegex(RuntimeError, "wall damping configuration"):
+                    check_run(report, self.args("dynamic", mode), "vwis_cn", 0, 2, 3, .005)
+
+    def test_checkpoint_modes_and_corruption(self):
+        for mode in ("none", "van_driest"):
+            for method in ("vwis_cn", "vwis_bdf2"):
+                with self.subTest(mode=mode, method=method), tempfile.TemporaryDirectory() as temporary:
+                    report = channel_report(method, "dynamic", mode)
+                    state = fixture_channel_checkpoint(Path(temporary)/"checkpoint", report)
+                    row = report["series"][-1]
+                    self.assertEqual(check_checkpoint(state, row, method, wall_damping=mode, report=report),
+                                     sha256(state/"Header"))
+                    alternate = "none" if mode == "van_driest" else "van_driest"
+                    with self.assertRaisesRegex(RuntimeError, "checkpoint scheme or wall damping"):
+                        check_checkpoint(state, row, method, wall_damping=alternate, report=report)
+                    path = state/"Header"
+                    header = path.read_text()
+                    for marker in ("", "vwis-reconstruction-area-v0", "vwis-reconstruction-area-v1 extra"):
+                        path.write_text(header.replace("vwis-reconstruction-area-v1", marker))
+                        with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, "reconstruction contract"):
+                            check_checkpoint(state, row, method, wall_damping=mode, report=report)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            report = channel_report("vwis_cn", "smagorinsky", "van_driest")
+            row = report["series"][-1]
+            state = fixture_channel_checkpoint(Path(temporary)/"checkpoint", report)
+            channel = state.parent/"Channel"
+            original, header = channel.read_text(), (state/"Header").read_text()
+            wrong = original.replace("van_driest 26", "van_driest 25")
+            channel.write_text(wrong)
+            with self.assertRaisesRegex(RuntimeError, "differs from State/Header"):
+                check_checkpoint(state, row, "vwis_cn", wall_damping="van_driest", report=report)
+            (state/"Header").write_text(header.replace(original.strip(), wrong.strip()))
+            with self.assertRaisesRegex(RuntimeError, "checkpoint scheme or wall damping"):
+                check_checkpoint(state, row, "vwis_cn", wall_damping="van_driest", report=report)
+            channel.write_text(original)
+            (state/"Header").write_text(header)
+            report["run_id"] = "22"
+            with self.assertRaisesRegex(RuntimeError, "differs from its accepted run report"):
+                check_checkpoint(state, row, "vwis_cn", wall_damping="van_driest", report=report)
+
+    def test_cn_passes_damping_only_to_fresh_driver_and_checks_inherited_effective_settings(self):
+        for mode, model in (("none", "smagorinsky"), ("van_driest", "smagorinsky"), ("van_driest", "dynamic")):
+            for corrupted in (False, True) if mode != "none" else (False,):
+                with self.subTest(mode=mode, model=model, corrupted=corrupted), tempfile.TemporaryDirectory() as temporary:
+                    work = Path(temporary)
+
+                    def launch(_args, directory, controls):
+                        directory.mkdir()
+                        resumed = directory.name.endswith("-next")
+                        expected = ["wall_damping=van_driest"] if mode != "none" and not resumed else []
+                        self.assertEqual([c for c in controls if c.startswith("wall_damping=")], expected)
+                        result_mode = "none" if resumed and corrupted else mode
+                        report = channel_report("vwis_cn", model, result_mode, first=2 if resumed else 0,
+                                                last=3 if resumed else 2)
+                        fixture_channel_checkpoint(directory/("following.chk" if resumed else "endpoint.chk"), report)
+                        (directory/"run.json").write_text(json.dumps(report))
+                        return report
+
+                    with patch("vwis_turbulent_channel_time.launch", side_effect=launch), \
+                         patch("vwis_turbulent_channel_time.endpoint_fields", return_value=({}, 0)), \
+                         patch("vwis_turbulent_channel_time.read_fab", return_value=np.zeros((1, 1, 2, 1))):
+                        if corrupted:
+                            with self.assertRaisesRegex(RuntimeError, "wall damping configuration"):
+                                run_level(self.args(model, mode), work, work/"seed", "vwis_cn", 2)
+                        else:
+                            _, _, metadata = run_level(self.args(model, mode), work, work/"seed", "vwis_cn", 2)
+                            if mode == "van_driest":
+                                self.assertEqual((metadata["wall_damping"], metadata["wall_damping_a_plus"]), (mode, 26))
+                            else:
+                                self.assertNotIn("wall_damping", metadata)
+
+
+
 class NearWallTimeTest(unittest.TestCase):
     def fixture(self, retau=200):
         steps = (8, 16, 32, 64)
@@ -241,10 +402,12 @@ class NearWallTimeTest(unittest.TestCase):
                   "mac_bulk_velocity": 1., "mac_kinetic_energy": .5,
                   "plane_moment_max_scaled_error": 0., "wall_shear_max_scaled_error": 0.}
 
-        def level(_args, _work, _seed, _method, count):
+        def level(args, _work, _seed, _method, count):
             index = steps.index(count)
             metadata = {**runs[index], "lx": 1., "lz": 1., "stretch": 1., "streamwise_acceleration": 1.,
                         "les": {"model": "smagorinsky"}, "mac_source": source}
+            if args.wall_damping != "none":
+                metadata.update(wall_damping=args.wall_damping, wall_damping_a_plus=26)
             return samples[index], widths, metadata
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -258,6 +421,18 @@ class NearWallTimeTest(unittest.TestCase):
                 with self.subTest(options=options), patch("sys.argv", argv+list(options)), \
                         patch("vwis_turbulent_channel_time.run_level", side_effect=level), redirect_stdout(io.StringIO()):
                     self.assertEqual(main(), status)
+            baseline_reports = set(directory.glob("turbulent-time-*/audit.json"))
+            for path in baseline_reports:
+                self.assertNotIn("wall_damping", json.loads(path.read_text()))
+            with patch("sys.argv", argv+["--wall-damping", "van_driest"]), \
+                    patch("vwis_turbulent_channel_time.run_level", side_effect=level), redirect_stdout(io.StringIO()):
+                self.assertEqual(main(), 0)
+            (path,) = set(directory.glob("turbulent-time-*/audit.json")) - baseline_reports
+            report = json.loads(path.read_text())
+            self.assertEqual((report["wall_damping"], report["wall_damping_a_plus"]), ("van_driest", 26))
+            for method in report["methods"].values():
+                self.assertTrue(all(run["wall_damping"] == "van_driest" and run["wall_damping_a_plus"] == 26
+                                    for run in method["runs"]))
 
 
 if __name__ == "__main__":

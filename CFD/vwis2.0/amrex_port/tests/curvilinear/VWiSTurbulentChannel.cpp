@@ -74,6 +74,7 @@ private:
 struct Controls {
     GeneralAdvanceOptions options;
     GeneralTimeMethod time_method;
+    native::WallDamping wall_damping = native::WallDamping::None;
     std::string pressure_preconditioner = "geometric_mg";
     std::string report = "vwis_turbulent_channel.json";
     std::string checkpoint;
@@ -102,6 +103,13 @@ Controls read_controls(ParmParse& pp, mac::Options const& source, native::Native
     pp.query("progress_interval", controls.progress_interval);
     pp.query("box_size", controls.box_size);
     pp.query("report", controls.report);
+    std::string damping = saved && saved->wall_damping == native::WallDamping::VanDriest ? "van_driest" : "none";
+    pp.query("wall_damping", damping);
+    require(!pp.contains("wall_damping_a_plus"), "wall_damping_a_plus is fixed at 26");
+    require(damping == "none" || damping == "van_driest", "wall_damping must be none or van_driest");
+    if (damping == "van_driest") controls.wall_damping = native::WallDamping::VanDriest;
+    require(!saved || controls.wall_damping == saved->wall_damping,
+            "native channel checkpoint contract mismatch in wall_damping");
     require(std::isfinite(options.dt) && options.dt > 0 && controls.steps > 0 &&
             controls.steps < std::numeric_limits<int>::max() && std::isfinite(options.dt*controls.steps) &&
             controls.stop_after > 0 && controls.stop_after <= controls.steps &&
@@ -451,6 +459,7 @@ void run()
         contract.cs2 = options.les.cs2;
         contract.max_cs2 = options.les.max_cs2;
         contract.epsilon = options.les.epsilon;
+        contract.wall_damping = controls.wall_damping;
     }
 
     RealBox const bounds({0,0,0}, {source_options.lx,mac::height,source_options.lz});
@@ -467,7 +476,21 @@ void run()
 
     GeneralVelocityBoundaryData bc;
     bc.type[2] = bc.type[3] = GeneralVelocityBoundary::NoSlipWall;
-    auto const distance = build_les_wall_distance(metric, geometry, bc);
+    auto distance = build_les_wall_distance(metric, geometry, bc);
+    bool const damped = controls.wall_damping == native::WallDamping::VanDriest;
+    if (damped) {
+        // The planar channel has unit half-height and unit forcing friction
+        // velocity, so y+ = d*Re_tau. This static field feeds the mixing-length
+        // cap as an effective d*D; the geometric wall distance is d.
+        Real const retau_over_a_plus = source_options.retau/native::van_driest_a_plus;
+        for (MFIter mfi(distance); mfi.isValid(); ++mfi) {
+            auto const effective = distance.array(mfi);
+            ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                Real const d = effective(i,j,k);
+                effective(i,j,k) = d*(-std::expm1(-d*retau_over_a_plus));
+            });
+        }
+    }
     GeneralAdvanceGeometry const grid{geometry, metric.cell_volume_cc(), view(areas),
         {&metric.face_gradient_metric_fc(0), &metric.face_gradient_metric_fc(1), &metric.face_gradient_metric_fc(2)},
         &native_metrics, &distance};
@@ -537,7 +560,11 @@ void run()
     GeneralRunReport report(controls.report);
     auto& out = report.stream();
     out << std::setprecision(std::numeric_limits<Real>::max_digits10)
-        << "{\"schema\":\"avwis-vwis-turbulent-channel-v1\",\"status\":\""
+        << "{\"schema\":\"" << (damped ? "avwis-vwis-turbulent-channel-v2" : "avwis-vwis-turbulent-channel-v1") << '"';
+    if (damped) {
+        out << ",\"wall_damping\":\"van_driest\",\"wall_damping_a_plus\":" << native::van_driest_a_plus;
+    }
+    out << ",\"status\":\""
         << (controls.stop_after == controls.steps ? "COMPLETED" : "CHECKPOINTED")
         << "\",\"run_id\":\"" << contract.run_id << '"'
         << ",\"initialization\":\"" << (resumed ? "native_checkpoint" : "mac_checkpoint") << '"'
@@ -654,6 +681,8 @@ int main(int argc, char** argv)
             "Fresh runs start at step zero with zero pressure. time_scheme defaults to vwis_cn.\n"
             "Use time_scheme=vwis_bdf2 for CN startup followed by BDF2. Native restarts retain\n"
             "the saved time step, integration scheme, and LES closure.\n"
+            "wall_damping=van_driest uses fixed A+=26 and y+=d*Re_tau, with friction velocity\n"
+            "set by the unit channel forcing and unit half-height. wall_damping defaults to none.\n"
             "\n"
             "Use stop_after=<absolute step> with checkpoint_file=<new directory> to split a run.\n"
             "report=<file> saves JSON (default vwis_turbulent_channel.json). sample_interval=<steps>\n"

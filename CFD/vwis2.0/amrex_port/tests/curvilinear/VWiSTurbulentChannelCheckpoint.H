@@ -6,6 +6,9 @@
 
 namespace vwis_channel {
 
+enum class WallDamping { None, VanDriest };
+inline constexpr int van_driest_a_plus = 26;
+
 struct MacOrigin {
     avwis::channel::Options grid;
     avwis::channel::CheckpointState state;
@@ -22,6 +25,7 @@ struct NativeContract {
     amrex::Real dt = 0;
     std::string time_scheme, les_model, les_filter, les_average;
     amrex::Real cs2 = 0, max_cs2 = 0, epsilon = 0;
+    WallDamping wall_damping = WallDamping::None;
 };
 
 NativeContract read_native_contract(std::string const& directory);

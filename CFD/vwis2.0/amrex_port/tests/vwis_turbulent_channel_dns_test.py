@@ -150,6 +150,84 @@ class NativeChannelTest(unittest.TestCase):
             with self.assertRaisesRegex(shared.AuditError, "missing, overlapping"):
                 native.analyze([second], self.dns_dir)
 
+    def test_v2_preserves_wall_damping_through_restart_and_cli(self):
+        metadata, rows = make_native("vwis_bdf2")
+        v1, v1_profiles = native.analyze(
+            [write(self.work/"v1.json", metadata, rows)], self.dns_dir
+        )
+        # Reuse the same accepted series to isolate the metadata path.
+        damping = {"wall_damping": "van_driest", "wall_damping_a_plus": 26}
+        v2_metadata = dict(metadata, schema="avwis-vwis-turbulent-channel-v2", **damping)
+        v2, v2_profiles = native.analyze(
+            [write(self.work/"v2.json", v2_metadata, rows)], self.dns_dir
+        )
+        first = write(self.work/"first-v2.json", v2_metadata, rows, end=43)
+        resumed = write(self.work/"resumed-v2.json", v2_metadata, rows, start=43)
+        continued, continued_profiles = native.analyze([first, resumed], self.dns_dir)
+
+        self.assertEqual(v2["configuration"], dict(v1["configuration"], **damping))
+        self.assertEqual(continued["configuration"], v2["configuration"])
+        for key in ("statistics", "sampling", "momentum_balance", "native_step_diagnostics",
+                    "guard", "production_readiness", "dns_agreement", "dns_comparison"):
+            self.assertEqual(v1[key], v2[key])
+            self.assertEqual(v2[key], continued[key])
+        self.assertEqual(v1_profiles, v2_profiles)
+        self.assertEqual(v2_profiles, continued_profiles)
+
+        output = self.work/"v2-audit.json"
+        table = self.work/"v2-profiles.csv"
+        cli = ["vwis_turbulent_channel_dns.py", "--segment", str(first), "--segment", str(resumed),
+               "--dns-dir", str(self.dns_dir), "--output", str(output), "--profiles", str(table)]
+        with mock.patch.object(sys, "argv", cli):
+            self.assertEqual(native.main(), 0)
+        report = json.loads(output.read_text())
+        self.assertEqual(report["configuration"], v2["configuration"])
+        self.assertEqual(report["profile_table"]["sha256"], shared.hash_file(table))
+
+    def test_wall_damping_schema_rejects_malformed_metadata(self):
+        metadata, _ = make_native("vwis_cn")
+        v2 = dict(metadata, schema="avwis-vwis-turbulent-channel-v2")
+        for fields in ({"wall_damping": "van_driest"}, {"wall_damping_a_plus": 26},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": 26}):
+            with self.subTest(v1_fields=fields):
+                with self.assertRaisesRegex(shared.AuditError, "v1 report contains v2 wall damping"):
+                    native.physical_setup(dict(metadata, **fields))
+
+        for fields in ({}, {"wall_damping": "van_driest"}, {"wall_damping_a_plus": 26},
+                       {"wall_damping": "none", "wall_damping_a_plus": 26},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": 25},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": "26"},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": True},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": 10**1000},
+                       {"wall_damping": "van_driest", "wall_damping_a_plus": float("inf")}):
+            with self.subTest(v2_fields=fields):
+                with self.assertRaisesRegex(shared.AuditError, "native v2 requires wall_damping=van_driest"):
+                    native.physical_setup(dict(v2, **fields))
+
+        unknown = dict(v2, schema="avwis-vwis-turbulent-channel-v3",
+                       wall_damping="van_driest", wall_damping_a_plus=26)
+        with self.assertRaisesRegex(shared.AuditError, "unsupported or incomplete"):
+            native.physical_setup(unknown)
+        nested = dict(metadata, les=dict(metadata["les"], wall_damping="van_driest"))
+        with self.assertRaisesRegex(shared.AuditError, "top level"):
+            native.physical_setup(nested)
+
+    def test_restart_rejects_mixed_schemas_and_invalid_v2_continuation(self):
+        metadata, rows = make_native("vwis_bdf2")
+        v2 = dict(metadata, schema="avwis-vwis-turbulent-channel-v2",
+                  wall_damping="van_driest", wall_damping_a_plus=26)
+        for start, continuation in ((metadata, v2), (v2, metadata)):
+            with self.subTest(start=start["schema"], continuation=continuation["schema"]):
+                first = write(self.work/"first.json", start, rows, end=43)
+                resumed = write(self.work/"resumed.json", continuation, rows, start=43)
+                with self.assertRaisesRegex(shared.AuditError, "incompatible native restart configuration"):
+                    native.analyze([first, resumed], self.dns_dir)
+
+        first = write(self.work/"first.json", v2, rows, end=43)
+        resumed = write(self.work/"resumed.json", dict(v2, wall_damping_a_plus=27), rows, start=43)
+        with self.assertRaisesRegex(shared.AuditError, "wall_damping_a_plus=26"):
+            native.analyze([first, resumed], self.dns_dir)
+
     def test_legacy_only_physical_budget(self):
         metadata, rows = make_native("vwis_bdf2")
         del metadata["native_dual_dy"], metadata["native_dual_height"]

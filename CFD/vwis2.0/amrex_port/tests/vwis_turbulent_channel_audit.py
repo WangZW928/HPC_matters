@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -70,8 +71,20 @@ def close(a, b):
     return math.isclose(a, b, rel_tol=5e-12, abs_tol=5e-12)
 
 
-def audit_transfer(mac, native, shape, backend, method):
-    require(native["schema"] == "avwis-vwis-turbulent-channel-v1" and native["status"] == "COMPLETED"
+def check_damping(report, damping):
+    if damping == "van_driest":
+        require(report["schema"] == "avwis-vwis-turbulent-channel-v2"
+                and report["wall_damping"] == "van_driest" and report["wall_damping_a_plus"] == 26,
+                "damped native report does not bind the fixed Van Driest model")
+    else:
+        require(report["schema"] == "avwis-vwis-turbulent-channel-v1"
+                and "wall_damping" not in report and "wall_damping_a_plus" not in report,
+                "default native report schema changed")
+
+
+def audit_transfer(mac, native, shape, backend, method, damping="none"):
+    check_damping(native, damping)
+    require(native["status"] == "COMPLETED"
             and native["shape"] == shape and native["backend"] == backend
             and native["nonlinear_solver"] == "newton_gmres"
             and native["pressure_preconditioner"] == "geometric_mg"
@@ -151,16 +164,29 @@ def audit_steps(native, method):
             f"{method} did not evolve a turbulent velocity and pressure")
 
 
-def audit_restart(work, vwis, checkpoint, direct):
-    saved = work / "native.chk"
-    split = launch(work, "native-split", vwis,
+def audit_split_restart(work, vwis, checkpoint, direct, damping="none"):
+    tag = "native-damped" if damping == "van_driest" else "native"
+    saved = work / f"{tag}.chk"
+    split = launch(work, tag+"-split", vwis,
                    [f"initial_checkpoint={checkpoint}", "dt=0.0004", "steps=5", "stop_after=2",
-                    "sample_interval=2", "box_size=8", "time_scheme=vwis_bdf2", f"checkpoint_file={saved}"])
+                    "sample_interval=2", "box_size=8", "time_scheme=vwis_bdf2", f"checkpoint_file={saved}",
+                    f"wall_damping={damping}"])
     require(split["status"] == "CHECKPOINTED" and split["stop_after"] == 2 and split["initial_step"] == 0,
             "split run used the wrong native bounds")
     require((saved / "State/Fx_previous_H").is_file(), "native BDF2 checkpoint lacks the previous face field")
-    resumed = launch(work, "native-resumed", vwis,
+    resumed = launch(work, tag+"-resumed", vwis,
                      [f"restart_file={saved}", "steps=5", "sample_interval=2", "box_size=12"])
+    check_damping(split, damping)
+    check_damping(resumed, damping)
+    channel = (saved / "Channel").read_text().strip()
+    version, *values = channel.split()
+    if damping == "van_driest":
+        require(version == "avwis-vwis-turbulent-channel-checkpoint-v2" and values[-2:] == ["van_driest", "26"],
+                "damped checkpoint does not bind Van Driest and its constant")
+    else:
+        require(version == "avwis-vwis-turbulent-channel-checkpoint-v1" and len(values) == 25,
+                "default checkpoint envelope changed")
+    require(f'"{channel}"' in (saved / "State/Header").read_text(), "native state did not bind channel metadata")
     require(resumed["status"] == "COMPLETED" and resumed["initial_step"] == 2 and resumed["stop_after"] == 5
             and resumed["initialization"] == "native_checkpoint" and resumed["run_id"] == split["run_id"]
             and resumed["time_scheme"] == split["time_scheme"] == direct["time_scheme"]
@@ -173,19 +199,33 @@ def audit_restart(work, vwis, checkpoint, direct):
                      "streamwise_acceleration", "y_faces", "y_centers")
     for key in geometry_keys:
         require(resumed[key] == split[key] == direct[key], f"native continuation changed the physical control {key}")
-    for row, reference in zip(resumed["series"], direct["series"][2:]):
+    compare_trajectory(resumed["series"], direct["series"][2:])
+    return saved
+
+
+def compare_trajectory(rows, references):
+    require(len(rows) == len(references), "native trajectory lengths differ")
+    for row, reference in zip(rows, references):
         require(all(row[key] == reference[key] for key in ("step", "time", "pressure_time")),
                 "native continuation replayed startup or used a different accepted clock")
         for key in ("bulk_velocity", "native_dual_bulk_velocity", "wall_shear_lower", "wall_shear_upper"):
             require(close(row[key], reference[key]), f"native continuation changed {key}")
         if "native_momentum" in row:
-            require(row["time_coefficient"] == 1.5 and abs(row["native_momentum"]["residual"]) <= 1e-8
+            require(row["time_coefficient"] == reference["time_coefficient"]
+                    and abs(row["native_momentum"]["residual"]) <= 1e-8
                     and abs(row["native_momentum"]["storage_rate"]-reference["native_momentum"]["storage_rate"]) <= 1e-8,
-                    "resumed BDF2 momentum budget lost its previous state")
+                    "native momentum budget differs across runs")
+        if "les" in row:
+            for key in ("eddy_viscosity_max", "modeled_dissipation"):
+                require(close(row["les"][key], reference["les"][key]), f"native trajectory changed SGS {key}")
         if "center" in row:
             for key, plane in row["center"].items():
                 require(all(close(a, b) for a, b in zip(plane, reference["center"][key])),
-                        f"native continuation changed plane moment {key}")
+                        f"native trajectory changed plane moment {key}")
+
+
+def audit_restart(work, vwis, checkpoint, direct):
+    saved = audit_split_restart(work, vwis, checkpoint, direct)
     launch(work, "native-reject-dt", vwis, [f"restart_file={saved}", "steps=5", "dt=0.0005"],
            rejection="contract mismatch")
     launch(work, "native-reject-alias", vwis, [f"restart_file={saved}", "steps=5", f"checkpoint_file={saved}"],
@@ -229,11 +269,118 @@ def audit_restart(work, vwis, checkpoint, direct):
            rejection="invalid physical grid or options")
 
 
+    return saved
+
+
+def smagorinsky_reference(checkpoint, report):
+    # The fixture checkpoint stores three padded MAC velocity components
+    # in component-major order. Read its old endpoint independently of VWiS.
+    header = struct.Struct("<8sI3i7dQ2iIQ3i2Q")
+    with checkpoint.open("rb") as stream:
+        values = header.unpack(stream.read(header.size))
+        require(values[:2] == (b"AVWCHAN1", 0x01020304) and list(values[2:5]) == report["shape"],
+                "unexpected MAC fixture checkpoint layout")
+        nx, ny, nz = values[2:5]
+        component_size = (nx+2)*(ny+2)*(nz+2)
+        require(values[-2] == 3*component_size, "incomplete MAC fixture velocity")
+        raw = struct.unpack(f"<{3*component_size}d", stream.read(24*component_size))
+
+    def mac_face(i, j, k, component):
+        return raw[component*component_size+((k+1)*(ny+2)+j+1)*(nx+2)+i+1]
+
+    centers = [
+        tuple(.5*(mac_face(i, j, k, c)+mac_face(i+(c == 0), j+(c == 1), k+(c == 2), c))
+              for c in range(3))
+        for k in range(nz) for j in range(ny) for i in range(nx)
+    ]
+
+    def cell(i, j, k):
+        return centers[((k % nz)*ny+j)*nx+i % nx]
+
+    dx, dz = report["lx"]/nx, report["lz"]/nz
+    faces = report["y_faces"]
+    retau, coefficient = report["retau"], report["les"]["cs2"]
+    eddy = {mode: [] for mode in ("none", "van_driest")}
+    dissipation = {mode: [] for mode in eddy}
+    for k in range(nz):
+        for j, y in enumerate(report["y_centers"]):
+            dy = faces[j+1]-faces[j]
+            volume = dx*dy*dz
+            jlo, jhi = max(j-1, 0), min(j+1, ny-1)
+            d = min(y-faces[0], faces[-1]-y)
+            grid_squared = coefficient*volume**(2/3)
+            scales = {"none": min(grid_squared, (.41*d)**2),
+                      "van_driest": min(grid_squared, (.41*d*(1-math.exp(-d*retau/26)))**2)}
+            for i in range(nx):
+                x = [(a-b)/(2*dx) for a, b in zip(cell(i+1, j, k), cell(i-1, j, k))]
+                y_derivative = [(a-b)/((jhi-jlo)*dy) for a, b in zip(cell(i, jhi, k), cell(i, jlo, k))]
+                z = [(a-b)/(2*dz) for a, b in zip(cell(i, j, k+1), cell(i, j, k-1))]
+                strain_squared = (2*(x[0]**2+y_derivative[1]**2+z[2]**2)
+                                  + (x[1]+y_derivative[0])**2+(x[2]+z[0])**2+(y_derivative[2]+z[1])**2)
+                for mode, scale in scales.items():
+                    viscosity = scale*math.sqrt(strain_squared)
+                    eddy[mode].append(viscosity)
+                    dissipation[mode].append(volume*viscosity*strain_squared)
+    return {mode: {"eddy_viscosity_min": min(eddy[mode]), "eddy_viscosity_max": max(eddy[mode]),
+                   "modeled_dissipation": math.fsum(dissipation[mode])} for mode in eddy}
+
+
+def audit_van_driest(work, vwis, checkpoint, mac, direct, backend, legacy):
+    controls = [f"initial_checkpoint={checkpoint}", "dt=0.0004", "steps=5", "sample_interval=2",
+                "box_size=8", "time_scheme=vwis_bdf2"]
+    explicit_none = launch(work, "explicit-undamped", vwis, [*controls, "wall_damping=none"])
+    audit_transfer(mac, explicit_none, direct["shape"], backend, "vwis_bdf2")
+    compare_trajectory(explicit_none["series"], direct["series"])
+
+    damped = launch(work, "van-driest", vwis, [*controls, "wall_damping=van_driest"])
+    audit_transfer(mac, damped, direct["shape"], backend, "vwis_bdf2", "van_driest")
+    audit_steps(damped, "vwis_bdf2")
+    reference = smagorinsky_reference(checkpoint, direct)
+    for mode, report in (("none", direct), ("van_driest", damped)):
+        for key, expected in reference[mode].items():
+            actual = report["series"][1]["les"][key]
+            require(math.isclose(actual, expected, rel_tol=2e-11, abs_tol=1e-13),
+                    f"{mode} initial SGS {key} {actual} differs from independent result {expected}")
+    require(reference["van_driest"]["modeled_dissipation"] < .99*reference["none"]["modeled_dissipation"]
+            and not close(damped["series"][-1]["bulk_velocity"], direct["series"][-1]["bulk_velocity"]),
+            "wall damping did not change the SGS closure and evolved channel")
+
+    saved = audit_split_restart(work, vwis, checkpoint, damped, "van_driest")
+    for name, source, mode in (("legacy", legacy, "van_driest"), ("damped", saved, "none")):
+        launch(work, f"reject-switch-{name}", vwis, [f"restart_file={source}", "steps=5", f"wall_damping={mode}"],
+               rejection="contract mismatch in wall_damping")
+    launch(work, "reject-damping-mode", vwis, [*controls, "wall_damping=invalid"],
+           rejection="wall_damping must be none or van_driest")
+    launch(work, "reject-damping-constant", vwis, [*controls, "wall_damping_a_plus=27"],
+           rejection="wall_damping_a_plus is fixed at 26")
+
+    malformed = work / "malformed-damped.chk"
+    shutil.copytree(saved, malformed)
+    channel = malformed / "Channel"
+    original = channel.read_text()
+    for name, text, reason in (
+        ("version", original.replace("checkpoint-v2", "checkpoint-v3"), "invalid native turbulent-channel checkpoint"),
+        ("constant", original.replace("van_driest 26", "van_driest 27"), "invalid native channel checkpoint wall damping"),
+        ("downgrade", original.replace("checkpoint-v2", "checkpoint-v1").replace(" van_driest 26", ""),
+         "contract mismatch between Channel and State/Header"),
+    ):
+        channel.write_text(text)
+        launch(work, f"reject-damped-{name}", vwis, [f"restart_file={malformed}", "steps=5"], rejection=reason)
+
+    dynamic = launch(work, "van-driest-dynamic", vwis,
+                     [*controls, "wall_damping=van_driest", "les_model=dynamic", "les_filter=ik", "les_average=ik"])
+    check_damping(dynamic, "van_driest")
+    require(dynamic["les"]["model"] == "dynamic" and dynamic["les"]["average"] == "ik",
+            "damped run did not use the requested dynamic SGS")
+    audit_steps(dynamic, "vwis_bdf2")
+
+
 def check_help(executable):
     for flag in ("-h", "--help"):
         help_run = subprocess.run([str(executable), flag], capture_output=True, text=True, timeout=10)
         require(help_run.returncode == 0 and "initial_checkpoint=" in help_run.stdout
-                and "restart_file=" in help_run.stdout and "Initializing AMReX" not in help_run.stdout,
+                and "restart_file=" in help_run.stdout and "wall_damping=van_driest" in help_run.stdout
+                and "A+=26" in help_run.stdout and "Initializing AMReX" not in help_run.stdout,
                 f"{flag} failed to print usage before AMReX initialization")
 
 
@@ -262,7 +409,8 @@ def main():
                          "box_size=8", f"time_scheme={method}"])
         audit_transfer(mac, native, shape, args.backend, method)
         audit_steps(native, method)
-    audit_restart(work, args.vwis.resolve(), checkpoint, native)
+    legacy = audit_restart(work, args.vwis.resolve(), checkpoint, native)
+    audit_van_driest(work, args.vwis.resolve(), checkpoint, mac, native, args.backend, legacy)
     require(digest == hashlib.sha256(checkpoint.read_bytes()).digest(), "native driver modified its input checkpoint")
     print(f"Native VWiS turbulent channel audit passed in {work}")
 

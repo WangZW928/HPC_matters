@@ -20,6 +20,9 @@ from vwis_turbulent_channel_audit import MAC_SOURCE_FIELDS, MAC_TRANSFER_ERRORS,
 
 
 NATIVE_SCHEMA = "avwis-vwis-turbulent-channel-v1"
+NATIVE_SCHEMA_V2 = "avwis-vwis-turbulent-channel-v2"
+WALL_DAMPING_FIELDS = ("wall_damping", "wall_damping_a_plus")
+VAN_DRIEST_A_PLUS = 26.0
 MIN_NATIVE_SPINUP_OUTER_TIMES = 10.0
 
 
@@ -35,7 +38,8 @@ def clock(report, row, step):
 
 
 def physical_setup(report):
-    require(report["schema"] == NATIVE_SCHEMA and report["status"] in ("COMPLETED", "CHECKPOINTED"),
+    schema = report["schema"]
+    require(schema in (NATIVE_SCHEMA, NATIVE_SCHEMA_V2) and report["status"] in ("COMPLETED", "CHECKPOINTED"),
             "unsupported or incomplete native channel report")
     nx, ny, nz = report["shape"]
     require(all(type(n) is int and n > 0 for n in (nx, ny, nz)) and ny >= 4 and ny % 2 == 0,
@@ -61,6 +65,19 @@ def physical_setup(report):
     require(les["model"] in ("smagorinsky", "dynamic") and
             les["time_treatment"] == "implicit" and les["wall_treatment"] == "mixing_length",
             "native DNS audit requires an implicit LES model with wall mixing length")
+    require(not any(key in les for key in WALL_DAMPING_FIELDS),
+            "native wall damping metadata must be at the report top level")
+    damping = {}
+    if schema == NATIVE_SCHEMA:
+        require(not any(key in report for key in WALL_DAMPING_FIELDS),
+                "native v1 report contains v2 wall damping metadata")
+    else:
+        mode = report.get("wall_damping")
+        a_plus = report.get("wall_damping_a_plus")
+        require(mode == "van_driest" and a_plus == VAN_DRIEST_A_PLUS and finite_scalar(a_plus),
+                "native v2 requires wall_damping=van_driest and wall_damping_a_plus=26")
+        # The setup dictionary also defines the restart identity.
+        damping = {"wall_damping": mode, "wall_damping_a_plus": a_plus}
     for key in ("cs2", "max_cs2", "epsilon"):
         require(finite_scalar(les[key]) and les[key] >= 0, f"invalid native LES {key}")
     require(les["epsilon"] > 0, "invalid native dynamic regularization")
@@ -82,7 +99,7 @@ def physical_setup(report):
             "acceleration": force, "dt": report["dt"], "sample_interval": report["sample_interval"],
             "native_dual_dy": dual.tolist() if dual is not None else None, "time_scheme": report["time_scheme"],
             "nonlinear_solver": report["nonlinear_solver"], "pressure_preconditioner": report["pressure_preconditioner"],
-            "solver_options": limits, "les": les}
+            "solver_options": limits, "les": les, **damping}
 
 
 def signed_shear(row, setup):

@@ -19,6 +19,8 @@ METHODS = ("vwis_cn", "vwis_bdf2")
 FIELDS = ("Ucat", "F", "P")
 ORDER_RANGE = (1.9, 2.1)
 NEAR_WALL_Y_PLUS = 50
+WALL_DAMPING_A_PLUS = 26
+WALL_DAMPING_FIELDS = ("wall_damping", "wall_damping_a_plus")
 # The host-serialized AMReX 26.04 VisMF checkpoint holds one native IEEE
 # little-endian binary64 FAB per field on a single box. Both CPU and CUDA
 # use this serialization. Reject other layouts and encodings.
@@ -73,13 +75,66 @@ def read_fab(directory, name, mesh):
     return array.reshape((components, *reversed(shape)))
 
 
-def check_checkpoint(directory, row, method):
+def wall_damping_metadata(mode):
+    require(mode in ("none", "van_driest"), "unknown wall damping mode")
+    return {"wall_damping": mode, "wall_damping_a_plus": WALL_DAMPING_A_PLUS} if mode == "van_driest" else {}
+
+
+def check_report_wall_damping(report, wall_damping):
+    damping = wall_damping_metadata(wall_damping)
+    schema = "avwis-vwis-turbulent-channel-v2" if damping else "avwis-vwis-turbulent-channel-v1"
+    les = report.get("les")
+    require(report.get("schema") == schema and
+            {key: report[key] for key in WALL_DAMPING_FIELDS if key in report} == damping and
+            isinstance(les, dict) and not any(key in les for key in WALL_DAMPING_FIELDS),
+            "unexpected native report schema or wall damping configuration")
+
+
+def check_channel_contract(directory, header, method, wall_damping, report):
+    channel = directory.parent / "Channel"
+    lines = channel.read_text().splitlines()
+    require(len(lines) == 1 and header[6] == f'"mac-tanh-channel" "{lines[0]}"',
+            f"{channel}: native contract differs from State/Header")
+    tokens = lines[0].split()
+    damping = wall_damping_metadata(wall_damping)
+    version = "v2" if damping else "v1"
+    suffix = [wall_damping, str(WALL_DAMPING_A_PLUS)] if damping else []
+    require(len(tokens) == 26 + len(suffix) and tokens[0] == f"avwis-vwis-turbulent-channel-checkpoint-{version}"
+            and tokens[26:] == suffix and tokens[19] == method,
+            f"{channel}: unexpected native checkpoint scheme or wall damping contract")
+    require(header[2].split() == [*tokens[20:26], "vwis-reconstruction-area-v1"],
+            f"{channel}: native LES or reconstruction contract differs from State/Header")
+    nx, ny, nz = tokens[2:5]
+    physical = header[9].split()
+    require(header[7].split() == [nx, "1", ny, "0", nz, "1"] and
+            len(physical) == 3 and float(physical[0]) == float(tokens[18]) and float(physical[2]) == -1,
+            f"{channel}: native mesh or solver contract differs from State/Header")
+    if report is not None:
+        check_report_wall_damping(report, wall_damping)
+        les = report["les"]
+        origin = report["initial_checkpoint"]
+        geometry_keys = ("lx", "lz", "stretch", "retau")
+        origin_diagnostics = ("mac_max_divergence", "mac_bulk_velocity", "mac_kinetic_energy",
+                              "plane_moment_max_scaled_error", "wall_shear_max_scaled_error")
+        require(tokens[1] == report["run_id"] and [int(n) for n in tokens[2:5]] == report["shape"]
+                and [float(x) for x in tokens[5:9]] == [report[k] for k in geometry_keys]
+                and float(tokens[10]) == origin["dt"] and tokens[11] == origin["run_id"]
+                and int(tokens[12]) == origin["step"]
+                and [float(x) for x in tokens[13:18]] == [origin[k] for k in origin_diagnostics]
+                and float(tokens[18]) == report["dt"] and float(physical[1]) == report["viscosity"]
+                and tokens[20:23] == [les[k] for k in ("model", "filter", "average")]
+                and [float(x) for x in tokens[23:26]] == [les[k] for k in ("cs2", "max_cs2", "epsilon")],
+                f"{channel}: native contract differs from its accepted run report")
+
+
+def check_checkpoint(directory, row, method, *, wall_damping="none", report=None):
     path = directory / "Header"
     lines = path.read_text().splitlines()
     require(len(lines) == (13 if method == "vwis_bdf2" else 12) and
             lines[0] == "avwis-general-checkpoint-v4" and lines[1].split()[:1] == [method] and
             lines[3] == "implicit mixing_length" and lines[5] == '"26.04" 3 8 53',
             f"{path}: unexpected native checkpoint contract")
+    check_channel_contract(directory, lines, method, wall_damping, report)
     step, t, p = lines[10].split()
     require(int(step) == row["step"] and float(t) == row["time"] and float(p) == row["pressure_time"],
             f"{path}: checkpoint clock differs from its accepted report row")
@@ -267,10 +322,10 @@ def close_time(actual, expected, dt, step):
 
 
 def check_run(report, args, method, first, last, steps, dt):
+    check_report_wall_damping(report, getattr(args, "wall_damping", "none"))
     expect_status = "COMPLETED" if last == steps else "CHECKPOINTED"
-    require(report["schema"] == "avwis-vwis-turbulent-channel-v1" and report["status"] == expect_status
-            and report["initial_step"] == first and report["stop_after"] == last and report["steps"] == steps
-            and report["time_scheme"] == method and report["nonlinear_solver"] == "newton_gmres"
+    require(report["status"] == expect_status and report["initial_step"] == first
+            and report["stop_after"] == last and report["steps"] == steps and report["time_scheme"] == method and report["nonlinear_solver"] == "newton_gmres"
             and report["box_count"] == 1 and report["backend"] == args.backend,
             "unexpected run extent, time method, box layout, or backend")
     require(report["dt"] == dt and report["streamwise_acceleration"] == 1
@@ -305,16 +360,19 @@ def run_level(args, work, seed, method, n):
     steps = n + cn
     tag = f"{method}-{n:04d}"
     directory = work/tag
+    wall_damping = getattr(args, "wall_damping", "none")
+    damping = wall_damping_metadata(wall_damping)
     report = launch(args, directory, [
         f"initial_checkpoint={seed}", f"dt={dt:.17g}", f"steps={steps}", f"stop_after={n}",
         f"box_size={args.box_size}", f"sample_interval={steps}", f"time_scheme={method}",
         "checkpoint_file=endpoint.chk", f"pressure_preconditioner={args.preconditioner}",
         f"les_model={args.les_model}", "les_time=implicit", "les_wall=mixing_length",
         f"les_filter={args.les_filter}", *(["les_average=ik"] if args.les_model == "dynamic" else []),
+        *([f"wall_damping={wall_damping}"] if damping else []),
     ])
     row = check_run(report, args, method, 0, n, steps, dt)
     state = directory/"endpoint.chk"/"State"
-    checkpoint_sha = check_checkpoint(state, row, method)
+    checkpoint_sha = check_checkpoint(state, row, method, wall_damping=wall_damping, report=report)
     shape = tuple(report["shape"])
     widths = np.diff(report["y_faces"])
     require(len(widths) == shape[1] and np.isfinite(widths).all() and np.all(widths > 0)
@@ -327,6 +385,8 @@ def run_level(args, work, seed, method, n):
     following_sha = None
     if cn:
         next_dir = work/(tag+"-next")
+        # The saved checkpoint selects damping on restart. Do not reapply
+        # the command-line choice, so the continuation proves inheritance.
         continued = launch(args, next_dir, [
             f"restart_file={directory/'endpoint.chk'}", f"steps={steps}", f"box_size={args.box_size}",
             f"sample_interval={steps}", "checkpoint_file=following.chk",
@@ -335,10 +395,13 @@ def run_level(args, work, seed, method, n):
         next_row = check_run(continued, args, method, n, steps, steps, dt)
         check_mac_restart_source(report["initial_checkpoint"], continued["initial_checkpoint"])
         require(continued["run_id"] == report["run_id"] and continued["series"][0]["time"] == row["time"]
-                and continued["series"][0]["pressure_time"] == lo and continued["y_faces"] == report["y_faces"],
+                and continued["series"][0]["pressure_time"] == lo and continued["y_faces"] == report["y_faces"]
+                and continued["les"] == report["les"],
                 "CN continuation did not start from the saved physical endpoint")
         next_state = next_dir/"following.chk"/"State"
-        following_sha = check_checkpoint(next_state, next_row, method)
+        following_sha = check_checkpoint(next_state, next_row, method, wall_damping=wall_damping, report=continued)
+        require((state.parent/"Channel").read_bytes() == (next_state.parent/"Channel").read_bytes(),
+                "CN continuation changed the saved native channel contract")
         hi = next_row["pressure_time"]
         require(close_time(lo, args.final_time-dt/2, dt, n) and close_time(hi, args.final_time+dt/2, dt, n+1),
                 "CN pressure endpoints do not straddle the target by half a time step")
@@ -352,7 +415,7 @@ def run_level(args, work, seed, method, n):
                 "y_centers": report["y_centers"], "mac_source": report["initial_checkpoint"], "les": report["les"],
                 "pressure_bracket": [lo, hi], "velocity_time": row["time"], "max_serialized_divergence": divergence,
                 "wall_shear_lower": row["wall_shear_lower"], "wall_shear_upper": row["wall_shear_upper"],
-                "report_sha256": sha256(directory/"run.json"), "checkpoint_header_sha256": checkpoint_sha}
+                "report_sha256": sha256(directory/"run.json"), "checkpoint_header_sha256": checkpoint_sha, **damping}
     if following_sha is not None:
         metadata["following_checkpoint_header_sha256"] = following_sha
     return fields, widths, metadata
@@ -368,6 +431,8 @@ def main():
     parser.add_argument("--box-size", type=int, default=128)
     parser.add_argument("--les-model", choices=("smagorinsky", "dynamic"), default="smagorinsky")
     parser.add_argument("--les-filter", choices=("full", "ik"), default="full")
+    parser.add_argument("--wall-damping", choices=("none", "van_driest"), default="none",
+                        help=f"apply optional Van Driest wall damping with fixed A+={WALL_DAMPING_A_PLUS}")
     parser.add_argument("--preconditioner", choices=("geometric_mg", "diagonal", "normal_ldlt"), default="geometric_mg")
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--timeout", type=int, default=1800, help="time limit for one executable launch in seconds")
@@ -390,7 +455,7 @@ def main():
                "backend": args.backend, "require_second_order": args.require_second_order,
                "require_near_wall_second_order": args.require_near_wall_second_order,
                "rms": {"Ucat": "physical cell volume", "F": "unique integrated faces", "P": "physical volume, zero mean"},
-               "methods": {}}
+               "methods": {}, **wall_damping_metadata(args.wall_damping)}
     try:
         seed = work/"initial.mac.chk"
         shutil.copyfile(args.initial_checkpoint, seed)
@@ -399,6 +464,8 @@ def main():
         summary["executable_sha256"] = sha256(args.exe)
         contract_keys = ("shape", "lx", "lz", "stretch", "retau", "viscosity", "streamwise_acceleration",
                          "y_faces", "y_centers", "les")
+        if args.wall_damping != "none":
+            contract_keys += WALL_DAMPING_FIELDS
         common = None
         for method in METHODS:
             record = summary["methods"][method] = {"runs": []}
