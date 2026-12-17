@@ -122,9 +122,53 @@ if (AMReX_CUDA)
         CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 endif()
 
+
+# Single-box plane channel, with a CUDA Fourier projection and a small CPU
+# reference path. The checkpoint and momentum operators also serve channel
+# fixture consumers.
+if (NOT AMReX_HIP AND NOT AMReX_SYCL AND AMReX_PRECISION STREQUAL "DOUBLE")
+    set(AVWIS_CHANNEL_SOURCES
+        src/AVWiSChannelMomentum.cpp
+        src/AVWiSChannelProjection.cpp
+        src/AVWiSChannelDiagnostics.cpp
+        src/AVWiSChannelCheckpoint.cpp)
+    add_library(avwis_turbulent_channel_support STATIC ${AVWIS_CHANNEL_SOURCES})
+    target_include_directories(avwis_turbulent_channel_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(avwis_turbulent_channel_support PUBLIC AMReX::amrex)
+    target_compile_features(avwis_turbulent_channel_support PUBLIC cxx_std_17)
+
+    add_executable(avwis_turbulent_channel src/AVWiSTurbulentChannel.cpp)
+    target_link_libraries(avwis_turbulent_channel PRIVATE avwis_turbulent_channel_support)
+    if (AMReX_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(avwis_turbulent_channel_support PRIVATE CUDA::cufft)
+        set_source_files_properties(${AVWIS_CHANNEL_SOURCES} src/AVWiSTurbulentChannel.cpp
+                                    PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_turbulent_channel_support avwis_turbulent_channel PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+endif()
+
 include(CTest)
 if (BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if (TARGET avwis_turbulent_channel)
+        set(channel_contract_source tests/contracts/AVWiSTurbulentChannelContract.cpp)
+        add_executable(avwis_turbulent_channel_contract ${channel_contract_source})
+        target_link_libraries(avwis_turbulent_channel_contract PRIVATE avwis_turbulent_channel_support)
+        if (AMReX_CUDA)
+            set_source_files_properties(${channel_contract_source} PROPERTIES LANGUAGE CUDA)
+            set_target_properties(avwis_turbulent_channel_contract PROPERTIES
+                CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+        endif()
+        add_test(NAME avwis_turbulent_channel_contract COMMAND avwis_turbulent_channel_contract)
+        add_test(NAME avwis_turbulent_channel_audit
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_audit.py
+                         --exe $<TARGET_FILE:avwis_turbulent_channel>
+                         --work ${CMAKE_CURRENT_BINARY_DIR}/turbulent_channel_audit)
+        set_tests_properties(avwis_turbulent_channel_contract avwis_turbulent_channel_audit
+            PROPERTIES TIMEOUT 150 ENVIRONMENT "AMREX_THE_ARENA_INIT_SIZE=134217728")
+    endif()
     add_test(NAME avwis_nonlinear_taylor_green_comparator_contract
              COMMAND ${Python3_EXECUTABLE} -B
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nonlinear_taylor_green_audit.py)
@@ -923,6 +967,31 @@ if (AMReX_CUDA)
     set_source_files_properties(${general_run_io_sources} PROPERTIES LANGUAGE CUDA)
     set_target_properties(avwis_general_run_io PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 endif()
+if (BUILD_TESTING AND TARGET avwis_turbulent_channel_support)
+    set(vwis_turbulent_channel_source
+        tests/curvilinear/VWiSTurbulentChannel.cpp
+        tests/curvilinear/VWiSTurbulentChannelCheckpoint.cpp)
+    add_executable(avwis_vwis_turbulent_channel ${vwis_turbulent_channel_source})
+    target_link_libraries(avwis_vwis_turbulent_channel PRIVATE
+        avwis_general_run_io avwis_turbulent_channel_support)
+    if (AMReX_CUDA)
+        set_source_files_properties(${vwis_turbulent_channel_source} PROPERTIES LANGUAGE CUDA)
+        set_target_properties(avwis_vwis_turbulent_channel PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    endif()
+    if (TARGET avwis_turbulent_channel)
+        if (AMReX_CUDA)
+            set(vwis_channel_audit_backend cuda)
+        else()
+            set(vwis_channel_audit_backend cpu)
+        endif()
+        add_test(NAME avwis_vwis_turbulent_channel_audit
+                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_turbulent_channel_audit.py"
+                     --mac $<TARGET_FILE:avwis_turbulent_channel> --vwis $<TARGET_FILE:avwis_vwis_turbulent_channel>
+                     --backend ${vwis_channel_audit_backend} --work "${CMAKE_CURRENT_BINARY_DIR}/vwis_turbulent_channel_audit")
+        set_tests_properties(avwis_vwis_turbulent_channel_audit PROPERTIES TIMEOUT 300)
+    endif()
+endif()
 if (BUILD_TESTING)
     add_test(NAME avwis_general_restart_audit
              COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/general_restart_audit.py"
@@ -1104,7 +1173,26 @@ if (BUILD_TESTING)
     # The Python audit contracts exercise fixtures with the selected interpreter.
     execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"
                     RESULT_VARIABLE avwis_numpy_import_result OUTPUT_QUIET ERROR_QUIET)
+    set(AVWIS_CHANNEL_DNS_REFINEMENT_MANIFEST "" CACHE FILEPATH
+        "Optional manifest of coarse and fine production channel reports and samples for an offline DNS audit")
     if (avwis_numpy_import_result STREQUAL "0")
+        add_test(NAME avwis_vwis_turbulent_channel_time_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_turbulent_channel_time_test.py")
+        add_test(NAME avwis_turbulent_channel_dns_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_dns_test.py")
+        set_tests_properties(avwis_turbulent_channel_dns_contract PROPERTIES TIMEOUT 60)
+        add_test(NAME avwis_vwis_turbulent_channel_dns_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_turbulent_channel_dns_test.py")
+        set_tests_properties(avwis_vwis_turbulent_channel_dns_contract PROPERTIES TIMEOUT 60)
+        if (AVWIS_CHANNEL_DNS_REFINEMENT_MANIFEST)
+            add_test(NAME avwis_turbulent_channel_dns_refinement
+                     COMMAND "${Python3_EXECUTABLE}" -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_dns_refinement.py"
+                         --manifest "${AVWIS_CHANNEL_DNS_REFINEMENT_MANIFEST}"
+                         --output "${CMAKE_CURRENT_BINARY_DIR}/turbulent_channel_dns_refinement.json")
+            set_tests_properties(avwis_turbulent_channel_dns_refinement PROPERTIES TIMEOUT 180)
+        endif()
         add_test(NAME avwis_vwis_time_series_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_time_series_audit_test.py")
         add_test(NAME avwis_vwis_time_physical_restart_contract
@@ -1138,6 +1226,8 @@ if (BUILD_TESTING)
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_pressure_increment_test.py")
         add_test(NAME avwis_native_time_oracle_snapshots_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_replay/native_time_snapshots_test.py")
+    elseif (AVWIS_CHANNEL_DNS_REFINEMENT_MANIFEST)
+        message(STATUS "Skipping the requested turbulent-channel DNS refinement audit: Python NumPy is unavailable")
     endif()
     add_test(NAME avwis_les_flow_audit
              COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/les_flow_audit.py"
