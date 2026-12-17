@@ -14,6 +14,7 @@ and matching coordinates on restart. The original `avwis` defaults are unchanged
 | Run the device-resident distributed V-cycle | [Geometric multigrid](../_Docs/04_编译与运行.md#分布式几何多重网格) |
 | Compare CN and the diagnostic BDF2 branch with PETSc | [Time integration](../_Docs/04_编译与运行.md#原程序时间推进对照) |
 | Compare Smagorinsky or dynamic stresses, traction and work | [LES](../_Docs/04_编译与运行.md#大涡模拟) |
+| Check turbulent channel statistics and near-wall errors against Lee–Moser DNS | [Channel verification](../_Docs/06_湍流通道与DNS验证.md) |
 
 ## Earlier Cartesian and mapped tests
 
@@ -1355,6 +1356,12 @@ python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work t
 
 `--levels 3` 仅计算前三档。CPU 默认使用 `normal_ldlt`；无 Eigen 时可选 `--preconditioner geometric_mg`。CUDA 可用 `--backend cuda`，MPI 可用 `--mpi-exec mpiexec --ranks 2`。前三档的执行型 CTest 仅在纯 CPU、非 MPI 且具备 Eigen 与 NumPy 的配置注册。
 
+平滑曲线通道上，两种隐式 LES 均可做[九档时间加密](../_Docs/04_编译与运行.md#九档时间加密与求解容差)。指定 `--les-time implicit --les-wall mixing_length --levels 9 --nonlinear-atol 1e-17`。最后一项仅收紧本次加密试验的动量绝对容差。
+
+## 双壁湍流通道
+
+`avwis_turbulent_channel` 从独立扰动计算三维湍流。`avwis_vwis_turbulent_channel` 可从已发展的面通量启动原生 CN 和 BDF2。两种路径分别输出壁面剪应力和时间序列。原生平板通道可用 `wall_damping=van_driest` 在已知驱动尺度下对比近壁阻尼，默认 `none`。交错通道的[一维能谱](tests/turbulent_channel_spectrum.py)可从多个同域检查点提取。对照 HDF5 参考谱需要 h5py。网格、重启命令、Lee–Moser 数据下载、统计时长、误差与绘图见[湍流通道与 DNS 验证](../_Docs/06_湍流通道与DNS验证.md)。
+
 ## Smagorinsky 与动态 LES
 
 在积分面通量推进器中，可对 `coupled_cn`、`vwis_cn` 或 `vwis_bdf2` 启用单相常密度 LES。`avwis_general_flow` 使用 `avwis.` 前缀，`avwis_nasa_bump_channel` 使用无前缀的同名选项。
@@ -1362,6 +1369,8 @@ python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work t
 | 选项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `les_model` | `none` | `smagorinsky` 对应原 `-les 1`，`dynamic` 对应原 `-les 2`。 |
+| `les_time` | `frozen` | `implicit` 在每次试探中重算闭合，适用于常数和动态模型。 |
+| `les_wall` | `none` | `mixing_length` 限制近壁模型长度，并令无滑移壁面上的亚格子牵引为零。 |
 | `les_cs2` | `0.01` | 常系数模型直接使用的无量纲 Cₛ²。 |
 | `les_max_cs2` | `0.5` | 动态 Cₛ² 的无量纲上界，下界为零。 |
 | `les_epsilon` | `1e-7` | 动态系数分母中的正则项，与 Germano 张量自收缩 M:M 同量纲。 |
@@ -1370,7 +1379,7 @@ python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work t
 
 `les_cs2` 和 `les_max_cs2` 须为有限非负数，`les_epsilon` 须为有限正数。仅 `smagorinsky` 接受非默认的 `les_cs2`，仅 `dynamic` 接受非默认的上限、正则项、滤波和平均选项。动态滤波与平均方向可独立选择。时间平均、Lagrangian 模型、IBM 和壁函数超出此实现范围。相容单元中点、全域动能约束、`audit_energy_budget` 和旧通道 `audit_discrete_work` 与 LES 互斥。
 
-每一步从已接受的旧积分面通量重构笛卡尔速度，采用该时间层的物理边界和重启填充值，再计算 `eddy_viscosity`。VWiS 模板按原程序的面向量表达式重构速度，并用 VWiS 单元度量的 Jacobian 体积计算滤波宽度。标准格式使用物理单元体积。该涡黏性在整个隐式步内固定，每次动量求值使用对应速度的梯度。原生 BDF2 的首步按 CN 启动，随后仍在每步旧端点计算模型。LES 检查点记录模型及全部参数，接受改变分盒和进程数的续算，并要求 LES 配置一致。LES 检查点同时记录 VWiS 面向量重构约定，代数模型在续算首步从已存状态及历史重建。关闭 LES 的检查点沿用原格式。
+每一步从已接受的旧积分面通量重构笛卡尔速度，采用该时间层的物理边界和重启填充值，再计算 `eddy_viscosity`。VWiS 模板按原程序的面向量表达式重构速度，并用 VWiS 单元度量的 Jacobian 体积计算滤波宽度。标准格式使用物理单元体积。默认 `les_time=frozen` 在整步内固定涡黏性。`les_time=implicit` 按每次试探速度更新闭合。原生 BDF2 的首步按 CN 启动。无滑移贴体网格可选 `les_wall=mixing_length`，见[计算规则](../_Docs/03_关键算法.md#隐式更新与壁距限制)。LES 检查点记录模型及全部参数，接受改变分盒和进程数的续算，并要求 LES 配置一致。LES 检查点同时记录 VWiS 面向量重构约定，代数模型在续算首步从已存状态及历史重建。关闭 LES 的检查点沿用原格式。
 
 ```sh
 ./avwis_general_flow avwis.time_scheme=coupled_cn avwis.nonlinear_solver=anderson \
@@ -1390,7 +1399,7 @@ python3 -B tests/vwis_time_refinement.py --exe build/avwis_general_flow --work t
 ctest --test-dir build -R avwis_les_flow_audit --output-on-failure
 ```
 
-[运行手册](../_Docs/04_编译与运行.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/04_编译与运行.md#原生-les-逐场对照)、[时间加密](../_Docs/04_编译与运行.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/04_编译与运行.md#真实曲线网格的-les-重启)。旧时刻涡黏性在隐式步内冻结，启用 LES 后该测试的速度、面通量和压力观测阶趋近一阶。
+[运行手册](../_Docs/04_编译与运行.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/04_编译与运行.md#原生-les-逐场对照)、[时间加密](../_Docs/04_编译与运行.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/04_编译与运行.md#真实曲线网格的-les-重启)。冻结模式在该测试中趋近一阶，[隐式模式](../_Docs/04_编译与运行.md#隐式-les-与近壁限制)对速度、通量和压力分别检验二阶。
 
 ### 强拉伸网格的压力增量
 
