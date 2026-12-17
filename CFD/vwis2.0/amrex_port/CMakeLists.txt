@@ -1182,6 +1182,9 @@ if (BUILD_TESTING)
         add_test(NAME avwis_turbulent_channel_dns_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_dns_test.py")
         set_tests_properties(avwis_turbulent_channel_dns_contract PROPERTIES TIMEOUT 60)
+        add_test(NAME avwis_turbulent_channel_spectrum_contract
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_spectrum_test.py")
+        set_tests_properties(avwis_turbulent_channel_spectrum_contract PROPERTIES TIMEOUT 60)
         add_test(NAME avwis_vwis_turbulent_channel_dns_contract
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/vwis_turbulent_channel_dns_test.py")
         set_tests_properties(avwis_vwis_turbulent_channel_dns_contract PROPERTIES TIMEOUT 60)
