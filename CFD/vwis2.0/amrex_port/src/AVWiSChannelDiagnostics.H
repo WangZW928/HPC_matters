@@ -8,6 +8,8 @@
 
 namespace avwis::channel {
 
+class ChannelSlab;
+
 struct Statistics {
     // Plane averages, in growing y order across the full channel.
     std::array<std::vector<Real>,7> center; // u, v, w, uu, vv, ww, uv
@@ -43,9 +45,11 @@ class ChannelDiagnostics {
 public:
     explicit ChannelDiagnostics(const Mesh& mesh);
 
+    // With a slab, both ranks call after exchanging velocity and eddy
+    // halos. Each rank gets the same globally ordered statistics.
     Statistics measure(const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
                        const amrex::FArrayBox* budget, int budget_steps,
-                       const Mesh& mesh, Real dt);
+                       const Mesh& mesh, Real dt, const ChannelSlab* slab = nullptr);
 
 private:
     int strips_;

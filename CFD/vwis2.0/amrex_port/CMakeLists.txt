@@ -129,6 +129,7 @@ endif()
 if (NOT AMReX_HIP AND NOT AMReX_SYCL AND AMReX_PRECISION STREQUAL "DOUBLE")
     set(AVWIS_CHANNEL_SOURCES
         src/AVWiSChannelMomentum.cpp
+        src/AVWiSChannelSlab.cpp
         src/AVWiSChannelProjection.cpp
         src/AVWiSChannelDiagnostics.cpp
         src/AVWiSChannelCheckpoint.cpp)
@@ -168,6 +169,28 @@ if (BUILD_TESTING)
                          --work ${CMAKE_CURRENT_BINARY_DIR}/turbulent_channel_audit)
         set_tests_properties(avwis_turbulent_channel_contract avwis_turbulent_channel_audit
             PROPERTIES TIMEOUT 150 ENVIRONMENT "AMREX_THE_ARENA_INIT_SIZE=134217728")
+        if (AMReX_CUDA AND AMReX_MPI)
+            option(AVWIS_TEST_CHANNEL_DUAL_GPU "Test the MAC channel on a node with two CUDA GPUs" OFF)
+            if (AVWIS_TEST_CHANNEL_DUAL_GPU)
+                find_package(MPI REQUIRED COMPONENTS CXX)
+                set(channel_mpi_flags)
+                foreach(flag IN LISTS MPIEXEC_PREFLAGS)
+                    list(APPEND channel_mpi_flags "--mpi-preflag=${flag}")
+                endforeach()
+                foreach(flag IN LISTS MPIEXEC_POSTFLAGS)
+                    list(APPEND channel_mpi_flags "--mpi-postflag=${flag}")
+                endforeach()
+                add_test(NAME avwis_turbulent_channel_dual_gpu
+                         COMMAND ${Python3_EXECUTABLE} -B
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_dual_gpu.py
+                                 --exe $<TARGET_FILE:avwis_turbulent_channel>
+                                 --work ${CMAKE_CURRENT_BINARY_DIR}/turbulent_channel_dual_gpu
+                                 --mpi-exec ${MPIEXEC_EXECUTABLE}
+                                 --mpi-numproc-flag=${MPIEXEC_NUMPROC_FLAG} ${channel_mpi_flags})
+                set_tests_properties(avwis_turbulent_channel_dual_gpu
+                                     PROPERTIES TIMEOUT 300 PROCESSORS 2 RUN_SERIAL TRUE)
+            endif()
+        endif()
     endif()
     add_test(NAME avwis_nonlinear_taylor_green_comparator_contract
              COMMAND ${Python3_EXECUTABLE} -B

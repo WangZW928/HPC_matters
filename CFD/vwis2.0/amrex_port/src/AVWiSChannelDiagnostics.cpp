@@ -1,8 +1,10 @@
 #include "AVWiSChannelDiagnostics.H"
 #include "AVWiSChannelFlux.H"
+#include "AVWiSChannelSlab.H"
 
 #include <AMReX_Gpu.H>
 #include <AMReX_GpuLaunch.H>
+#include <AMReX_ParallelDescriptor.H>
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +69,22 @@ void add_cell(CellDiagnosticPartial& p, Velocity u, EddyViscosity nut, MeshView 
         && local_nut >= 0.0 && std::isfinite(local_nut));
 }
 
+#ifdef AMREX_USE_MPI
+template <typename Partial>
+void gather_strips(std::vector<Partial>& host, int strips, int split_y, int plane_count)
+{
+    // Use planes as the MPI displacement unit so offsets fit in int.
+    MPI_Datatype plane = MPI_DATATYPE_NULL;
+    BL_MPI_REQUIRE(MPI_Type_contiguous(strips*sizeof(Partial),MPI_BYTE,&plane));
+    BL_MPI_REQUIRE(MPI_Type_commit(&plane));
+    const int counts[] = {split_y,plane_count-split_y};
+    const int offsets[] = {0,split_y};
+    BL_MPI_REQUIRE(MPI_Allgatherv(MPI_IN_PLACE,0,plane,host.data(),counts,offsets,plane,
+                                  amrex::ParallelDescriptor::Communicator()));
+    BL_MPI_REQUIRE(MPI_Type_free(&plane));
+}
+#endif
+
 void write_face(std::ostream& out, const std::array<std::vector<Real>,3>& face)
 {
     out << "{\"uv\":";
@@ -89,27 +107,33 @@ void write_face(std::ostream& out, const std::array<std::vector<Real>,3>& face)
 
 ChannelDiagnostics::ChannelDiagnostics(const Mesh& mesh)
     : strips_(std::min(128,mesh.cells.length(x)*mesh.cells.length(z))),
-      cell_device_(strips_*mesh.cells.length(y)),
-      face_device_(strips_*(mesh.cells.length(y)+1)),
+      cell_device_(std::size_t(strips_)*mesh.cells.length(y)),
+      face_device_(std::size_t(strips_)*(mesh.cells.length(y)+1)),
       cell_host_(cell_device_.size()), face_host_(face_device_.size())
 {}
 
 Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
                                        const amrex::FArrayBox& eddy,
                                        const amrex::FArrayBox* budget, int budget_steps,
-                                       const Mesh& mesh, Real dt)
+                                       const Mesh& mesh, Real dt, const ChannelSlab* slab)
 {
     const auto u = velocity.const_array();
     const auto nut = eddy.const_array();
     const auto g = mesh.view();
     const int strips = strips_;
     const int count = g.nx*g.nz;
+    const bool split = slab != nullptr && slab->split();
+    const int begin_y = split ? slab->begin() : 0;
+    const int end_y = split ? slab->end() : g.ny;
+    // A face follows the cell owning it as its lower face. The last slab
+    // also owns the top wall.
+    const int end_face = end_y+(end_y == g.ny ? 1 : 0);
     const bool have_budget = budget != nullptr && budget_steps > 0;
     const auto integrated = have_budget ? budget->const_array() : EddyViscosity{};
     auto* cells = cell_device_.data();
     auto* faces = face_device_.data();
 
-    const amrex::Box cell_strips({0,0,0},{strips-1,g.ny-1,0});
+    const amrex::Box cell_strips({0,begin_y,0},{strips-1,end_y-1,0});
     amrex::ParallelFor(cell_strips,[=] AMREX_GPU_DEVICE(int strip, int j, int) noexcept {
         CellDiagnosticPartial local{};
         for (int q = strip; q < count; q += strips) {
@@ -117,10 +141,10 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
             const int k = q/g.nx;
             add_cell(local,u,nut,g,i,j,k,dt);
         }
-        cells[j*strips+strip] = local;
+        cells[std::size_t(j)*strips+strip] = local;
     });
 
-    const amrex::Box face_strips({0,0,0},{strips-1,g.ny,0});
+    const amrex::Box face_strips({0,begin_y,0},{strips-1,end_face-1,0});
     amrex::ParallelFor(face_strips,[=] AMREX_GPU_DEVICE(int strip, int j, int) noexcept {
         FaceDiagnosticPartial local{};
         const bool wall = j == 0 || j == g.ny;
@@ -148,14 +172,22 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
                 }
             }
         }
-        faces[j*strips+strip] = local;
+        faces[std::size_t(j)*strips+strip] = local;
     });
 
-    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,cell_device_.begin(),cell_device_.end(),
-                          cell_host_.begin());
-    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,face_device_.begin(),face_device_.end(),
-                          face_host_.begin());
+    const std::size_t start = std::size_t(begin_y)*strips;
+    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,cell_device_.begin()+start,
+                          cell_device_.begin()+std::size_t(end_y)*strips,cell_host_.begin()+start);
+    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,face_device_.begin()+start,
+                          face_device_.begin()+std::size_t(end_face)*strips,face_host_.begin()+start);
     amrex::Gpu::streamSynchronize();
+#ifdef AMREX_USE_MPI
+    if (split) {
+        const int split_y = slab->lower() ? end_y : begin_y;
+        gather_strips(cell_host_,strips,split_y,g.ny);
+        gather_strips(face_host_,strips,split_y,g.ny+1);
+    }
+#endif
 
     Statistics statistics;
     for (auto& plane : statistics.center) {
@@ -174,7 +206,7 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
     for (int j = 0; j < g.ny; ++j) {
         const Real volume_weight = mesh.dy[j]/height;
         for (int strip = 0; strip < strips; ++strip) {
-            const auto& p = cell_host_[j*strips+strip];
+            const auto& p = cell_host_[std::size_t(j)*strips+strip];
             for (int m = 0; m < 7; ++m) {
                 statistics.center[m][j] += inverse_count*p.moments[m];
             }
@@ -197,7 +229,7 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
 
     for (int j = 0; j <= g.ny; ++j) {
         for (int strip = 0; strip < strips; ++strip) {
-            const auto& p = face_host_[j*strips+strip];
+            const auto& p = face_host_[std::size_t(j)*strips+strip];
             for (int m = 0; m < 3; ++m) {
                 statistics.face[m][j] += inverse_count*p.flux[m];
                 if (have_budget) {

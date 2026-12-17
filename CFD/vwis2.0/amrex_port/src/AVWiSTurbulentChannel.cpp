@@ -1,6 +1,8 @@
 #include "AVWiSChannelCheckpoint.H"
 #include "AVWiSChannelDiagnostics.H"
+#include "AVWiSChannelFlux.H"
 #include "AVWiSChannelProjection.H"
+#include "AVWiSChannelSlab.H"
 
 #include <AMReX.H>
 #include <AMReX_Arena.H>
@@ -11,6 +13,7 @@
 #include <AMReX_Print.H>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -20,6 +23,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -37,8 +41,14 @@ constexpr char usage[] = R"(Usage
   avwis_turbulent_channel [inputs] [name=value ...]
   avwis_turbulent_channel [-h | --help]
 
-Single-rank MAC plane-channel LES with periodic x and z and no-slip y walls.
+MAC plane-channel LES with periodic x and z and no-slip y walls.
+Single-rank execution is the default.
 CUDA uses cuFFT. The CPU build uses a separable DFT for small checks.
+
+Execution
+  channel_gpus=2          Use two CUDA MPI ranks on one node, one GPU per rank
+  channel_gpu_aware_mpi   With two GPUs, 0 stages transfers in pinned host memory (default)
+                          and 1 uses CUDA-aware MPI
 
 Grid and physics
   nx=96 ny=64 nz=64      Streamwise, wall-normal and spanwise cell counts
@@ -61,6 +71,81 @@ Restart
 
 See CFD/vwis2.0/_Docs/06_湍流通道与DNS验证.md for input options and workflows.
 )";
+
+int read_gpu_count()
+{
+    amrex::ParmParse p;
+    int gpus = 1;
+    p.query("channel_gpus",gpus);
+    const int ranks = amrex::ParallelDescriptor::NProcs();
+    if (gpus != 1 && gpus != 2) {
+        throw std::runtime_error("channel_gpus must be 1 or 2");
+    }
+    int gpu_aware_mpi = 0;
+    p.query("channel_gpu_aware_mpi",gpu_aware_mpi);
+    if (gpu_aware_mpi != 0 && gpu_aware_mpi != 1) {
+        throw std::runtime_error("channel_gpu_aware_mpi must be 0 or 1");
+    }
+    if (gpu_aware_mpi == 1 && gpus != 2) {
+        throw std::runtime_error("channel_gpu_aware_mpi=1 requires channel_gpus=2");
+    }
+#if !defined(AMREX_USE_CUDA) || !defined(AMREX_USE_MPI)
+    if (gpus == 2) {
+        throw std::runtime_error("channel_gpus=2 requires a CUDA and MPI build");
+    }
+#endif
+    if (gpus == 2 && ranks != 2) {
+        throw std::runtime_error("channel_gpus=2 requires exactly two ranks");
+    }
+    if (gpus == 1 && ranks != 1) {
+        throw std::runtime_error("The plane channel driver requires one AMReX rank "
+                                 "unless channel_gpus=2 is specified");
+    }
+    return gpus;
+}
+
+#if defined(AMREX_USE_CUDA) && defined(AMREX_USE_MPI)
+void check_gpu_bindings(int ny)
+{
+    const auto comm = amrex::ParallelDescriptor::Communicator();
+    int host_length = 0;
+    std::array<char,MPI_MAX_PROCESSOR_NAME> host{};
+    BL_MPI_REQUIRE(MPI_Get_processor_name(host.data(),&host_length));
+    std::array<decltype(host),2> hosts{};
+    BL_MPI_REQUIRE(MPI_Allgather(host.data(),host.size(),MPI_CHAR,
+                                 hosts.data(),host.size(),MPI_CHAR,comm));
+    if (std::string_view(hosts[0].data()) != hosts[1].data()) {
+        throw std::runtime_error("channel_gpus=2 requires both ranks on the same node");
+    }
+
+    int device = -1;
+    cudaDeviceProp properties{};
+    AMREX_CUDA_SAFE_CALL(cudaGetDevice(&device));
+    AMREX_CUDA_SAFE_CALL(cudaGetDeviceProperties(&properties,device));
+    const int uuid_bytes = sizeof(properties.uuid.bytes);
+    std::array<cudaUUID_t,2> uuids{};
+    BL_MPI_REQUIRE(MPI_Allgather(properties.uuid.bytes,uuid_bytes,MPI_BYTE,
+                                 uuids.data(),uuid_bytes,MPI_BYTE,comm));
+    if (std::equal(uuids[0].bytes,uuids[0].bytes+uuid_bytes,uuids[1].bytes)) {
+        throw std::runtime_error("channel_gpus=2 requires distinct CUDA GPU UUIDs");
+    }
+    std::array<int,2> devices{};
+    BL_MPI_REQUIRE(MPI_Allgather(&device,1,MPI_INT,devices.data(),1,MPI_INT,comm));
+
+    std::ostringstream message;
+    message << "Channel channel_gpus=2 host=" << hosts[0].data() << '\n';
+    for (int rank = 0; rank < 2; ++rank) {
+        message << "Channel rank=" << rank << " cuda_device=" << devices[rank]
+                << " cuda_uuid=" << std::hex << std::setfill('0');
+        for (unsigned char byte : uuids[rank].bytes) {
+            message << std::setw(2) << static_cast<unsigned int>(byte);
+        }
+        message << std::dec << " y=[" << (rank == 0 ? 0 : ny/2) << ','
+                << (rank == 0 ? ny/2 : ny) << ")\n";
+    }
+    amrex::Print() << message.str();
+}
+#endif
 
 Options read_options()
 {
@@ -328,11 +413,16 @@ struct GuardSummary {
     }
 };
 
-void reset_budget(amrex::FArrayBox* budget, const Mesh& mesh)
+void reset_budget(amrex::FArrayBox* budget, const Mesh& mesh, const ChannelSlab* slab)
 {
     if (budget != nullptr) {
+        auto planes = mesh.y_planes;
+        if (slab != nullptr) {
+            planes.setSmall(y,slab->begin());
+            planes.setBig(y,slab->end()-(slab->lower() ? 1 : 0));
+        }
         const auto data = budget->array();
-        amrex::ParallelFor(mesh.y_planes,3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int m) noexcept {
+        amrex::ParallelFor(planes,3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int m) noexcept {
             data(i,j,k,m) = 0.0;
         });
     }
@@ -439,9 +529,8 @@ void print_progress(const Options& o, CheckpointState state, const Statistics& s
 
 void run_channel()
 {
-    if (amrex::ParallelDescriptor::NProcs() != 1) {
-        throw std::runtime_error("The plane channel driver requires one AMReX rank");
-    }
+    const int gpus = read_gpu_count();
+    const bool writer = amrex::ParallelDescriptor::IOProcessor();
 #ifdef AMREX_USE_CUDA
     if (!amrex::Gpu::inLaunchRegion()) {
         throw std::runtime_error("The CUDA plane channel driver requires device execution");
@@ -449,7 +538,16 @@ void run_channel()
 #endif
     const Options o = read_options();
     validate_options(o);
+#if defined(AMREX_USE_CUDA) && defined(AMREX_USE_MPI)
+    if (gpus == 2) {
+        check_gpu_bindings(o.ny);
+    }
+#endif
     const Mesh mesh(o);
+    std::unique_ptr<ChannelSlab> slab;
+    if (gpus == 2) {
+        slab = std::make_unique<ChannelSlab>(mesh);
+    }
     amrex::FArrayBox velocity(mesh.velocity_box,3,amrex::The_Device_Arena());
     amrex::FArrayBox residual(mesh.cells,3,amrex::The_Device_Arena());
     amrex::FArrayBox eddy(mesh.sgs_box,1,amrex::The_Device_Arena());
@@ -465,44 +563,84 @@ void run_channel()
             throw std::runtime_error("The absolute steps target precedes the channel checkpoint");
         }
     } else {
-        state.run_id = new_channel_id();
-        reset_budget(budget.get(),mesh);
+        if (writer) {
+            state.run_id = new_channel_id();
+        }
+        reset_budget(budget.get(),mesh,slab.get());
         initialize_velocity(velocity,mesh,o);
     }
+#ifdef AMREX_USE_MPI
+    if (slab != nullptr) {
+        const std::array<std::uint64_t,4> local = {state.run_id,std::uint64_t(state.step),
+            std::uint64_t(state.sample_step),std::uint64_t(state.sample_index)};
+        auto primary = local;
+        BL_MPI_REQUIRE(MPI_Bcast(primary.data(),primary.size(),MPI_UINT64_T,
+                                  amrex::ParallelDescriptor::IOProcessorNumber(),
+                                  amrex::ParallelDescriptor::Communicator()));
+        if (!o.restart.empty() && local != primary) {
+            throw std::runtime_error("Channel ranks read different checkpoint states");
+        }
+        state.run_id = primary[0];
+    }
+#endif
 
-    ChannelProjection pressure(mesh);
+    ChannelProjection pressure(mesh,slab.get());
     if (o.restart.empty()) {
         pressure.project(velocity,mesh);
     }
     const int start_step = state.step;
-    SampleLog log(o,state);
+    std::optional<SampleLog> log;
+    if (writer) {
+        log.emplace(o,state);
+    }
     ChannelDiagnostics diagnostics(mesh);
     GuardSummary guards;
     Statistics statistics;
     int window_start = state.step;
     auto observe = [&](bool sample_due) {
         window_start = state.sample_step >= 0 ? state.sample_step : state.step;
-        compute_eddy_viscosity(eddy,velocity,mesh);
-        statistics = diagnostics.measure(velocity,eddy,budget.get(),state.step-window_start,mesh,o.dt);
+        if (slab != nullptr) {
+            compute_slab_eddy(eddy,velocity,mesh,*slab);
+        } else {
+            compute_eddy_viscosity(eddy,velocity,mesh);
+        }
+        statistics = diagnostics.measure(velocity,eddy,budget.get(),state.step-window_start,
+                                         mesh,o.dt,slab.get());
         guards.check(statistics,o,state.step);
         if (sample_due) {
             state.sample_step = state.step;
             state.sample_index = (state.step-o.spinup)/o.sample_interval;
-            log.record(statistics,o,state,window_start);
-            reset_budget(budget.get(),mesh);
+            if (writer) {
+                log->record(statistics,o,state,window_start);
+            }
+            reset_budget(budget.get(),mesh,slab.get());
+        }
+    };
+    const auto save = [&]() {
+        if (slab != nullptr) {
+            slab->gather(velocity,budget.get(),mesh);
+        }
+        if (writer) {
+            write_checkpoint(o.checkpoint,o,state,velocity,budget.get());
         }
     };
 
     const bool anchor = o.restart.empty() && state.step == o.spinup && o.sample_interval > 0;
     observe(anchor);
     const Statistics initial = statistics;
-    print_progress(o,state,statistics);
+    if (writer) {
+        print_progress(o,state,statistics);
+    }
 
     const auto start = std::chrono::steady_clock::now();
     while (state.step < o.steps) {
         ++state.step;
         auto* active_budget = state.step > o.spinup ? budget.get() : nullptr;
-        advance_channel_step(velocity,residual,eddy,active_budget,pressure,mesh,o.dt);
+        if (slab != nullptr) {
+            advance_channel_slab_step(velocity,residual,eddy,active_budget,pressure,mesh,o.dt,*slab);
+        } else {
+            advance_channel_step(velocity,residual,eddy,active_budget,pressure,mesh,o.dt);
+        }
 
         const bool sample_due = o.sample_interval > 0 && state.step >= o.spinup
             && (state.step-o.spinup)%o.sample_interval == 0;
@@ -513,24 +651,32 @@ void run_channel()
             || state.step%o.guard_interval == 0) {
             observe(sample_due);
         }
-        if (print_due || state.step == o.steps) {
+        if (writer && (print_due || state.step == o.steps)) {
             print_progress(o,state,statistics);
         }
         if (checkpoint_due) {
-            write_checkpoint(o.checkpoint,o,state,velocity,budget.get());
+            save();
         }
     }
     amrex::Gpu::streamSynchronize();
-    const Real elapsed = std::chrono::duration<Real>(std::chrono::steady_clock::now()-start).count();
-    if (o.laminar) {
+    Real elapsed = std::chrono::duration<Real>(std::chrono::steady_clock::now()-start).count();
+    if (slab != nullptr) {
+        amrex::ParallelDescriptor::ReduceRealMax(elapsed);
+    }
+    if (writer && o.laminar) {
         check_laminar(statistics,mesh);
     }
     if (!o.checkpoint.empty()) {
-        write_checkpoint(o.checkpoint,o,state,velocity,budget.get());
+        save();
     }
-    write_report(o,mesh,state,initial,statistics,start_step,window_start,guards,elapsed);
-    amrex::Print() << "Channel advanced " << state.step-start_step << " steps in " << elapsed
-                   << " s. Report " << o.report << '\n';
+    if (writer) {
+        write_report(o,mesh,state,initial,statistics,start_step,window_start,guards,elapsed);
+        amrex::Print() << "Channel advanced " << state.step-start_step << " steps in " << elapsed
+                       << " s. Report " << o.report << '\n';
+    }
+    if (slab != nullptr) {
+        amrex::ParallelDescriptor::Barrier();
+    }
 }
 
 } // namespace
@@ -551,6 +697,12 @@ int main(int argc, char* argv[])
     try {
         avwis::channel::run_channel();
     } catch (const std::exception& error) {
+        if (amrex::ParallelDescriptor::NProcs() > 1) {
+            // A peer may already be waiting for an exchange or final output.
+            std::cerr << "Channel rank " << amrex::ParallelDescriptor::MyProc()
+                      << ": " << error.what() << std::endl;
+            amrex::ParallelDescriptor::Abort(1,false);
+        }
         amrex::Print() << error.what() << '\n';
         code = 1;
     }

@@ -1,5 +1,6 @@
 #include "AVWiSChannelFlux.H"
 #include "AVWiSChannelProjection.H"
+#include "AVWiSChannelSlab.H"
 #include "AVWiSLESClosure.H"
 
 #include <AMReX_Gpu.H>
@@ -225,13 +226,18 @@ void accumulate_flux(amrex::Array4<Real> budget, int i, int j, int k,
     budget(i,j,k,2) += weight*flux.sgs;
 }
 
-} // namespace
+amrex::Box slab_cells(amrex::Box box, const ChannelSlab& slab)
+{
+    box.setSmall(1,slab.begin());
+    box.setBig(1,slab.end()-1);
+    return box;
+}
 
-void fill_velocity_boundary(amrex::FArrayBox& velocity, const Mesh& mesh)
+void fill_boundary_region(amrex::FArrayBox& velocity, const Mesh& mesh, const amrex::Box& region)
 {
     const auto u = velocity.array();
     const auto g = mesh.view();
-    amrex::ParallelFor(mesh.velocity_box,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    amrex::ParallelFor(region,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
         const int ii = periodic_index(i,g.nx);
         const int kk = periodic_index(k,g.nz);
         const bool transverse_ghost = i != ii || k != kk;
@@ -248,6 +254,34 @@ void fill_velocity_boundary(amrex::FArrayBox& velocity, const Mesh& mesh)
             u(i,j,k,y) = u(ii,j,kk,y);
         }
     });
+}
+
+void fill_slab_local_boundary(amrex::FArrayBox& velocity, const Mesh& mesh, const ChannelSlab& slab)
+{
+    // Keep the physical wall ghost on its owning rank and leave the internal
+    // halo to be overwritten by the exchange.
+    auto region = mesh.velocity_box;
+    if (slab.lower()) {
+        region.setBig(1,slab.end()-1);
+    } else {
+        region.setSmall(1,slab.begin());
+    }
+    fill_boundary_region(velocity,mesh,region);
+}
+
+} // namespace
+
+void fill_velocity_boundary(amrex::FArrayBox& velocity, const Mesh& mesh)
+{
+    fill_boundary_region(velocity,mesh,mesh.velocity_box);
+}
+
+void fill_slab_boundary(amrex::FArrayBox& velocity, const Mesh& mesh, ChannelSlab& slab)
+{
+    fill_slab_local_boundary(velocity,mesh,slab);
+    const int send_y = slab.lower() ? slab.end()-1 : slab.begin();
+    const int receive_y = slab.lower() ? slab.end() : slab.begin()-1;
+    slab.exchange_plane(velocity,send_y,receive_y,x,3);
 }
 
 void initialize_laminar_profile(std::vector<Real>& u, const Mesh& mesh)
@@ -319,13 +353,15 @@ void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Opt
     fill_velocity_boundary(velocity,mesh);
 }
 
-void compute_eddy_viscosity(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocity,
-                           const Mesh& mesh)
+namespace {
+
+void compute_eddy_region(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocity,
+                         const Mesh& mesh, const amrex::Box& region)
 {
     const auto nut = eddy.array();
     const auto u = velocity.const_array();
     const auto g = mesh.view();
-    amrex::ParallelFor(mesh.sgs_box,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    amrex::ParallelFor(region,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
         if (g.cs2 == 0.0) {
             nut(i,j,k) = 0.0;
             return;
@@ -349,9 +385,9 @@ void compute_eddy_viscosity(amrex::FArrayBox& eddy, const amrex::FArrayBox& velo
     });
 }
 
-void channel_residual(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
-                      const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
-                      const Mesh& mesh, Real carry, Real weight)
+void channel_residual_region(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
+                             const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
+                             const Mesh& mesh, const amrex::Box& region, Real carry, Real weight)
 {
     const auto r = residual.array();
     const auto u = velocity.const_array();
@@ -359,7 +395,7 @@ void channel_residual(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
     const auto g = mesh.view();
     const bool collect = face_budget != nullptr;
     const auto budget = collect ? face_budget->array() : amrex::Array4<Real>{};
-    amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    amrex::ParallelFor(region,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
         const auto lower = streamwise_y_flux(u,nut,g,i,j,k);
         const auto upper = streamwise_y_flux(u,nut,g,i,j+1,k);
         const Real rx = momentum_x(u,nut,g,i,j,k,lower.shear(),upper.shear());
@@ -377,37 +413,81 @@ void channel_residual(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
     });
 }
 
-namespace {
-
 void add_residual(amrex::FArrayBox& velocity, const amrex::FArrayBox& residual,
-                  const Mesh& mesh, Real coefficient)
+                  const amrex::Box& region, Real coefficient)
 {
     const auto u = velocity.array();
     const auto r = residual.const_array();
-    amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    amrex::ParallelFor(region,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
         u(i,j,k,x) += coefficient*r(i,j,k,x);
         u(i,j,k,y) += coefficient*r(i,j,k,y);
         u(i,j,k,z) += coefficient*r(i,j,k,z);
     });
-    fill_velocity_boundary(velocity,mesh);
 }
 
+// Williamson's three-stage, two-register RK method. The projection
+// acts on the tentative velocity every stage. Since P is linear,
+// retaining the unprojected residual gives the same RK step on P F.
+constexpr Real rk_carry[] = {0.0,-5.0/9.0,-153.0/128.0};
+constexpr Real rk_update[] = {1.0/3.0,15.0/16.0,8.0/15.0};
+constexpr Real rk_flux_weight[] = {1.0/6.0,3.0/10.0,8.0/15.0};
+
 } // namespace
+
+void compute_eddy_viscosity(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocity,
+                           const Mesh& mesh)
+{
+    compute_eddy_region(eddy,velocity,mesh,mesh.sgs_box);
+}
+
+void compute_slab_eddy(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocity,
+                       const Mesh& mesh, ChannelSlab& slab)
+{
+    compute_eddy_region(eddy,velocity,mesh,slab_cells(mesh.sgs_box,slab));
+    const int send_y = slab.lower() ? slab.end()-1 : slab.begin();
+    const int receive_y = slab.lower() ? slab.end() : slab.begin()-1;
+    slab.exchange_plane(eddy,send_y,receive_y,0,1);
+}
+
+void channel_residual(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
+                      const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
+                      const Mesh& mesh, Real carry, Real weight)
+{
+    channel_residual_region(residual,face_budget,velocity,eddy,mesh,mesh.cells,carry,weight);
+}
 
 void advance_channel_step(amrex::FArrayBox& velocity, amrex::FArrayBox& residual,
                           amrex::FArrayBox& eddy, amrex::FArrayBox* face_budget,
                           ChannelProjection& pressure, const Mesh& mesh, Real dt)
 {
-    // Williamson's three-stage, two-register RK method. The projection
-    // acts on the tentative velocity every stage. Since P is linear,
-    // retaining the unprojected residual gives the same RK step on P F.
-    constexpr Real carry[] = {0.0,-5.0/9.0,-153.0/128.0};
-    constexpr Real update[] = {1.0/3.0,15.0/16.0,8.0/15.0};
-    constexpr Real flux_weight[] = {1.0/6.0,3.0/10.0,8.0/15.0};
     for (int stage = 0; stage < 3; ++stage) {
         compute_eddy_viscosity(eddy,velocity,mesh);
-        channel_residual(residual,face_budget,velocity,eddy,mesh,carry[stage],flux_weight[stage]);
-        add_residual(velocity,residual,mesh,dt*update[stage]);
+        channel_residual(residual,face_budget,velocity,eddy,mesh,rk_carry[stage],rk_flux_weight[stage]);
+        add_residual(velocity,residual,mesh.cells,dt*rk_update[stage]);
+        fill_velocity_boundary(velocity,mesh);
+        pressure.project(velocity,mesh);
+    }
+}
+
+void advance_channel_slab_step(amrex::FArrayBox& velocity, amrex::FArrayBox& residual,
+                               amrex::FArrayBox& eddy, amrex::FArrayBox* face_budget,
+                               ChannelProjection& pressure, const Mesh& mesh,
+                               Real dt, ChannelSlab& slab)
+{
+    const auto cells = slab_cells(mesh.cells,slab);
+    for (int stage = 0; stage < 3; ++stage) {
+        compute_slab_eddy(eddy,velocity,mesh,slab);
+        channel_residual_region(residual,face_budget,velocity,eddy,mesh,cells,
+                                rk_carry[stage],rk_flux_weight[stage]);
+        add_residual(velocity,residual,cells,dt*rk_update[stage]);
+        fill_slab_local_boundary(velocity,mesh,slab);
+        // The upper slab owns the shared y face. Its tentative value is needed
+        // by divergence on the last lower-slab cell before projection.
+        if (slab.lower()) {
+            slab.exchange_plane(velocity,std::nullopt,slab.end(),y,1);
+        } else {
+            slab.exchange_plane(velocity,slab.begin(),std::nullopt,y,1);
+        }
         pressure.project(velocity,mesh);
     }
 }

@@ -1,9 +1,11 @@
 #include "AVWiSChannelProjection.H"
 #include "AVWiSChannelFlux.H"
+#include "AVWiSChannelSlab.H"
 
 #include <AMReX_Gpu.H>
 #include <AMReX_GpuLaunch.H>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -36,49 +38,78 @@ std::vector<std::complex<Real>> dft_phase(int n)
 #endif
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-int physical_index(MeshView g, int i, int j, int k) noexcept
+std::ptrdiff_t physical_index(MeshView g, int i, int j, int k) noexcept
 {
-    return (j*g.nz+k)*g.nx+i;
+    return (std::ptrdiff_t(j)*g.nz+k)*g.nx+i;
 }
 
 template <typename Complex>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-void solve_pressure_column(Complex* data, const Real* inverse_diagonal,
-                           const Real* scaled_upper, MeshView g, int modes, int mode) noexcept
+Complex zero_mode_rhs(const Complex* data, const Complex* remote_rhs,
+                      int modes, int begin, int end, int j) noexcept
 {
-    if (mode == 0) {
-        // Remove roundoff in the weighted compatibility condition. Integrate
-        // the horizontally averaged gradient, using the first pressure as gauge.
-        Complex mean{0.0,0.0};
-        for (int j = 0; j < g.ny; ++j) {
-            const Complex rhs = data[j*modes];
-            mean.x += g.dy[j]*rhs.x/height;
-            mean.y += g.dy[j]*rhs.y/height;
-        }
-        Complex gradient{0.0,0.0};
-        Complex pressure{0.0,0.0};
-        for (int j = 0; j < g.ny; ++j) {
-            const int index = j*modes;
-            const Complex rhs = data[index];
-            data[index] = pressure;
-            gradient.x += g.dy[j]*(rhs.x-mean.x);
-            gradient.y += g.dy[j]*(rhs.y-mean.y);
-            pressure.x += gradient.x/g.inv_dc[j+1];
-            pressure.y += gradient.y/g.inv_dc[j+1];
-        }
-        return;
+    if (j < begin) {
+        return remote_rhs[j];
+    }
+    if (j >= end) {
+        return remote_rhs[j-end];
+    }
+    return data[(j-begin)*modes];
+}
+
+template <typename Complex>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void solve_zero_mode(Complex* data, const Complex* remote_rhs, MeshView g,
+                     int modes, int begin, int end) noexcept
+{
+    // Remove roundoff in the weighted compatibility condition. Both slabs
+    // sum in global order, using the peer's unmodified zero-mode RHS.
+    Complex mean{0.0,0.0};
+    for (int j = 0; j < g.ny; ++j) {
+        const Complex rhs = zero_mode_rhs(data,remote_rhs,modes,begin,end,j);
+        mean.x += g.dy[j]*rhs.x/height;
+        mean.y += g.dy[j]*rhs.y/height;
     }
 
-    Complex previous{0.0,0.0};
-    for (int j = 0; j < g.ny; ++j) {
-        const int index = j*modes+mode;
+    // The upper slab starts from the wall gauge as well, integrating through
+    // the lower slab's zero mode to recover the original interface state.
+    Complex gradient{0.0,0.0};
+    Complex pressure{0.0,0.0};
+    for (int j = 0; j < end; ++j) {
+        const Complex rhs = zero_mode_rhs(data,remote_rhs,modes,begin,end,j);
+        if (j >= begin) {
+            data[(j-begin)*modes] = pressure;
+        }
+        gradient.x += g.dy[j]*(rhs.x-mean.x);
+        gradient.y += g.dy[j]*(rhs.y-mean.y);
+        pressure.x += gradient.x/g.inv_dc[j+1];
+        pressure.y += gradient.y/g.inv_dc[j+1];
+    }
+}
+
+template <typename Complex>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Complex eliminate_pressure_rows(Complex* data, const Real* inverse_diagonal, MeshView g,
+                               int modes, int mode, int begin, int end,
+                               Complex previous) noexcept
+{
+    for (int j = begin; j < end; ++j) {
+        const int index = (j-begin)*modes+mode;
         const Real lower = j > 0 ? g.inv_dy[j]*g.inv_dc[j] : 0.0;
         const Real inverse = inverse_diagonal[index];
         const Complex rhs = data[index];
         previous = {(rhs.x-lower*previous.x)*inverse,(rhs.y-lower*previous.y)*inverse};
         data[index] = previous;
     }
-    for (int j = g.ny-2; j >= 0; --j) {
+    return previous;
+}
+
+template <typename Complex>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void substitute_pressure_rows(Complex* data, const Real* scaled_upper,
+                              int modes, int mode, int rows, Complex previous) noexcept
+{
+    for (int j = rows-1; j >= 0; --j) {
         const int index = j*modes+mode;
         const Complex rhs = data[index];
         const Real upper = scaled_upper[index];
@@ -87,34 +118,133 @@ void solve_pressure_column(Complex* data, const Real* inverse_diagonal,
     }
 }
 
+template <typename Complex>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void solve_pressure_column(Complex* data, const Real* inverse_diagonal,
+                           const Real* scaled_upper, MeshView g, int modes, int mode) noexcept
+{
+    if (mode == 0) {
+        solve_zero_mode(data,static_cast<const Complex*>(nullptr),g,modes,0,g.ny);
+        return;
+    }
+
+    const Complex last = eliminate_pressure_rows(data,inverse_diagonal,g,modes,mode,0,g.ny,
+                                                 Complex{0.0,0.0});
+    substitute_pressure_rows(data,scaled_upper,modes,mode,g.ny-1,last);
+}
+
+#ifdef AMREX_USE_CUDA
+void solve_slab_pressure(ChannelSlab& slab, MeshView g, int modes,
+                         cufftDoubleComplex* spectral, cufftDoubleComplex* received_plane,
+                         const Real* inverse_diagonal, const Real* scaled_upper)
+{
+    const int begin = slab.begin();
+    const int end = slab.end();
+    const int rows = end-begin;
+    const auto complex_bytes = sizeof(cufftDoubleComplex);
+    auto* last_plane = spectral+(rows-1)*modes;
+    auto* zero_rhs = spectral+rows*modes;
+    auto* received_zero_rhs = received_plane+modes;
+    const bool lower = slab.lower();
+
+    const int work = lower ? std::max(modes,rows) : rows;
+    amrex::ParallelFor(work,[=] AMREX_GPU_DEVICE(int n) noexcept {
+        if (n < rows) {
+            zero_rhs[n] = spectral[n*modes];
+        }
+        if (lower && n > 0 && n < modes) {
+            eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,n,begin,end,
+                                    cufftDoubleComplex{0.0,0.0});
+        }
+    });
+
+    // Forward elimination crosses the interface once. The reverse exchange
+    // carries the upper slab's solved first plane for lower back substitution.
+    // exchange completes the producing stream before MPI and makes the
+    // received data available to that stream before returning.
+    const int peer_rows = g.ny-rows;
+    if (lower) {
+        slab.exchange(last_plane,(modes+rows)*complex_bytes,
+                        received_zero_rhs,peer_rows*complex_bytes);
+        slab.exchange(nullptr,0,received_plane,modes*complex_bytes);
+        amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+            if (mode == 0) {
+                solve_zero_mode(spectral,received_zero_rhs,g,modes,begin,end);
+            } else {
+                substitute_pressure_rows(spectral,scaled_upper,modes,mode,rows,received_plane[mode]);
+            }
+        });
+    } else {
+        slab.exchange(zero_rhs,rows*complex_bytes,
+                        received_plane,(modes+peer_rows)*complex_bytes);
+        amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+            if (mode == 0) {
+                solve_zero_mode(spectral,received_zero_rhs,g,modes,begin,end);
+            } else {
+                const auto last = eliminate_pressure_rows(spectral,inverse_diagonal,g,modes,mode,
+                                                          begin,end,received_plane[mode]);
+                substitute_pressure_rows(spectral,scaled_upper,modes,mode,rows-1,last);
+            }
+        });
+        slab.exchange(spectral,modes*complex_bytes,nullptr,0);
+    }
+}
+#endif
+
 } // namespace
 
-ChannelProjection::ChannelProjection(const Mesh& mesh)
-    : nx_(mesh.cells.length(x)), ny_(mesh.cells.length(y)), nz_(mesh.cells.length(z)),
+ChannelProjection::ChannelProjection(const Mesh& mesh, ChannelSlab* slab)
+    : slab_(slab != nullptr && slab->split() ? slab : nullptr),
+      nx_(mesh.cells.length(x)), ny_(mesh.cells.length(y)), nz_(mesh.cells.length(z)),
 #ifdef AMREX_USE_CUDA
       modes_x_(nx_/2+1),
 #else
       modes_x_(nx_),
 #endif
-      modes_(modes_x_*nz_), physical_(nx_*nz_*ny_), inverse_diagonal_(modes_*ny_),
-      scaled_upper_(modes_*ny_), spectral_(modes_*ny_)
+      modes_(modes_x_*nz_),
+      y_begin_(slab_ != nullptr ? slab_->begin() : 0),
+      y_end_(slab_ != nullptr ? slab_->end() : ny_),
+      plane_size_(std::size_t(nx_)*nz_),
+      // cuFFT requires 16-byte alignment for the real D2Z and Z2D pointers.
+      physical_offset_(y_begin_ > 0 ? plane_size_+plane_size_%2 : 0),
+      physical_(physical_offset_+plane_size_*(y_end_-y_begin_)),
+      inverse_diagonal_(modes_*(y_end_-y_begin_)),
+      scaled_upper_(modes_*(y_end_-y_begin_)),
+#ifdef AMREX_USE_CUDA
+      // Reserve space after the local FFT planes for the packed zero-mode RHS.
+      spectral_((modes_+(slab_ != nullptr ? 1 : 0))*(y_end_-y_begin_)),
+      interface_spectral_(slab_ != nullptr ? modes_+ny_-(y_end_-y_begin_) : 0)
+#else
+      spectral_(modes_*(y_end_-y_begin_))
+#endif
 {
-    std::vector<Real> diagonal(modes_*ny_,0.0);
-    std::vector<Real> upper_factor(modes_*ny_,0.0);
+#ifndef AMREX_USE_CUDA
+    if (slab_ != nullptr) {
+        throw std::runtime_error("Split channel projection requires CUDA");
+    }
+#endif
+    const int rows = y_end_-y_begin_;
+    std::vector<Real> diagonal(modes_*rows,0.0);
+    std::vector<Real> upper_factor(modes_*rows,0.0);
     for (int mode = 1; mode < modes_; ++mode) {
         const int kx = mode%modes_x_;
         const int kz = mode/modes_x_;
         const Real lambda = -4.0*(square(std::sin(pi*kx/nx_)/mesh.dx)
                                  +square(std::sin(pi*kz/nz_)/mesh.dz));
         Real preceding_upper = 0.0;
-        for (int j = 0; j < ny_; ++j) {
-            const int index = j*modes_+mode;
+        // The upper slab needs the pivots that elimination through the
+        // lower slab produces. Store only the local rows of both factors.
+        for (int j = 0; j < y_end_; ++j) {
             const Real lower = j > 0 ? mesh.inv_dy[j]*mesh.inv_dc[j] : 0.0;
             const Real upper = j+1 < ny_ ? mesh.inv_dy[j]*mesh.inv_dc[j+1] : 0.0;
             const Real pivot = lambda-lower-upper-lower*preceding_upper;
-            diagonal[index] = 1.0/pivot;
-            upper_factor[index] = upper*diagonal[index];
-            preceding_upper = upper_factor[index];
+            const Real inverse = 1.0/pivot;
+            preceding_upper = upper*inverse;
+            if (j >= y_begin_) {
+                const int index = (j-y_begin_)*modes_+mode;
+                diagonal[index] = inverse;
+                upper_factor[index] = preceding_upper;
+            }
         }
     }
     amrex::Gpu::copy(amrex::Gpu::hostToDevice,diagonal.begin(),diagonal.end(),
@@ -129,10 +259,10 @@ ChannelProjection::ChannelProjection(const Mesh& mesh)
     int spectral_embed[] = {nz_,modes_x_};
     try {
         check_cufft(cufftPlanMany(&forward_,2,shape,real_embed,1,nz_*nx_,
-                                  spectral_embed,1,modes_,CUFFT_D2Z,ny_),
+                                  spectral_embed,1,modes_,CUFFT_D2Z,rows),
                     "Forward channel plan");
         check_cufft(cufftPlanMany(&backward_,2,shape,spectral_embed,1,modes_,
-                                  real_embed,1,nz_*nx_,CUFFT_Z2D,ny_),
+                                  real_embed,1,nz_*nx_,CUFFT_Z2D,rows),
                     "Inverse channel plan");
         check_cufft(cufftSetStream(forward_,stream_),"Set forward stream");
         check_cufft(cufftSetStream(backward_,stream_),"Set inverse stream");
@@ -161,14 +291,14 @@ ChannelProjection::~ChannelProjection()
 #endif
 }
 
-void ChannelProjection::transform_forward()
+void ChannelProjection::transform_forward(Real* physical)
 {
 #ifdef AMREX_USE_CUDA
-    check_cufft(cufftExecD2Z(forward_,physical_.data(),spectral_.data()),"Channel FFT");
+    check_cufft(cufftExecD2Z(forward_,physical,spectral_.data()),"Channel FFT");
 #else
     // Separable direct DFT for small, dependency-free CPU checks.
     for (int j = 0; j < ny_; ++j) {
-        const auto* plane = physical_.data()+j*modes_;
+        const auto* plane = physical+j*modes_;
         auto* transformed = spectral_.data()+j*modes_;
         for (int k = 0; k < nz_; ++k) {
             for (int mx = 0; mx < nx_; ++mx) {
@@ -192,13 +322,13 @@ void ChannelProjection::transform_forward()
 #endif
 }
 
-void ChannelProjection::transform_backward()
+void ChannelProjection::transform_backward(Real* physical)
 {
 #ifdef AMREX_USE_CUDA
-    check_cufft(cufftExecZ2D(backward_,spectral_.data(),physical_.data()),"Channel inverse FFT");
+    check_cufft(cufftExecZ2D(backward_,spectral_.data(),physical),"Channel inverse FFT");
 #else
     for (int j = 0; j < ny_; ++j) {
-        auto* plane = physical_.data()+j*modes_;
+        auto* plane = physical+j*modes_;
         const auto* transformed = spectral_.data()+j*modes_;
         for (int k = 0; k < nz_; ++k) {
             for (int mx = 0; mx < nx_; ++mx) {
@@ -232,35 +362,66 @@ void ChannelProjection::project(amrex::FArrayBox& velocity, const Mesh& mesh)
 #endif
     const auto g = mesh.view();
     const auto u = velocity.array();
-    Real* physical = physical_.data();
-    amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-        physical[physical_index(g,i,j,k)] = divergence(u,g,i,j,k);
+    const int begin = y_begin_;
+    // The upper slab's pressure halo ends immediately before this aligned plane.
+    Real* physical = physical_.data()+physical_offset_;
+    amrex::Box cells = mesh.cells;
+    cells.setSmall(y,begin);
+    cells.setBig(y,y_end_-1);
+    amrex::ParallelFor(cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        physical[physical_index(g,i,j-begin,k)] = divergence(u,g,i,j,k);
     });
-    transform_forward();
+    transform_forward(physical);
 
-    auto* spectral = spectral_.data();
-    const Real* inverse_diagonal = inverse_diagonal_.data();
-    const Real* scaled_upper = scaled_upper_.data();
-    const int modes = modes_;
-    amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
-        solve_pressure_column(spectral,inverse_diagonal,scaled_upper,g,modes,mode);
-    });
-    transform_backward();
+#ifdef AMREX_USE_CUDA
+    if (slab_ != nullptr) {
+        solve_slab_pressure(*slab_,g,modes_,spectral_.data(),interface_spectral_.data(),
+                            inverse_diagonal_.data(),scaled_upper_.data());
+    } else
+#endif
+    {
+        auto* spectral = spectral_.data();
+        const Real* inverse_diagonal = inverse_diagonal_.data();
+        const Real* scaled_upper = scaled_upper_.data();
+        const int modes = modes_;
+        amrex::ParallelFor(modes,[=] AMREX_GPU_DEVICE(int mode) noexcept {
+            solve_pressure_column(spectral,inverse_diagonal,scaled_upper,g,modes,mode);
+        });
+    }
+    transform_backward(physical);
+
+#ifdef AMREX_USE_CUDA
+    if (slab_ != nullptr) {
+        const auto plane_bytes = plane_size_*sizeof(Real);
+        if (slab_->lower()) {
+            slab_->exchange(physical+plane_size_*(y_end_-begin-1),plane_bytes,nullptr,0);
+        } else {
+            slab_->exchange(nullptr,0,physical-plane_size_,plane_bytes);
+        }
+    }
+#endif
 
     const Real scale = 1.0/(nx_*nz_);
-    amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    amrex::ParallelFor(cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        const int local_j = j-begin;
         const int im = i == 0 ? g.nx-1 : i-1;
         const int km = k == 0 ? g.nz-1 : k-1;
-        const Real p = physical[physical_index(g,i,j,k)];
-        const Real px = physical[physical_index(g,im,j,k)];
-        const Real pz = physical[physical_index(g,i,j,km)];
+        const Real p = physical[physical_index(g,i,local_j,k)];
+        const Real px = physical[physical_index(g,im,local_j,k)];
+        const Real pz = physical[physical_index(g,i,local_j,km)];
         u(i,j,k,x) -= scale*g.inv_dx*(p-px);
         if (j > 0) {
-            const Real py = physical[physical_index(g,i,j-1,k)];
+            const Real py = physical[physical_index(g,i,local_j-1,k)];
             u(i,j,k,y) -= scale*g.inv_dc[j]*(p-py);
         }
         u(i,j,k,z) -= scale*g.inv_dz*(p-pz);
     });
+#ifdef AMREX_USE_CUDA
+    if (slab_ != nullptr) {
+        fill_slab_boundary(velocity,mesh,*slab_);
+        return;
+    }
+#endif
     fill_velocity_boundary(velocity,mesh);
 }
 
