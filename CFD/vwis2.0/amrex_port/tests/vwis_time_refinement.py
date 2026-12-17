@@ -43,6 +43,15 @@ def checksum(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def solver_controls(nonlinear_atol):
+    if nonlinear_atol is None:
+        return SOLVER_CONTROLS
+    baseline = SOLVER_CONTROLS["absolute_tolerance"]
+    require(math.isfinite(nonlinear_atol) and 0 < nonlinear_atol <= baseline,
+            f"--nonlinear-atol must be finite, positive, and at most {baseline:g}")
+    return {**SOLVER_CONTROLS, "absolute_tolerance": nonlinear_atol}
+
+
 def close_time(actual, expected):
     return math.isclose(actual, expected, rel_tol=0, abs_tol=CLOCK_TOLERANCE)
 
@@ -64,7 +73,7 @@ def check_pressure_sample(report, scheme, steps):
             "pressure sample did not use the required accepted endpoint or consecutive midpoints")
 
 
-def check_step(row, scheme, step, dt):
+def check_step(row, scheme, step, dt, *, nonlinear_atol=SOLVER_CONTROLS["absolute_tolerance"]):
     actual_method, coefficient, pressure_time = step_method(scheme, step, dt)
     require(type(row["step"]) is int and row["step"] == step and row["time_scheme"] == actual_method and
             row["time_coefficient"] == coefficient and row["advance_status"] == "Converged" and
@@ -82,7 +91,7 @@ def check_step(row, scheme, step, dt):
             f"step {step}: invalid nonlinear, GMRES or pressure solve counts")
     initial, final = row["initial_residual_l2"], row["final_residual_l2"]
     require(math.isfinite(initial) and math.isfinite(final) and 0 <= final < initial and
-            final <= SOLVER_CONTROLS["absolute_tolerance"] + SOLVER_CONTROLS["relative_tolerance"]*initial and
+            final <= nonlinear_atol + SOLVER_CONTROLS["relative_tolerance"]*initial and
             0 <= row["momentum_defect"] == row["fixed_point_error"] <= min(1e-12, final) and
             0 <= row["pressure_residual_l2"] <= 1e-12 and
             0 <= row["solver_max_divergence"] <= DIVERGENCE_LIMIT and
@@ -91,7 +100,9 @@ def check_step(row, scheme, step, dt):
             f"step {step}: invalid residual, pressure solve, boundary flux or CFL diagnostics")
 
 
-def check_report(report, scheme, steps, backend, ranks, preconditioner, les_model="none", *, time=None, wall=None):
+def check_report(report, scheme, steps, backend, ranks, preconditioner, les_model="none", *,
+                 time=None, wall=None, nonlinear_atol=None):
+    controls = solver_controls(nonlinear_atol)
     dt = FINAL_TIME/steps
     expected_schema = "avwis-general-flow-v2" if scheme == "vwis_bdf2" else "avwis-general-flow-v1"
     require(report["schema"] == expected_schema and report["status"] == "COMPLETED" and
@@ -108,7 +119,7 @@ def check_report(report, scheme, steps, backend, ranks, preconditioner, les_mode
             report["vwis_zero_padded_restart"] is False and
             report["velocity_authority"] == "integrated_face_flux" and report["pressure_operator"] == "general_face" and
             report["pressure_preconditioner"] == preconditioner and
-            all(report[key] == value for key, value in SOLVER_CONTROLS.items()),
+            all(report[key] == value for key, value in controls.items()),
             "incorrect physical or nonlinear solver controls")
     require(0 <= report["relative_area_closure"] <= 1e-12 and
             all(0 < report[key] < math.inf for key in ("cell_volume_range", "max_cross_coefficient")),
@@ -126,7 +137,7 @@ def check_report(report, scheme, steps, backend, ranks, preconditioner, les_mode
     old_time = 0
     les_steps = []
     for step, row in enumerate(report["series"], 1):
-        check_step(row, scheme, step, dt)
+        check_step(row, scheme, step, dt, nonlinear_atol=controls["absolute_tolerance"])
         les = check_les_step(row, configuration, old_time)
         if les is not None:
             require(les["boundary_work"] == les["outlet_work"] == 0,
@@ -195,28 +206,29 @@ def read_fields(path, scheme, grid=GRID):
     return fields, {"max_integrated_net_flux": net_flux_max, "velocity_spatial_changes_l2": spatial_changes}
 
 
-def second_order(fields, steps):
+def order_triplets(steps, orders):
+    return [{"steps": list(steps[n:n+3]), "order": order} for n, order in enumerate(orders)]
+
+
+def second_order(fields, steps, *, les_field_floor=False):
     require(len(fields) == len(steps) and len(steps) >= 3 and
             all(fine == 2*coarse for coarse, fine in zip(steps, steps[1:])),
             "at least three successively halved time steps are required")
-    orders = time_orders(fields)
+    orders = dict(les_refinement_orders(fields, steps)) if les_field_floor else time_orders(fields)
     for field, data in orders.items():
-        data["triples"] = [{"steps": list(steps[n:n+3]), "order": order}
-                           for n, order in enumerate(data["observed_orders"])]
-        require(all(math.isfinite(order) and ORDER_RANGE[0] <= order <= ORDER_RANGE[1]
-                    for order in data["observed_orders"]),
-                f"{field}: orders {data['observed_orders']} fall outside {ORDER_RANGE}")
+        observed = data["observed_orders"]
+        data["triples"] = order_triplets(steps, observed)
+        require(all(math.isfinite(order) and ORDER_RANGE[0] <= order <= ORDER_RANGE[1] for order in observed),
+                f"{field}: orders {observed} fall outside {ORDER_RANGE}")
     return orders
 
 
-def les_first_order(fields, steps):
+def les_refinement_orders(fields, steps):
     require(len(fields) == len(LES_LEVEL_STEPS) and tuple(steps) == LES_LEVEL_STEPS,
             "LES refinement requires all nine fixed levels from 8 to 2048 steps")
-    result = {}
     for field in ("F", "Ucat", "P"):
         reference_rms = float(np.sqrt(np.mean(fields[0][field]**2)))
-        # A field-level roundoff scale avoids an absolute floor that would
-        # treat the area-integrated flux like velocity or pressure.
+        # Area-integrated flux and cell fields have different units and scales.
         floor = LES_RELATIVE_RMS_FLOOR * reference_rms
         jumps = [float(np.sqrt(np.mean((coarse[field] - fine[field])**2)))
                  for coarse, fine in zip(fields, fields[1:])]
@@ -224,22 +236,32 @@ def les_first_order(fields, steps):
                 f"{field}: LES time refinement signal is unresolved")
         require(all(coarse > fine for coarse, fine in zip(jumps, jumps[1:])),
                 f"{field}: successive LES refinement differences must decrease")
-        orders = [math.log2(coarse / fine) for coarse, fine in zip(jumps, jumps[1:])]
+        yield field, {
+            "successive_differences_rms": jumps,
+            "observed_orders": [math.log2(coarse / fine) for coarse, fine in zip(jumps, jumps[1:])],
+            "coarsest_field_rms": reference_rms, "signal_floor_rms": floor,
+        }
+
+
+def les_first_order(fields, steps):
+    result = {}
+    for field, data in les_refinement_orders(fields, steps):
+        orders = data["observed_orders"]
         require(LES_ORDER_RANGE[0] <= orders[-1] <= LES_ORDER_RANGE[1],
                 f"{field}: finest LES order {orders[-1]:.6g} falls outside {LES_ORDER_RANGE}")
-        result[field] = {
-            "successive_differences_rms": jumps, "observed_orders": orders,
-            "coarsest_field_rms": reference_rms, "signal_floor_rms": floor,
-            "triples": [{"steps": list(steps[n:n+3]), "order": order} for n, order in enumerate(orders)],
-        }
+        data["triples"] = order_triplets(steps, orders)
+        result[field] = data
     return result
 
 
 def refinement_steps(les_model, level_count, *, time=None, wall=None):
     treatments = les_treatment_metadata(les_model, time=time, wall=wall)
-    if les_model != "none" and treatments.get("time_treatment", "frozen") == "frozen":
-        require(level_count in (None, 9), "LES refinement uses all nine fixed levels")
-        return LES_LEVEL_STEPS
+    if les_model != "none":
+        if treatments.get("time_treatment", "frozen") == "frozen":
+            require(level_count in (None, 9), "LES refinement uses all nine fixed levels")
+            return LES_LEVEL_STEPS
+        if level_count == 9:
+            return LES_LEVEL_STEPS
     require(level_count in (None, 3, 5), "second-order refinement uses 3 or 5 levels")
     return LEVEL_STEPS[:(level_count or len(LEVEL_STEPS))]
 
@@ -251,6 +273,8 @@ def save(path, data):
 
 
 def run_case(args, work, scheme, steps, binary_sha):
+    nonlinear_atol = getattr(args, "nonlinear_atol", None)
+    controls = solver_controls(nonlinear_atol)
     directory = work / f"{scheme}-{steps}"
     directory.mkdir()
     command = ([args.mpi_exec, "-n", str(args.ranks)] if args.mpi_exec else []) + [
@@ -259,7 +283,7 @@ def run_case(args, work, scheme, steps, binary_sha):
         f"avwis.time_scheme={scheme}", "avwis.nonlinear_solver=newton_gmres",
         f"avwis.pressure_sample_time={PRESSURE_TIME}", f"avwis.pressure_preconditioner={args.preconditioner}",
         "avwis.report_file=run.json", "avwis.field_file=fields.csv",
-        *[f"avwis.{key}={value}" for key, value in {**SOLVER_CONTROLS, **PRESSURE_CONTROLS}.items()],
+        *[f"avwis.{key}={value}" for key, value in {**controls, **PRESSURE_CONTROLS}.items()],
     ]
     les_model = getattr(args, "les_model", "none")
     treatments = requested_les_treatments(args)
@@ -279,7 +303,7 @@ def run_case(args, work, scheme, steps, binary_sha):
     require(outcome["returncode"] == 0, f"{directory}: process failure, see run.log and run-status.json")
     report, path = directory / "run.json", directory / "fields.csv"
     measures = check_report(json.loads(report.read_text()), scheme, steps, args.backend, args.ranks,
-                            args.preconditioner, les_model, **treatments)
+                            args.preconditioner, les_model, nonlinear_atol=nonlinear_atol, **treatments)
     fields, volume_metrics = read_fields(path, scheme)
     return fields, {"directory": str(directory), "steps": steps, "dt": FINAL_TIME/steps,
                     "report_sha256": checksum(report), "fields_sha256": checksum(path), **measures, **volume_metrics}
@@ -295,7 +319,10 @@ def main():
     parser.add_argument("--preconditioner", choices=PRECONDITIONERS,
                         help="defaults to geometric_mg for LES or CUDA, and normal_ldlt for CPU without LES")
     parser.add_argument("--levels", type=int, choices=(3, 5, 9),
-                        help="default: 9 for frozen LES, 5 for DNS or implicit LES")
+                        help="default: 9 for frozen LES, 5 for DNS or implicit LES; implicit LES also accepts 9")
+    parser.add_argument("--nonlinear-atol", type=float,
+                        help="absolute tolerance for the nonlinear momentum solve "
+                             f"(default {SOLVER_CONTROLS['absolute_tolerance']:g}; must be positive and no larger)")
     parser.add_argument("--les-model", choices=LES_MODELS, default="none")
     add_les_treatment_arguments(parser)
     parser.add_argument("--timeout", type=int, default=180, help="per-run timeout in seconds")
@@ -303,6 +330,7 @@ def main():
     if args.ranks < 1 or (args.ranks > 1 and not args.mpi_exec) or args.timeout <= 0:
         parser.error("use a positive rank count and timeout, with an MPI launcher for multiple ranks")
     try:
+        solver_controls(args.nonlinear_atol)
         treatments = requested_les_treatments(args)
         levels = refinement_steps(args.les_model, args.levels, **treatments)
     except RuntimeError as failure:
@@ -317,6 +345,8 @@ def main():
     summary = {"status": "FAIL", "backend": args.backend, "ranks": args.ranks, "preconditioner": args.preconditioner,
                "grid": [GRID]*3, "final_time": FINAL_TIME, "pressure_sample_time": PRESSURE_TIME,
                "order_range": LES_ORDER_RANGE if frozen_les else ORDER_RANGE, "methods": {}}
+    if args.nonlinear_atol is not None:
+        summary["nonlinear_atol"] = args.nonlinear_atol
     if use_les:
         summary["les_model"] = args.les_model
         summary.update(les_treatment_metadata(args.les_model, **treatments))
@@ -332,7 +362,11 @@ def main():
                 data, run = run_case(args, work, scheme, steps, binary_sha)
                 record["runs"].append(run)
                 fields.append(data)
-            record["fields"] = les_first_order(fields, levels) if frozen_les else second_order(fields, levels)
+            if frozen_les:
+                record["fields"] = les_first_order(fields, levels)
+            else:
+                record["fields"] = second_order(fields, levels,
+                                                les_field_floor=use_les and levels == LES_LEVEL_STEPS)
         summary["status"] = "PASS"
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as failure:
         summary["error"] = str(failure)
