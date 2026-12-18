@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 472" width="1200" height="472" lang="zh-CN" role="img" aria-labelledby="title desc">
+  <title id="title">同一目标区的两种加密方式</title>
+  <desc id="desc">在中间一半流向范围和下方四分之一壁法向范围内，两图目标区的网格间距相同。左图可分正交网格的加密线穿过整个截面，右图局部细网格的加密线止于粗细交界。</desc>
+  <defs>
+    <pattern id="base" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M0 12V0H12" stroke="#6689a5" stroke-width="1.8" fill="none"/>
+    </pattern>
+    <pattern id="vertical" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M6 0V12" stroke="#b45d16" stroke-width="1"/>
+    </pattern>
+    <pattern id="horizontal" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M0 6H12" stroke="#b45d16" stroke-width="1"/>
+    </pattern>
+    <g id="domain">
+      <rect width="528" height="240" fill="#f3f8fc"/>
+      <rect x="132" y="180" width="264" height="60" fill="#ffe0b8"/>
+      <rect width="528" height="240" fill="url(#base)"/>
+      <rect width="528" height="240" stroke="#324f69" stroke-width="1.6" fill="none"/>
+    </g>
+    <g id="target">
+      <rect x="132" y="180" width="264" height="60" fill="none" stroke="#853709" stroke-width="2.6"/>
+    </g>
+  </defs>
+  <style>
+    text {font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC","WenQuanYi Zen Hei",sans-serif; fill:#132f46}
+    .label {font-size:26px;font-weight:600}
+    .note {font-size:20px;fill:#3b566b}
+    .result {font-size:23px;font-weight:600}
+  </style>
+  <rect width="1200" height="472" fill="#fff"/>
+  <g transform="translate(46 48)">
+    <text class="label">单层正交非均匀网格</text>
+    <text class="note" y="37">加密线沿整行、整列延伸</text>
+    <g transform="translate(0 66)">
+      <use href="#domain"/>
+      <rect x="132" width="264" height="240" fill="url(#vertical)"/>
+      <rect y="180" width="528" height="60" fill="url(#horizontal)"/>
+      <use href="#target"/>
+    </g>
+    <text class="result" y="350">105,600 个单元</text>
+    <text class="note" y="386">展向也需整域加密</text>
+  </g>
+  <g transform="translate(626 48)">
+    <text class="label">两层局部加密网格</text>
+    <text class="note" y="37">加密线止于粗细交界</text>
+    <g transform="translate(0 66)">
+      <use href="#domain"/>
+      <rect x="132" y="180" width="264" height="60" fill="url(#vertical)"/>
+      <rect x="132" y="180" width="264" height="60" fill="url(#horizontal)"/>
+      <use href="#target"/>
+    </g>
+    <text class="result" y="350">56,320 个单元</text>
+    <text class="note" y="386">含被细层覆盖的粗单元</text>
+  </g>
+</svg>

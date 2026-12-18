@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>VWiS · 凸起通道网格单元数估算</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background: #fff;
+  --foreground: #132f46;
+  --border: #ccdae5;
+  --muted: #425e73;
+  --viz-series-1: #297ec3;
+  --viz-series-2: #d4751f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121b25;
+    --foreground: #f0f5fc;
+    --border: #425c74;
+    --muted: #b6cee2;
+    --viz-series-1: #7bc5ff;
+    --viz-series-2: #ffb374;
+  }
+}
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font: 17px/1.6 "Noto Sans CJK SC","Microsoft YaHei","PingFang SC","WenQuanYi Zen Hei",sans-serif;
+}
+main {padding: clamp(12px, 4vw, 36px); margin: 0 auto; max-width: 892px}
+h1 {font-weight: 600; font-size: 1.38em; margin: 0 0 2px}
+.text-muted {color: var(--muted)}
+.text-small {font-size: .93em}
+.tabular-nums {font-variant-numeric: tabular-nums}
+input[type="range"] {display:block; width:100%; height:36px; margin:2px 0; accent-color:var(--viz-series-1)}
+.am-line output {font-size:1.1em; font-weight:600}
+.am-result {margin-top: 3px}
+.am-delta {color: var(--foreground)}
+footer {color:var(--muted);margin-top:22px;border-top:1px solid var(--border);font-size: .88em;padding-top: 12px}
+@media (max-width:500px) {body {font-size:15px}}
+@media print {input[type="range"] {display:none}}
+</style>
+</head>
+<body>
+<main>
+<div id="avwis-amr-bump" lang="zh-CN">
+  <style>
+    #avwis-amr-bump {
+      --base-grid: var(--viz-series-1);
+      --patch-grid: var(--viz-series-2);
+      display: grid;
+      gap: 12px;
+      color: var(--foreground);
+      min-width: 0;
+    }
+    #avwis-amr-bump .am-header { padding-inline-end: 0; }
+    #avwis-amr-bump .am-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 3px 14px;
+    }
+    #avwis-amr-bump .am-legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 3px 16px;
+    }
+    #avwis-amr-bump .am-key {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    #avwis-amr-bump .am-key i {
+      width: 11px;
+      height: 11px;
+      flex-shrink: 0;
+      background: var(--base-grid);
+    }
+    #avwis-amr-bump .am-key.fine i {background: var(--patch-grid);border-radius: 50%;}
+    #avwis-amr-bump .am-section {display: block; width: 100%;}
+    #avwis-amr-bump .am-result {
+      display: grid;
+      gap: 4px;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+    }
+    #avwis-amr-bump .am-delta { font-weight: 500; }
+    #avwis-amr-bump .am-result strong { font-size: 1.2em; font-weight: 500; }
+    #avwis-amr-bump .am-section .am-coarse {
+      stroke: color-mix(in srgb, var(--base-grid) 43%, var(--background));
+      fill: none; stroke-width: 0.74;
+    }
+    #avwis-amr-bump .am-section .am-refined {
+      stroke: color-mix(in srgb, var(--patch-grid) 84%, var(--foreground));
+      fill: none; stroke-width: 0.77;
+    }
+  </style>
+  <div class="am-header">
+    <h1>凸起通道的局部加密</h1>
+    <div class="text-small text-muted">示意截面 · 三维粗网格 8 × 88 × 40</div>
+  </div>
+  <div class="am-legend text-small">
+    <span class="am-key"><i aria-hidden="true"></i>粗网格</span>
+    <span class="am-key fine"><i aria-hidden="true"></i>局部细网格 · 三向各 2 倍</span>
+    <span class="text-muted">流向 →</span>
+  </div>
+  <svg id="avwis-section" class="am-section" role="img" aria-label="凸起上方及其下游的示意加密区域" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div>
+    <div class="am-line">
+      <label for="avwis-fraction">细网格覆盖的粗单元比例</label>
+      <output class="tabular-nums" id="avwis-pct" for="avwis-fraction">12.5%</output>
+    </div>
+    <input type="range" class="form-range" id="avwis-fraction" min="0" max="100" value="12.5" step="3.125">
+  </div>
+  <div class="am-result tabular-nums" aria-live="polite" aria-atomic="true">
+    <div class="am-line">
+      <span>AMR 两层单元合计</span>
+      <strong id="avwis-total">56,320</strong>
+    </div>
+    <div class="am-line text-small text-muted">
+      <span>保留粗层 28,160</span>
+      <span id="avwis-added">新增细层 28,160</span>
+    </div>
+    <div class="am-line">
+      <span>全域单层细网格 225,280</span>
+      <span id="avwis-delta" class="am-delta">少 75%</span>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('avwis-amr-bump');
+  const field = root.querySelector('#avwis-section');
+  const slider = root.querySelector('#avwis-fraction');
+  const pct = root.querySelector('#avwis-pct');
+  const total = root.querySelector('#avwis-total');
+  const extra = root.querySelector('#avwis-added');
+  const delta = root.querySelector('#avwis-delta');
+  const fmt = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 3});
+  const base = 8 * 88 * 40;
+  const full = base * 8;
+  // Tiles cover the full span. Indexing starts at the lower left, eight per row.
+  const tileOrder = [3,4,5,2,6,11,12,13,1,7,0,10,14,15,9,8,19,20,21,18,22,17,23,16,27,28,29,26,30,25,31,24];
+  const ns = 'http://www.w3.org/2000/svg';
+  function draw() {
+    const width = Math.round(field.getBoundingClientRect().width);
+    if (!width) return;
+    const height = Math.round(Math.min(235,Math.max(134,width*0.31)));
+    field.setAttribute('viewBox','0 0 '+width+' '+height);
+    field.style.height = height+'px';
+    const real = width >= 555;
+    const dx = real ? 11 : 5;
+    const dy = real ? 10 : 5;
+    const point = (i,j) => {
+      const x = i/8, y = j/4;
+      const bump = Math.abs(x-0.44)<0.215 ?
+        0.145*(1+Math.cos(Math.PI*(x-0.44)/0.215)) : 0;
+      const vertical = y + bump*(1-y)*(1-y);
+      return (1+x*(width-2)).toFixed(2)+','+(height-3-vertical*(height-6)).toFixed(2);
+    };
+    function contour(i,j,w) {
+      const n = Math.max(1,Math.round(2*dx*w));
+      let d = point(i,j);
+      for(let a=1; a<=n; ++a) d+='L'+point(i+a*w/n,j);
+      return d;
+    }
+    function path(d,attrs) {
+      const el = document.createElementNS(ns,'path');
+      el.setAttribute('d',d);
+      for(const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+      return el;
+    }
+    const g = document.createDocumentFragment();
+    const count = Math.round(slider.valueAsNumber*32/100);
+    const picked = new Set(tileOrder.slice(0,count));
+    let coarseLines='', fineLines='', fill='', edge='';
+    for(let j=0;j<=dy*4;j++) coarseLines+='M'+contour(0,j/dy,8);
+    for(let i=0;i<=dx*8;i++) coarseLines+='M'+point(i/dx,0)+'L'+point(i/dx,4);
+    for(const id of picked) {
+      const x=id%8, y=Math.floor(id/8);
+      const bottom='M'+contour(x,y,1), top='M'+contour(x,y+1,1);
+      const left='M'+point(x,y)+'L'+point(x,y+1);
+      const right='M'+point(x+1,y)+'L'+point(x+1,y+1);
+      fill+=bottom+'L'+point(x+1,y+1);
+      for(let a=2*dx-1;a>=0;--a) fill+='L'+point(x+a/(2*dx),y+1);
+      fill+='Z';
+      for(let j=0;j<2*dy;j++) fineLines+='M'+contour(x,y+j/(2*dy),1);
+      for(let i=0;i<2*dx;i++) fineLines+='M'+point(x+i/(2*dx),y)+'L'+point(x+i/(2*dx),y+1);
+      if (!picked.has(id-8)) edge+=bottom;
+      if (!picked.has(id+8)) edge+=top;
+      if (x===0||!picked.has(id-1)) edge+=left;
+      if (x===7||!picked.has(id+1)) edge+=right;
+    }
+    g.append(path(coarseLines,{'class':'am-coarse'}));
+    if (count) {
+      g.append(path(fill,{fill:'color-mix(in srgb,var(--patch-grid) 13%,var(--background))'}));
+      g.append(path(fineLines,{'class':'am-refined'}));
+      g.append(path(edge,{fill:'none',stroke:'var(--patch-grid)','stroke-width':1.45}));
+    }
+    g.append(path('M'+contour(0,0,8)+'M'+contour(0,4,8),{fill:'none',stroke:'var(--foreground)','stroke-width':1.6}));
+    field.replaceChildren(g);
+    field.setAttribute('aria-label','凸起通道截面示意，细网格覆盖 '+pct.value+' 的粗单元');
+  }
+  function update(){
+    const f = slider.valueAsNumber/100;
+    pct.value=fmt.format(f*100)+'%';
+    slider.setAttribute('aria-valuetext',pct.value);
+    const fine=Math.round(full*f);
+    const difference=100*(full-base-fine)/full;
+    total.textContent=fmt.format(base+fine);
+    extra.textContent='新增细层 '+fmt.format(fine);
+    delta.textContent=difference===0?'单元数相同':(difference>0?'少 ':'多 ')+fmt.format(Math.abs(difference))+'%';
+    draw();
+  }
+  slider.addEventListener('input',update);
+  update();
+  new ResizeObserver(draw).observe(root);
+})();
+</script>
+<footer>粗单元按逻辑索引分成 32 个等份，细块覆盖整个展向。示意图按窗口宽度抽稀网格线，曲面形状用于演示。只统计两层单元，不计虚单元、工作数组和并行开销。对照为全域单层细网格。</footer>
+</main>
+</body>
+</html>
