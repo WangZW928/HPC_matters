@@ -3,20 +3,10 @@
 
 #include "AVWiSSolver.H"
 
-class AVWiSContractRunner;
-
-/**
- * Narrow friend bridge used only by AVWiSContractRunner implementations.
- * It mirrors the private names touched by the established assertions so their
- * numerical bodies stay unchanged; it does not publish solver storage.
- */
+// Test-only access to the solver state used by the contract checks.
 class AVWiSContractTestAccess {
-    friend class AVWiSContractRunner;
-
 public:
-    // NVCC requires any enclosing function that defines an extended device
-    // lambda to have public access. Construction remains controlled by the
-    // runner in practice; this entire bridge is linked only as test-mode code.
+    // NVCC requires public access on functions enclosing extended device lambdas.
     explicit AVWiSContractTestAccess(AVWiSSolver& solver)
         : m_solver(solver),
           m_geom(solver.m_geom), m_ba(solver.m_ba), m_dm(solver.m_dm),
@@ -42,7 +32,8 @@ public:
     void run_p3_boundary_contract_checks();
     void check_projection_time_scale_rejection(
         ProjectionDiagnostics (AVWiSSolver::*project)(amrex::Real, amrex::Real));
-    void run_p4_projection_contract_checks(amrex::Real dt, amrex::Real time_coefficient);
+    void run_p4_projection_contract_checks(amrex::Real dt,
+                                           amrex::Real time_coefficient = 1.0);
     void run_p5_advection_contract_checks();
     void run_p5_viscous_contract_checks(amrex::Real viscosity);
     void run_p5_time_contract_checks(amrex::Real dt, amrex::Real final_time,

@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -450,7 +451,7 @@ class ChannelDNSTest(unittest.TestCase):
 
         before = segment[1].read_bytes()
         output_alias = self.work/"hardlink-to-samples.json"
-        output_alias.hardlink_to(segment[1])
+        os.link(segment[1], output_alias)
         self.assertEqual(run(self.dns_dir, dest=output_alias), 1)
         self.assertEqual(segment[1].read_bytes(), before)
         before = output.read_bytes()

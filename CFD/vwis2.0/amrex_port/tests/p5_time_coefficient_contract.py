@@ -2,12 +2,10 @@
 """Exercise the executable's alpha scope without changing any numerical gate."""
 import argparse
 import json
-import os
 from pathlib import Path
-import signal
-import subprocess
 import tempfile
 
+from audit_process import run_logged
 from c3_temporal_audit import require, validate
 
 
@@ -36,25 +34,15 @@ def main():
         if args.mpi_exec:
             command = [args.mpi_exec, *args.mpi_preflag, args.mpi_numproc_flag,
                        str(args.ranks), *command, *args.mpi_postflag]
-        process = subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
-            output, _ = process.communicate(timeout=120)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            output, _ = process.communicate()
-            (work / (name + '.log')).write_text(output)
-            raise RuntimeError(f'{name}: timeout; see {work}')
-        (work / (name + '.log')).write_text(output)
+        returncode, output, timed_out = run_logged(
+            command, work / (name + '.log'), 120, cwd=work, grace=0)
+        require(not timed_out, f'{name}: timeout; see {work}')
         if expected is None:
-            require(process.returncode == 0, f'{name}: failed; see {work}')
+            require(returncode == 0, f'{name}: failed; see {work}')
         else:
-            require(process.returncode != 0 and expected in output,
+            require(returncode != 0 and expected in output,
                     f'{name}: missing precise rejection; see {work}')
-        results.append({'name': name, 'exit': process.returncode})
+        results.append({'name': name, 'exit': returncode})
         return output
 
     diagnostic = 'P5-005 projection_time_coefficient must be 1 outside standalone projection contracts'

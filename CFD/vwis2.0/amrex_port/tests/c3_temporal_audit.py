@@ -3,10 +3,10 @@
 import argparse
 import json
 import math
-import os
-import signal
 from pathlib import Path
-import subprocess
+
+from audit_process import run_logged
+
 
 LOCK_SHA = '9219ba416b7ba2073dd1b12bf19fdce27391f17b'
 
@@ -154,29 +154,10 @@ def main():
         if args.mpi_exec:
             command = [args.mpi_exec, *args.mpi_preflag, args.mpi_numproc_flag, str(args.ranks),
                        *command, *args.mpi_postflag]
-        # Reap the entire launcher group on timeout, including MPI child ranks.
-        process = subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
-        timed_out = False
-        try:
-            stdout, stderr = process.communicate(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                stdout, stderr = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                stdout, stderr = process.communicate()
-        (work/f'{name}.log').write_text(stdout+stderr)
+        returncode, _, timed_out = run_logged(
+            command, work/f'{name}.log', args.timeout, cwd=work, separate_stderr=True)
         require(not timed_out, f'{name}: runtime budget {args.timeout}s exhausted; see {work / (name+".log")}')
-        require(process.returncode == 0, f'{name}: exit {process.returncode}; see {work / (name+".log")}')
+        require(returncode == 0, f'{name}: exit {returncode}; see {work / (name+".log")}')
         v = json.loads(report.read_text())
         validate(v, steps, dt, args.ranks, args.backend)
         runs[name] = v

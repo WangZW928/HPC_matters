@@ -3,6 +3,7 @@
 #include "AVWiSLegacyGrid.H"
 #include "AVWiSMetricData.H"
 #include "AVWiSLESWallDistance.H"
+#include "AVWiSOutputPaths.H"
 
 #include <AMReX.H>
 #include <AMReX_Arena.H>
@@ -42,6 +43,45 @@ void check_io(bool good)
     int ok = good;
     ParallelDescriptor::ReduceIntMin(ok);
     require(ok != 0, "cannot write general-flow case output");
+}
+
+void check_output_paths(std::string const& report, std::string const& field,
+                        std::string const& checkpoint, std::string const& restart,
+                        std::string const& grid, std::string const& topology)
+{
+    enum {overlap, ready, linked_field};
+    int result = overlap;
+    if (ParallelDescriptor::IOProcessor()) {
+        try {
+            auto const resolve = [](std::string const& name) {
+                return name.empty() ? std::filesystem::path{} : avwis::resolved_path(name);
+            };
+            const auto field_destination = resolve(field);
+            const std::filesystem::path outputs[]{resolve(report),field_destination,resolve(checkpoint)};
+            const std::filesystem::path inputs[]{resolve(restart),resolve(grid),resolve(topology)};
+            bool distinct = true;
+            for (int i = 0; i < 3 && distinct; ++i) {
+                for (int j = 0; j < i && distinct; ++j) {
+                    distinct = !avwis::paths_overlap(outputs[i],outputs[j]);
+                }
+                for (auto const& input : inputs) {
+                    distinct = distinct && !avwis::paths_overlap(outputs[i],input);
+                }
+            }
+            if (distinct) {
+                // The field writer truncates the file in place.
+                const bool has_hard_links = !field_destination.empty() &&
+                    std::filesystem::is_regular_file(field_destination) &&
+                    std::filesystem::hard_link_count(field_destination) > 1;
+                result = has_hard_links ? linked_field : ready;
+            }
+        } catch (std::exception const&) {
+            result = overlap;
+        }
+    }
+    ParallelDescriptor::Bcast(&result, 1, ParallelDescriptor::IOProcessorNumber());
+    require(result != overlap, "invalid or overlapping general-flow input/output paths");
+    require(result != linked_field, "general-flow field_file cannot overwrite a file with multiple hard links");
 }
 
 class WarpedChannel final : public CoordinateMapping {
@@ -461,12 +501,13 @@ void run()
     if (stop_after == -1) stop_after = steps;
     require(steps > 0 && steps < std::numeric_limits<int>::max() && stop_after > 0 && stop_after <= steps &&
             (stop_after == steps || !checkpoint_file.empty()) &&
-            (checkpoint_file.empty() || checkpoint_file != restart_file) && max_grid_size > 0 &&
+            max_grid_size > 0 &&
             options.pressure.max_iterations > 0 &&
             std::isfinite(options.dt) && options.dt>0 && std::isfinite(steps*options.dt) &&
             std::isfinite(options.viscosity) && options.viscosity>=0 &&
             std::isfinite(sample_time) && !report_path.empty(),
             "invalid general-flow run controls");
+    check_output_paths(report_path, field_path, checkpoint_file, restart_file, grid_file, grid_topology);
     bool const sample_final_pressure = sample_time < 0;
     if (sample_final_pressure) sample_time = -1;
     Real const requested_sample_time = sample_time;
@@ -663,6 +704,7 @@ void run()
              relative_projection_energy_loss<=max_initial_projection_energy_loss),
             "compatible initial projection exceeded avwis.max_initial_projection_energy_loss");
     int const initial_step = state.step;
+    bool rollback_verified = false;
     if (sample.ready && sample_final_pressure) sample_time = sample.upper_time;
     Real previous_pressure_time = -1;
     if (!sample.ready && state.step > 0) {
@@ -716,8 +758,7 @@ void run()
         if (native) report << ",\"st\":1";
         report << ",\"relative_area_closure\":" << metric_checks.maximum_gcl_relative_error
             << ",\"cell_volume_range\":" << volume_range
-            << ",\"max_cross_coefficient\":" << max_cross_coefficient
-            << ",\"rollback_verified\":" << (rollback?"true":"false");
+            << ",\"max_cross_coefficient\":" << max_cross_coefficient;
         if (local_conservation) {
             report << ",\"initial_projection\":{\"performed\":" << (projection.converged ? "true" : "false");
             if (projection.converged) {
@@ -792,6 +833,7 @@ void run()
             verify_rollback(state,options,history,les_diagnostics,[&](GeneralAdvanceOptions const& controls) {
                 return advance(controls,nullptr,les_diagnostics);
             });
+            rollback_verified = true;
         }
         auto const diagnostics=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
         if (io) {
@@ -844,6 +886,7 @@ void run()
         write_general_checkpoint(checkpoint_file, checkpoint_identity, state, sample, sampled_pressure, history);
     if (io) {
         report << "],\"accepted_time\":" << state.time
+            << ",\"rollback_verified\":" << (rollback_verified ? "true" : "false")
             << ",\"accepted_pressure_time\":" << state.pressure_time
             << ",\"pressure_sample_time\":" << sample_time
             << ",\"pressure_sample_bracket\":[" << sample.lower_time << ',' << sample.upper_time

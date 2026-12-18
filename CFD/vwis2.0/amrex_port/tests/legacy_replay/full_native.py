@@ -12,15 +12,14 @@ import subprocess
 
 import numpy as np
 
-from audit import PHYSICAL, PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, require, require_cn_report
+from audit import PRESSURE_LIMIT, SNES_ABSOLUTE_LIMIT, require, require_cn_report
 from bump_channel import (
     PRESSURE_ABSOLUTE_LIMIT, PRESSURE_DROP_ERROR_LIMIT, PRESSURE_FIELD_ERROR_LIMIT,
     adjacent, comparison, face_areas, initial_fields, metrics, provenance,
     read_amrex_state, read_native_state, signed_net_flux,
-    verify_native_solver,
+    verify_native_solver, write_native_seed,
 )
 from bump_channel_full import read_full_grid
-from taylor_green import write_native
 
 DT = 1e-5
 VISCOSITY = 1e-6
@@ -81,46 +80,11 @@ def seed_native(run, grid, flux, velocity, advances, impose_flow, pressure_absol
                 pressure_relative_target, physical_inlet_restart, *, dt=DT):
     run.mkdir()
     shutil.copyfile(grid, run / "grid.dat")
-    padded = tuple(n + 2 for n in velocity.shape[:3])
-    native_velocity = np.zeros((*padded, 3))
-    native_velocity[PHYSICAL] = velocity
-    if physical_inlet_restart:
-        # The old momentum RHS reads the saved primitive ghost before the
-        # native inlet routine reapplies its reflection.
-        native_velocity[0, 1:-1, 1:-1] = np.array([0., 0., 2.]) - velocity[0]
-    native_flux = np.zeros_like(native_velocity)
-    for d, f in enumerate(flux):
-        indices = [slice(1, -1)] * 3
-        indices[2 - d] = slice(0, -1)
-        native_flux[(*indices, d)] = f
-    for field, values in (("ufield", native_velocity), ("vfield", native_flux),
-                          ("pfield", np.zeros(padded)), ("nvfield", np.zeros(padded))):
-        write_native(run / f"{field}000000_0.dat", values)
-    (run / "bcs.dat").write_text("7 7 1 1 5 4\n")
-    (run / "control.dat").write_text(
-        f"""-i_periodic 1
--inlet 0
--rstart 0
--totalsteps {advances-1}
--ren {1/VISCOSITY:.17g}
--dt {dt:.17g}
--imp_tol 1e-11
--replay_snes_step_tolerance 1e-13
--amg_coarsentype 10
--replay_amg_fixed_cycle true
--replay_zero_pressure_guess true
--replay_pressure_retries 14
--poisson_it 300
--poisson_tol {pressure_relative_target}
--replay_pressure_absolute_tolerance {pressure_absolute_target}
--second_order 1
--imm 0
--les 0
--hdf5 0
--write_hdf5 0
--read_hdf5 0
--tio 1
-""" + (f"-flux {FLOW:.17g}\n" if impose_flow else ""))
+    write_native_seed(run, flux, velocity, advances, dt, VISCOSITY,
+                      pressure_absolute_target=pressure_absolute_target,
+                      pressure_relative_target=pressure_relative_target,
+                      physical_inlet_restart=physical_inlet_restart,
+                      imposed_flow=FLOW if impose_flow else None)
 
 
 def run_logged(command, directory, log_name, timeout):

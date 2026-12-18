@@ -9,14 +9,13 @@ P and Phi are discrete multipliers; no physical-pressure claim is made.
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import re
-import signal
-import subprocess
 import tempfile
 
 import numpy as np
+
+from audit_process import run_logged
 from pressure_phi_reference import LOCK, difference, divergence, face_extend, require
 
 
@@ -168,30 +167,12 @@ def launch(exe, input_path, work, name, steps, dt, ranks=1, grid=8, extra=(), re
     if ranks > 1:
         cmd = [mpi_exec, '-n', str(ranks), *cmd]
     (work/f'{name}.command.json').write_text(json.dumps(cmd, indent=2)+'\n')
-    process = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, start_new_session=True)
-    try:
-        log, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            log, _ = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            log, _ = process.communicate()
-        (work/f'{name}.log').write_text(log)
-        raise RuntimeError(f'{name} exceeded {timeout}s; see saved log')
-    (work/f'{name}.log').write_text(log)
+    returncode, log, timed_out = run_logged(cmd, work/f'{name}.log', timeout, cwd=work)
+    require(not timed_out, f'{name} exceeded {timeout}s; see saved log')
     if reject is not None:
-        require(process.returncode != 0 and reject in log, f'{name}: precise rejection {reject!r} missing')
-        return {'gate': 'PASS', 'exit': process.returncode, 'reason': reject}
-    require(process.returncode == 0, f'{name} exit {process.returncode}; see saved log')
+        require(returncode != 0 and reject in log, f'{name}: precise rejection {reject!r} missing')
+        return {'gate': 'PASS', 'exit': returncode, 'reason': reject}
+    require(returncode == 0, f'{name} exit {returncode}; see saved log')
     v = json.loads(path.read_text())
     require(v['ranks'] == ranks and v['steps'] == steps and abs(v['dt']-dt) <= 1e-18, 'actual run parameters')
     return v
@@ -273,7 +254,9 @@ def main():
             ('nonperiodic', ['avwis.is_periodic=1 1 0'], 'mapped non-periodic directions require an explicit boundary configuration'),
             ('selector-conflict', ['avwis.consistent_reference=1'], 'reference selectors are mutually exclusive'),
             ('rollback-claim', ['avwis.failure_contract=rollback'], 'failure_contract supports only fatal; entire-advance rollback is not implemented'),
-            ('unsupported-mode', ['avwis.mode=contract_c3_shear'], 'face_authoritative supports solve or contract_c3_temporal'),
+            ('unsupported-mode', ['avwis.mode=contract_c3_shear'],
+             'M2 face_authoritative supports solve or contract_c3_temporal, '
+             'case_mapped_pressure_wave, or case_nonlinear_taylor_green'),
             ('checkpoint', ['avwis.mode=solve', 'avwis.run_steps=0', 'avwis.checkpoint_file='+str(work/'unsupported-checkpoint')], 'analytic_shear checkpoint/restart provenance is not implemented'),
         ]
         for name, extra, reason in cases:

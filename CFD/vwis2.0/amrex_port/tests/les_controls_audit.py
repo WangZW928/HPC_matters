@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Check opt-in LES controls, wall metrics, and checkpoint compatibility."""
 
-import argparse
 import math
-from pathlib import Path
-import tempfile
 
 from les_flow_audit import (
     accepted_rows,
@@ -12,6 +9,7 @@ from les_flow_audit import (
     compare_channel_restart,
     compare_flow_fields,
     make_channel_seed,
+    parse_audit_args,
     require,
     run,
 )
@@ -152,18 +150,7 @@ def channel_audit(work, executable, launch):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--flow", type=Path, required=True)
-    parser.add_argument("--channel", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--mpi-exec")
-    parser.add_argument("--ranks", type=int, default=1)
-    args = parser.parse_args()
-    if args.ranks < 1 or (args.ranks > 1 and not args.mpi_exec):
-        parser.error("multiple ranks require --mpi-exec")
-    launch = [args.mpi_exec, "-n", str(args.ranks)] if args.mpi_exec else []
-    args.work.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(dir=args.work.resolve(), prefix="run-"))
+    args, work, launch = parse_audit_args(__doc__)
     flow_audit(work, args.flow.resolve(), launch)
     channel_audit(work, args.channel.resolve(), launch)
     print(f"LES controls audit passed in {work}")

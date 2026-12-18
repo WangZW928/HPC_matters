@@ -38,6 +38,18 @@ void copy(amrex::MultiFab& dest, amrex::MultiFab const& src, int ghosts = 0)
     amrex::MultiFab::Copy(dest,src,0,0,dest.nComp(),ghosts);
 }
 
+// If no synchronized copy is needed by the caller, use scratch for both steps.
+bool check_face_sync(amrex::MultiFab const& original, amrex::Periodicity const& periodicity,
+                     amrex::MultiFab& scratch, amrex::MultiFab* synced = nullptr)
+{
+    auto& face = synced ? *synced : scratch;
+    copy(face,original);
+    face.OverrideSync(periodicity);
+    if (synced) copy(scratch,face);
+    amrex::MultiFab::Subtract(scratch,original,0,0,1,0);
+    return scratch.norm0(0) == 0;
+}
+
 bool finite(amrex::MultiFab const& field, int ghosts = 0)
 {
     return !field.contains_nan(0,field.nComp(),ghosts) &&
@@ -379,21 +391,12 @@ GeneralAdvanceResult advance_general_flow(
             report.status = GeneralAdvanceResult::Status::InvalidInitialState;
             return report;
         }
-        copy(old[d],*state.flux[d]);
-        old[d].OverrideSync(geometry.periodicity());
-        copy(scratch[d],old[d]);
-        amrex::MultiFab::Subtract(scratch[d],*state.flux[d],0,0,1,0);
-        if (scratch[d].norm0(0) != 0) {
+        if (!check_face_sync(*state.flux[d],geometry.periodicity(),scratch[d],&old[d])) {
             report.status = GeneralAdvanceResult::Status::InvalidInitialState;
             return report;
         }
-        if (source[d]) {
-            copy(scratch[d],*source[d]);
-            scratch[d].OverrideSync(geometry.periodicity());
-            amrex::MultiFab::Subtract(scratch[d],*source[d],0,0,1,0);
-            if (scratch[d].norm0(0) != 0) {
-                throw std::invalid_argument("general advance face source must be synchronized");
-            }
+        if (source[d] && !check_face_sync(*source[d],geometry.periodicity(),scratch[d])) {
+            throw std::invalid_argument("general advance face source must be synchronized");
         }
     }
     negative_net(old,1,rhs,&grid.cell_volume);
@@ -1028,30 +1031,15 @@ VWiSIncrementalAdvanceResult advance_vwis_incremental_flow(
         for (auto* group : {&old,&base,&trial,&next,&rate,&target,&scratch}) {
             (*group)[d].define(faces,dm,1,0);
         }
-        copy(old[d],*state.flux[d]);
-        old[d].OverrideSync(geometry.periodicity());
-        copy(scratch[d],old[d]);
-        amrex::MultiFab::Subtract(scratch[d],*state.flux[d],0,0,1,0);
-        if (scratch[d].norm0(0) != 0) {
+        if (!check_face_sync(*state.flux[d],geometry.periodicity(),scratch[d],&old[d])) {
             report.status = GeneralAdvanceResult::Status::InvalidInitialState;
             return report;
         }
-        if (use_bdf2) {
-            auto const& previous = history.previous_flux[d];
-            copy(scratch[d],previous);
-            scratch[d].OverrideSync(geometry.periodicity());
-            amrex::MultiFab::Subtract(scratch[d],previous,0,0,1,0);
-            if (scratch[d].norm0(0) != 0) {
-                throw std::invalid_argument("VWiS BDF2 face history must be synchronized");
-            }
+        if (use_bdf2 && !check_face_sync(history.previous_flux[d],geometry.periodicity(),scratch[d])) {
+            throw std::invalid_argument("VWiS BDF2 face history must be synchronized");
         }
-        if (source[d]) {
-            copy(scratch[d],*source[d]);
-            scratch[d].OverrideSync(geometry.periodicity());
-            amrex::MultiFab::Subtract(scratch[d],*source[d],0,0,1,0);
-            if (scratch[d].norm0(0) != 0) {
-                throw std::invalid_argument("VWiS face source must be synchronized");
-            }
+        if (source[d] && !check_face_sync(*source[d],geometry.periodicity(),scratch[d])) {
+            throw std::invalid_argument("VWiS face source must be synchronized");
         }
     }
     amrex::MultiFab velocity(cells,dm,3,2), old_pressure(cells,dm,1,2), phi(cells,dm,1,2);

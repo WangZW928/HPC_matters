@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -45,7 +46,7 @@ def write_json(path, data):
         with pending.open("x") as file:
             json.dump(data, file, indent=2, allow_nan=False)
             file.write("\n")
-        path.hardlink_to(pending)
+        os.link(pending, path)
 
 
 def read_plot3d(path):
@@ -208,7 +209,7 @@ def run(args):
                 require(selected == controls["pressure_preconditioner"] and
                         completed["pressure_preconditioner"] == selected,
                         "solver report disagrees with the requested pressure preconditioner")
-        report.hardlink_to(pending)
+        os.link(pending, report)
 
 
 @dataclass

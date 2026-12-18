@@ -9,13 +9,14 @@ import argparse
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import signal
 import subprocess
 import tempfile
 
 import numpy as np
+
+from audit_process import run_logged
+
 
 LOCK = '9219ba416b7ba2073dd1b12bf19fdce27391f17b'
 
@@ -168,20 +169,9 @@ def run(exe, input_path, work, name, dt, grid=8, warmup=0, rhs=None, ranks=1):
     if ranks > 1:
         cmd = ['mpiexec', '-n', str(ranks), *cmd]
     (work/f'{name}.command.json').write_text(json.dumps(cmd, indent=2)+'\n')
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-    try:
-        log, _ = proc.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            log, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            log, _ = proc.communicate()
-        (work/f'{name}.log').write_text(log)
-        raise RuntimeError(f'{name} timed out; evidence preserved')
-    (work/f'{name}.log').write_text(log)
-    require(proc.returncode == 0, f'{name}: exit {proc.returncode}; see log')
+    returncode, _, timed_out = run_logged(cmd, work/f'{name}.log', 180)
+    require(not timed_out, f'{name} timed out; evidence preserved')
+    require(returncode == 0, f'{name}: exit {returncode}; see log')
     v = json.loads(path.read_text())
     require(v['ranks'] == ranks, 'runtime ranks mismatch')
     return v

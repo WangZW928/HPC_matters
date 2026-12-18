@@ -112,21 +112,22 @@ def prepare_full_grid(grid, work):
     write_amrex_inputs(work, nodes, flux)
 
 
-def seed(run, grid, dt, advances, *, pressure_absolute_target=PRESSURE_ABSOLUTE_LIMIT,
-         pressure_relative_target=PRESSURE_LIMIT):
-    nodes = channel_subset(read_grid(grid))
-    shape = tuple(n - 1 for n in nodes.shape[:-1][::-1])
-    areas = face_areas(nodes)
-    flux, velocity = initial_fields(nodes, areas)
-    write_amrex_inputs(run, nodes, flux)
-    padded = tuple(n + 2 for n in shape[::-1])
+def write_native_seed(run, flux, velocity, advances, dt, viscosity, *,
+                      pressure_absolute_target, pressure_relative_target,
+                      physical_inlet_restart=False, imposed_flow=None):
+    """Write the legacy restart arrays and channel controls in native order."""
+    padded = tuple(n + 2 for n in velocity.shape[:3])
     native_velocity = np.zeros((*padded, 3))
     native_velocity[PHYSICAL] = velocity
+    if physical_inlet_restart:
+        # The old momentum RHS reads the saved primitive ghost before the
+        # native inlet routine reapplies its reflection.
+        native_velocity[0, 1:-1, 1:-1] = np.array([0., 0., 2.]) - velocity[0]
     native_flux = np.zeros_like(native_velocity)
-    for d in range(3):
-        idx = [slice(1, -1)] * 3
-        idx[2 - d] = slice(0, -1)
-        native_flux[(*idx, d)] = flux[d]
+    for d, f in enumerate(flux):
+        indices = [slice(1, -1)] * 3
+        indices[2 - d] = slice(0, -1)
+        native_flux[(*indices, d)] = f
     for field, values in (("ufield", native_velocity), ("vfield", native_flux),
                           ("pfield", np.zeros(padded)), ("nvfield", np.zeros(padded))):
         write_native(run / f"{field}000000_0.dat", values)
@@ -136,7 +137,7 @@ def seed(run, grid, dt, advances, *, pressure_absolute_target=PRESSURE_ABSOLUTE_
 -inlet 0
 -rstart 0
 -totalsteps {advances-1}
--ren {1/VISCOSITY:.17g}
+-ren {1/viscosity:.17g}
 -dt {dt:.17g}
 -imp_tol 1e-11
 -replay_snes_step_tolerance 1e-13
@@ -154,7 +155,19 @@ def seed(run, grid, dt, advances, *, pressure_absolute_target=PRESSURE_ABSOLUTE_
 -write_hdf5 0
 -read_hdf5 0
 -tio 1
-""")
+""" + (f"-flux {imposed_flow:.17g}\n" if imposed_flow is not None else ""))
+
+
+def seed(run, grid, dt, advances, *, pressure_absolute_target=PRESSURE_ABSOLUTE_LIMIT,
+         pressure_relative_target=PRESSURE_LIMIT):
+    nodes = channel_subset(read_grid(grid))
+    shape = tuple(n - 1 for n in nodes.shape[:-1][::-1])
+    areas = face_areas(nodes)
+    flux, velocity = initial_fields(nodes, areas)
+    write_amrex_inputs(run, nodes, flux)
+    write_native_seed(run, flux, velocity, advances, dt, VISCOSITY,
+                      pressure_absolute_target=pressure_absolute_target,
+                      pressure_relative_target=pressure_relative_target)
     return nodes, shape, areas, velocity
 
 

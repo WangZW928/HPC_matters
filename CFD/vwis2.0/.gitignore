@@ -1,1 +1,9 @@
 /build/
+/amrex_port/build/
+/amrex_port/build-*/
+/amrex_port/cmake-build-*/
+__pycache__/
+*.py[cod]
+Backtrace.*
+__MACOSX/
+.DS_Store

@@ -3,6 +3,7 @@
 #include "AVWiSChannelFlux.H"
 #include "AVWiSChannelProjection.H"
 #include "AVWiSChannelSlab.H"
+#include "AVWiSOutputPaths.H"
 
 #include <AMReX.H>
 #include <AMReX_Arena.H>
@@ -208,33 +209,6 @@ Options read_options()
         o.samples = o.report+".samples.jsonl";
     }
     return o;
-}
-
-std::filesystem::path resolved_path(const std::string& name)
-{
-    namespace fs = std::filesystem;
-    fs::path candidate = fs::absolute(name);
-    for (int depth = 0; fs::is_symlink(fs::symlink_status(candidate)); ++depth) {
-        if (depth >= 40) {
-            throw std::runtime_error("Too many symbolic links in channel path "+name);
-        }
-        const auto target = fs::read_symlink(candidate);
-        candidate = target.is_absolute() ? target : candidate.parent_path()/target;
-    }
-    // weakly_canonical also resolves aliases in the existing parent path,
-    // even when the final destination does not exist yet.
-    return fs::weakly_canonical(candidate);
-}
-
-bool same_path(const std::string& first, const std::string& second)
-{
-    namespace fs = std::filesystem;
-    if (first.empty() || second.empty()) {
-        return false;
-    }
-    const auto a = resolved_path(first);
-    const auto b = resolved_path(second);
-    return a == b || (fs::exists(a) && fs::exists(b) && fs::equivalent(a,b));
 }
 
 void validate_options(const Options& o)

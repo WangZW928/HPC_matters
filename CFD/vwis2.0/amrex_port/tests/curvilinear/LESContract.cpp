@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,6 +83,16 @@ public:
     }
 };
 
+// Accept exactly the split cross-product component or either single FMA.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real cross_component_error(Real observed, Real a, Real b, Real c, Real d) noexcept
+{
+    const volatile Real first = a*b, last = c*d;
+    return amrex::min(std::abs(observed-(first-last)),
+                      amrex::min(std::abs(observed-std::fma(a,b,-last)),
+                                 std::abs(observed-std::fma(-c,d,first))));
+}
+
 void check_native_areas()
 {
     const Box domain(IntVect(0),IntVect(7,6,5));
@@ -100,9 +109,6 @@ void check_native_areas()
         const ReconstructionMapping mapping{};
         metric.build(mapping,logical,geometry);
         auto const native = build_vwis_reconstruction_areas(metric);
-        // NVIDIA can fuse one multiplication with the cross-product sum.
-        // The fixture distinguishes four-point regrouping even with that allowance.
-        const Real product_rounding = Gpu::inLaunchRegion() ? 2*std::numeric_limits<Real>::epsilon() : 0;
         for (int d = 0; d < 3; ++d) {
             auto const& face = native[d];
             auto const& conservative = metric.face_area_vector_fc(d);
@@ -137,12 +143,10 @@ void check_native_areas()
                     Real error = 0, regrouped_error = 0, geometry_error = 0;
                     for (int c = 0; c < 3; ++c) {
                         const int l = (c+1)%3, r = (c+2)%3;
-                        const volatile Real first = u[l]*v[r], last = u[r]*v[l];
-                        const Real roundoff = product_rounding*(std::abs(first)+std::abs(last));
                         const Real observed = actual(i,j,k,c);
-                        error = amrex::max(error,std::abs(observed-(first-last))-roundoff);
-                        const Real alternative = regrouped_u[l]*regrouped_v[r]-regrouped_u[r]*regrouped_v[l];
-                        regrouped_error = amrex::max(regrouped_error,std::abs(observed-alternative)-roundoff);
+                        error = amrex::max(error,cross_component_error(observed,u[l],v[r],u[r],v[l]));
+                        regrouped_error = amrex::max(regrouped_error,cross_component_error(
+                            observed,regrouped_u[l],regrouped_v[r],regrouped_u[r],regrouped_v[l]));
                         geometry_error = amrex::max(geometry_error,std::abs(observed-physical_area(i,j,k,c)));
                     }
                     err(i,j,k,0) = error;

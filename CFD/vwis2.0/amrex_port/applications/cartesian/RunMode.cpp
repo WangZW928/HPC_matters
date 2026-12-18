@@ -8,16 +8,29 @@
 #include "MappedChannelReferenceCase.H"
 #include "TaylorGreenMMSCase.H"
 #include "AVWiSSolver.H"
-#include "AVWiSContractRunner.H"
 
+#include <AMReX.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
+#include <AMReX_Vector.H>
 
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 
 namespace {
+enum class RunMode {
+    Solve,
+    BenchmarkCartesian,
+    BenchmarkCartesianMMS,
+    BenchmarkPhysicalChannel,
+    BenchmarkMappedChannelReference,
+    CaseLidCavity,
+    CaseMappedPressureWave,
+    CaseNonlinearTaylorGreen
+};
+
 bool use_legacy_input_namespace()
 {
     amrex::ParmParse current("avwis");
@@ -26,40 +39,10 @@ bool use_legacy_input_namespace()
     return legacy.contains("mode");
 }
 
-RunMode parse_run_mode(amrex::ParmParse& pp)
+RunMode parse_run_mode(std::string const& name)
 {
-    std::string name;
-    if (!pp.query("mode", name)) {
-        throw std::runtime_error(
-            "avwis.mode is required; expected solve, contract_base, contract_base_p2, "
-            "contract_p2, contract_p3, contract_p4, contract_p5_advection, contract_p5_viscous, "
-            "contract_p5_time, contract_p5_orthogonal, contract_p5_mapped_boundary, "
-            "contract_p5_orthogonal_time, contract_p5_mapped_boundary_c52, "
-            "contract_p8_restart, contract_p8_sampling, contract_c7_backend, contract_c3_shear, contract_c3_temporal, "
-            "contract_implicit_projection, benchmark_cartesian, benchmark_cartesian_mms, benchmark_physical_channel, "
-            "benchmark_mapped_channel_reference, case_lid_cavity, case_mapped_pressure_wave, or case_nonlinear_taylor_green");
-    }
-
     static const std::unordered_map<std::string, RunMode> modes = {
         {"solve", RunMode::Solve},
-        {"contract_implicit_projection", RunMode::ContractImplicitProjection},
-        {"contract_base", RunMode::ContractBase},
-        {"contract_base_p2", RunMode::ContractBaseP2},
-        {"contract_p2", RunMode::ContractP2},
-        {"contract_p3", RunMode::ContractP3},
-        {"contract_p4", RunMode::ContractP4},
-        {"contract_p5_advection", RunMode::ContractP5Advection},
-        {"contract_p5_viscous", RunMode::ContractP5Viscous},
-        {"contract_p5_time", RunMode::ContractP5Time},
-        {"contract_p5_orthogonal", RunMode::ContractP5Orthogonal},
-        {"contract_p5_orthogonal_time", RunMode::ContractP5OrthogonalTime},
-        {"contract_p5_mapped_boundary", RunMode::ContractP5MappedBoundary},
-        {"contract_p5_mapped_boundary_c52", RunMode::ContractP5MappedBoundaryC52},
-        {"contract_p8_restart", RunMode::ContractP8Restart},
-        {"contract_p8_sampling", RunMode::ContractP8Sampling},
-        {"contract_c7_backend", RunMode::ContractC7Backend},
-        {"contract_c3_shear", RunMode::ContractC3Shear},
-        {"contract_c3_temporal", RunMode::ContractC3Temporal},
         {"benchmark_cartesian", RunMode::BenchmarkCartesian},
         {"benchmark_cartesian_mms", RunMode::BenchmarkCartesianMMS},
         {"benchmark_physical_channel", RunMode::BenchmarkPhysicalChannel},
@@ -70,6 +53,8 @@ RunMode parse_run_mode(amrex::ParmParse& pp)
     };
     const auto found = modes.find(name);
     if (found == modes.end()) {
+        if (name.compare(0, 9, "contract_") == 0)
+            throw std::runtime_error("run contract modes with avwis_contracts (BUILD_TESTING=ON)");
         throw std::runtime_error("unknown avwis.mode '" + name + "'");
     }
     return found->second;
@@ -81,7 +66,7 @@ void require_file(std::string const& value, char const* message)
 }
 
 // The formal solve lifecycle is intentionally separate from mode dispatch:
-// cases, benchmarks, and contracts own their complete stepping/output flows.
+// cases and benchmarks own their complete stepping/output flows.
 void run_solve_loop(AVWiSSolver& solver, RunConfiguration const& config)
 {
     for (int step = 0; step < config.run_steps; ++step) {
@@ -93,6 +78,48 @@ void run_solve_loop(AVWiSSolver& solver, RunConfiguration const& config)
     if (!config.metadata_file.empty()) {
         solver.write_metadata_manifest(config.metadata_file);
     }
+}
+
+MappingOperatorConfig read_mapping_operator_config(amrex::ParmParse& pp)
+{
+    MappingOperatorConfig config;
+    std::string coordinates = "cartesian";
+    std::string projection = "cartesian_mlmg";
+    pp.query("coordinates", coordinates);
+    config.coordinates = parse_coordinate_system_mode(coordinates);
+
+    std::string const root = avwis_input_namespace();
+    amrex::ParmParse mapping_pp(root + ".mapping");
+    amrex::ParmParse projection_pp(root + ".projection");
+    mapping_pp.query("type", config.mapping_type);
+    projection_pp.query("operator", projection);
+    mapping_pp.query("epsilon", config.shear_epsilon);
+    projection_pp.query("max_iterations", config.deferred_max_iterations);
+    projection_pp.query("diagonal_max_iterations", config.diagonal_max_iterations);
+    config.projection = parse_projection_operator_mode(projection);
+
+    // An explicit opt-in chooses face-authority evolution. Pressure selection
+    // names the discrete multiplier's time semantics, not physical validation.
+    pp.query("state_contract", config.state_contract);
+    pp.query("pressure_contract", config.pressure_contract);
+    pp.query("failure_contract", config.failure_contract);
+    if (config.mapping_type == "analytic_shear") {
+        if (config.state_contract != "experimental_dual_state" &&
+            config.state_contract != "face_authoritative")
+            throw std::runtime_error(
+                "M2 analytic_shear state_contract supports experimental_dual_state or face_authoritative; "
+                "time-converged physical pressure remain open");
+    }
+
+    amrex::Vector<amrex::Real> scale(AMREX_SPACEDIM, 1.0);
+    amrex::Vector<amrex::Real> stretch(AMREX_SPACEDIM, 0.0);
+    mapping_pp.queryarr("scale", scale, 0, AMREX_SPACEDIM);
+    mapping_pp.queryarr("stretch", stretch, 0, AMREX_SPACEDIM);
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        config.analytic_parameters.scale[dir] = scale[dir];
+        config.analytic_parameters.stretch[dir] = stretch[dir];
+    }
+    return config;
 }
 } // namespace
 
@@ -109,19 +136,25 @@ char const* avwis_input_namespace()
     return legacy ? "vwis" : "avwis";
 }
 
-RunConfiguration read_run_configuration(amrex::ParmParse& pp)
+static std::string read_run_mode_name(amrex::ParmParse& pp)
 {
-    RunConfiguration config{parse_run_mode(pp)};
+    std::string name;
+    if (!pp.query("mode", name)) throw std::runtime_error("avwis.mode is required");
+    return name;
+}
+
+RunConfiguration read_run_configuration(amrex::ParmParse& pp, RunModePolicy policy)
+{
+    RunConfiguration config;
     std::string integrator = "explicit_euler";
     pp.query("time_integrator", integrator);
     config.implicit_trapezoidal = integrator == "implicit_trapezoidal";
     if (integrator != "explicit_euler" && !config.implicit_trapezoidal)
         throw std::runtime_error(
             "time_integrator supports explicit_euler or implicit_trapezoidal");
-    if (config.implicit_trapezoidal && config.mode != RunMode::Solve &&
-        config.mode != RunMode::ContractImplicitProjection)
+    if (config.implicit_trapezoidal && !policy.solve && !policy.require_implicit_trapezoidal)
         throw std::runtime_error("implicit_trapezoidal requires solve or contract_implicit_projection mode");
-    if (config.mode == RunMode::ContractImplicitProjection && !config.implicit_trapezoidal)
+    if (policy.require_implicit_trapezoidal && !config.implicit_trapezoidal)
         throw std::runtime_error("contract_implicit_projection requires implicit_trapezoidal");
     if (pp.query("implicit_max_iterations", config.implicit_max_iterations) &&
         !config.implicit_trapezoidal)
@@ -137,23 +170,13 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
     }
     pp.query("dt", config.dt);
     pp.query("run_steps", config.run_steps);
-    if (config.mode == RunMode::Solve && config.run_steps < 0) {
+    if (policy.solve && config.run_steps < 0) {
         throw std::runtime_error("avwis.run_steps must be non-negative in solve mode");
     }
-    pp.query("restart_total_steps", config.restart_total_steps);
-    pp.query("restart_checkpoint_step", config.restart_checkpoint_step);
     pp.query("viscosity", config.viscosity);
     pp.query("final_time", config.final_time);
     pp.query("projection_time_coefficient", config.projection_time_coefficient);
-    // Only these standalone projection contracts consume a configurable alpha.
-    // Every advance uses explicit Euler's alpha=1; accepting another value here
-    // would silently ignore a requested time scheme (e.g. BDF2's 3/2).
-    bool const configurable_projection =
-        config.mode == RunMode::ContractP4 ||
-        config.mode == RunMode::ContractP5Orthogonal ||
-        config.mode == RunMode::ContractP5MappedBoundary ||
-        config.mode == RunMode::ContractP5MappedBoundaryC52;
-    if (!configurable_projection && config.projection_time_coefficient != 1.0)
+    if (!policy.configurable_projection && config.projection_time_coefficient != 1.0)
         throw std::runtime_error(
             "P5-005 projection_time_coefficient must be 1 outside standalone projection contracts; "
             "explicit_euler fixes alpha=1, SNES/semi-implicit/BDF2 remain open");
@@ -172,7 +195,7 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
     if (initial_condition != "zero" && !config.periodic_vortex)
         throw std::runtime_error("initial_condition supports zero or periodic_vortex");
     if (config.periodic_vortex &&
-        (!config.implicit_trapezoidal || config.mode != RunMode::Solve ||
+        (!config.implicit_trapezoidal || !policy.solve ||
          !config.restart_file.empty()))
         throw std::runtime_error("periodic_vortex requires a fresh implicit_trapezoidal solve");
     pp.query("plane_file", config.plane_file);
@@ -182,9 +205,9 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp)
     return config;
 }
 
-void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
+static void dispatch_run_mode(AVWiSSolver& solver, RunMode mode, RunConfiguration const& config)
 {
-    switch (config.mode) {
+    switch (mode) {
     case RunMode::CaseNonlinearTaylorGreen:
         require_file(config.metadata_file, "nonlinear Taylor-Green requires avwis.metadata_file");
         if (!config.restart_file.empty() || !config.checkpoint_file.empty())
@@ -205,30 +228,6 @@ void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
         run_mapped_pressure_wave_case(solver, config.dt, config.final_time,
                                      config.viscosity, config.metadata_file, config.field_file);
         return;
-    case RunMode::ContractC3Temporal:
-        require_file(config.metadata_file,"C3 temporal audit requires metadata_file");
-        AVWiSContractRunner(solver).run_c3_temporal_contract(
-            config.metadata_file,config.dt,config.viscosity,config.run_steps);
-        return;
-    case RunMode::ContractC3Shear:
-        {
-        require_file(config.metadata_file,"C3 shear contract requires metadata_file");
-        AVWiSContractRunner(solver).run_c3_shear_contract(config.metadata_file,config.dt,config.viscosity);
-        return;
-        }
-    case RunMode::ContractC7Backend:
-        {
-        require_file(config.metadata_file,
-                     "avwis.metadata_file is required for the C7 backend contract");
-        AVWiSContractRunner contracts(solver);
-        contracts.run_c7_backend_contract(config.metadata_file, config.dt, config.viscosity);
-        return;
-        }
-    case RunMode::ContractImplicitProjection:
-        require_file(config.metadata_file, "implicit projection contract requires metadata_file");
-        AVWiSContractRunner(solver).run_implicit_projection_contract(
-            config.metadata_file, config.dt, config.viscosity, config.run_steps);
-        return;
     case RunMode::Solve:
         if (config.implicit_trapezoidal) {
             avwis::ImplicitMomentumOptions options;
@@ -238,110 +237,6 @@ void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
         }
         run_solve_loop(solver, config);
         return;
-    case RunMode::ContractBase:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_runtime_contract_checks();
-        return;
-        }
-    case RunMode::ContractBaseP2:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_runtime_contract_checks();
-        contracts.run_p2_transform_layout_checks();
-        return;
-        }
-    case RunMode::ContractP2:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p2_transform_layout_checks();
-        return;
-        }
-    case RunMode::ContractP3:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p3_boundary_contract_checks();
-        return;
-        }
-    case RunMode::ContractP4:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p4_projection_contract_checks(config.dt, config.projection_time_coefficient);
-        return;
-        }
-    case RunMode::ContractP5Advection:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_advection_contract_checks();
-        return;
-        }
-    case RunMode::ContractP5Viscous:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_viscous_contract_checks(config.viscosity);
-        return;
-        }
-    case RunMode::ContractP5Time:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_time_contract_checks(config.dt, config.final_time, config.viscosity);
-        return;
-        }
-    case RunMode::ContractP5Orthogonal:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_orthogonal_projection_contract_checks(
-            config.dt, config.projection_time_coefficient);
-        return;
-        }
-    case RunMode::ContractP5OrthogonalTime:
-        {
-        require_file(config.metadata_file,
-                     "avwis.metadata_file is required for the C2.3 mapped time contract");
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_orthogonal_time_contract_checks(
-            config.metadata_file, config.dt, config.viscosity);
-        return;
-        }
-    case RunMode::ContractP5MappedBoundary:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_mapped_boundary_contract_checks(
-            config.dt, config.projection_time_coefficient);
-        return;
-        }
-    case RunMode::ContractP5MappedBoundaryC52:
-        {
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p5_mapped_boundary_c52_contract_checks(
-            config.dt, config.projection_time_coefficient);
-        return;
-        }
-    case RunMode::ContractP8Restart:
-        {
-        require_file(config.checkpoint_file,
-                     "avwis.checkpoint_file is required for the P8 restart contract");
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p8_restart_contract_checks(
-            config.checkpoint_file, config.dt, config.restart_total_steps,
-            config.restart_checkpoint_step, config.viscosity);
-        // Preserve the old optional post-contract manifest without invoking
-        // the solve loop or duplicating the P8 contract's checkpoint writes.
-        if (!config.metadata_file.empty()) {
-            solver.write_metadata_manifest(config.metadata_file);
-        }
-        return;
-        }
-    case RunMode::ContractP8Sampling:
-        {
-        if (config.metadata_file.empty() || config.plane_file.empty()) {
-            throw std::runtime_error(
-                "avwis.metadata_file and avwis.plane_file are required for the P8 sampling contract");
-        }
-        AVWiSContractRunner contracts(solver);
-        contracts.run_p8_sampling_statistics_contract(config.metadata_file, config.plane_file);
-        return;
-        }
     case RunMode::BenchmarkCartesian:
         require_file(config.metadata_file,
                      "avwis.metadata_file is required for the Cartesian benchmark");
@@ -381,5 +276,65 @@ void dispatch_run_mode(AVWiSSolver& solver, RunConfiguration const& config)
         return;
     }
 
-    throw std::runtime_error("unhandled vwis run mode");
+    throw std::runtime_error("unhandled avwis run mode");
+}
+
+void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
+                         char const* face_authoritative_rejection,
+                         std::function<void(AVWiSSolver&)> const& dispatch)
+{
+    amrex::Vector<int> n_cell(AMREX_SPACEDIM, 16);
+    amrex::Vector<int> is_periodic(AMREX_SPACEDIM, 0);
+    pp.queryarr("n_cell", n_cell, 0, AMREX_SPACEDIM);
+    pp.queryarr("is_periodic", is_periodic, 0, AMREX_SPACEDIM);
+
+    int max_grid_size = 32;
+    int nghost = 2;
+    pp.query("max_grid_size", max_grid_size);
+    pp.query("nghost", nghost);
+
+    amrex::RealBox physical_domain(
+        {AMREX_D_DECL(0.0, 0.0, 0.0)},
+        {AMREX_D_DECL(1.0, 1.0, 1.0)});
+    auto boundary = read_cartesian_boundary_config(is_periodic);
+    auto mapping_operator = read_mapping_operator_config(pp);
+    if (face_authoritative_rejection && mapping_operator.state_contract == "face_authoritative")
+        throw std::runtime_error(face_authoritative_rejection);
+    AVWiSSolver solver(n_cell, max_grid_size, nghost,
+                       physical_domain, is_periodic, boundary, mapping_operator);
+    if (config.restart_file.empty()) solver.initialize();
+    else solver.read_checkpoint(config.restart_file);
+
+    dispatch(solver);
+    solver.diagnostics();
+}
+
+void run_production_mode(amrex::ParmParse& pp, std::string const& name)
+{
+    RunMode const mode = parse_run_mode(name);
+    RunModePolicy policy;
+    policy.solve = mode == RunMode::Solve;
+    const auto config = read_run_configuration(pp, policy);
+    bool const allow_face_authoritative = policy.solve ||
+        mode == RunMode::CaseMappedPressureWave || mode == RunMode::CaseNonlinearTaylorGreen;
+    char const* face_authoritative_rejection = allow_face_authoritative ? nullptr :
+        "M2 face_authoritative supports solve, case_mapped_pressure_wave, or case_nonlinear_taylor_green";
+    run_configured_mode(pp, config, face_authoritative_rejection, [&](AVWiSSolver& solver) {
+        dispatch_run_mode(solver, mode, config);
+    });
+}
+
+int run_avwis(int argc, char* argv[], void (*run)(amrex::ParmParse&, std::string const&))
+{
+    amrex::Initialize(argc, argv);
+    int status = 0;
+    try {
+        amrex::ParmParse pp(avwis_input_namespace());
+        run(pp, read_run_mode_name(pp));
+    } catch (std::exception const& error) {
+        amrex::Print() << "AVWiS port error: " << error.what() << "\n";
+        status = 1;
+    }
+    amrex::Finalize();
+    return status;
 }

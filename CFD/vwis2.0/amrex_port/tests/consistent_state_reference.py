@@ -8,14 +8,13 @@ known open contracts only after writing a complete diagnostic artifact.
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import re
-import signal
-import subprocess
 import tempfile
 
 import numpy as np
+
+from audit_process import run_logged
 from pressure_phi_reference import LOCK, difference, divergence, face_extend, operator, require
 
 
@@ -169,23 +168,12 @@ def launch(exe, input_path, work, name, steps, dt, ranks=1, grid=8, extra=(), re
     if ranks > 1:
         cmd = ['mpiexec', '-n', str(ranks), *cmd]
     (work/f'{name}.command.json').write_text(json.dumps(cmd, indent=2)+'\n')
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-    try:
-        log, _ = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            log, _ = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            log, _ = process.communicate()
-        (work/f'{name}.log').write_text(log)
-        raise RuntimeError(f'{name} timed out')
-    (work/f'{name}.log').write_text(log)
+    returncode, log, timed_out = run_logged(cmd, work/f'{name}.log', 180)
+    require(not timed_out, f'{name} timed out')
     if reject:
-        require(process.returncode != 0 and reject in log, f'{name} accurate rejection missing')
-        return {'gate': 'PASS', 'exit': process.returncode, 'reason': reject}
-    require(process.returncode == 0, f'{name} exit {process.returncode}; see saved log')
+        require(returncode != 0 and reject in log, f'{name} accurate rejection missing')
+        return {'gate': 'PASS', 'exit': returncode, 'reason': reject}
+    require(returncode == 0, f'{name} exit {returncode}; see saved log')
     v = json.loads(path.read_text())
     require(v['ranks'] == ranks, 'runtime ranks')
     return v

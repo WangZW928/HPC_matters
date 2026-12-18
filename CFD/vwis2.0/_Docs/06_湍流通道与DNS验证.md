@@ -8,10 +8,10 @@
 
 | 路径 | 求解器和模型 | 可以检验的量 |
 | --- | --- | --- |
-| [交错网格通道](../amrex_port/src/AVWiSTurbulentChannel.cpp) | AMReX 单盒 MAC，三级低存储 RK，每级更新 Smagorinsky 应力并投影。CUDA 用 cuFFT 解两个周期方向，再逐波数解壁法向三对角系统。CPU 用直接 DFT 核对小网格 | 独立发展三维湍流，按实际 RK 权重核对每一层的通量和储存项 |
-| [原生 VWiS 通道](../amrex_port/tests/curvilinear/VWiSTurbulentChannel.cpp) | 在同一物理网格上，把交错速度乘面面积，交给 [`advance_vwis_incremental_flow`](../amrex_port/src/AVWiSGeneralAdvance.cpp)。采用 Newton–GMRES、几何多重网格预条件、CN 或 CN 启动的 BDF2。隐式更新常数或动态闭合 | 独立核验导入、隐式推进、压力时间层、重启、亚格子功和原生动量收支 |
+| [交错网格通道](../amrex_port/applications/channel/mac/AVWiSTurbulentChannel.cpp) | AMReX 单盒 MAC，三级低存储 RK，每级更新 Smagorinsky 应力并投影。CUDA 用 cuFFT 解两个周期方向，再逐波数解壁法向三对角系统。CPU 用直接 DFT 核对小网格 | 独立发展三维湍流，按实际 RK 权重核对每一层的通量和储存项 |
+| [原生 VWiS 通道](../amrex_port/applications/channel/native/VWiSTurbulentChannel.cpp) | 在同一物理网格上，把交错速度乘面面积，交给 [`advance_vwis_incremental_flow`](../amrex_port/src/flow/AVWiSGeneralAdvance.cpp)。采用 Newton–GMRES、几何多重网格预条件、CN 或 CN 启动的 BDF2。隐式更新常数或动态闭合 | 独立核验导入、隐式推进、压力时间层、重启、亚格子功和原生动量收支 |
 
-两条路径都使用双精度。交错网格驱动器默认单进程，也支持同节点双卡协同推进。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](04_编译与运行.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
+两条路径都使用双精度。两种程序均由 `AVWIS_BUILD_CHANNEL=ON` 构建，可关闭 `BUILD_TESTING`。运行 CTest 需要启用测试。交错网格驱动器默认单进程，也支持同节点双卡协同推进。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](04_编译与运行.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
 
 ### 物理设置
 
@@ -21,7 +21,7 @@ $$
 y_j/\delta=1+\tanh\!\left[s(2j/N_y-1)\right]/\tanh(s),\quad s=1.8.
 $$
 
-[初始化](../amrex_port/src/AVWiSChannelMomentum.cpp)采用光滑拼接的 Reichardt 均速和离散旋度扰动，随机种子 42。三个方向均参与演化。模型常数 $C_s=0.1$ 对应原生参数 `les_cs2=0.01`。两条路径共用[混合长度上限](../amrex_port/src/AVWiSLESClosure.H)。在无滑移壁上只保留分子牵引。DNS 数据仅供事后比较。
+[初始化](../amrex_port/applications/channel/mac/AVWiSChannelMomentum.cpp)采用光滑拼接的 Reichardt 均速和离散旋度扰动，随机种子 42。三个方向均参与演化。模型常数 $C_s=0.1$ 对应原生参数 `les_cs2=0.01`。两条路径共用[混合长度上限](../amrex_port/src/common/AVWiSLESClosure.H)。在无滑移壁上只保留分子牵引。DNS 数据仅供事后比较。
 
 参考资料为 [Lee 与 Moser 的通道流数据库](https://turbulence.oden.utexas.edu/channel2015/content/Data_2015_0180.html)和[原文，JFM 774，395–415](https://doi.org/10.1017/jfm.2015.268)。网页的标称 $Re_\tau=180$ 对应文件头的实际值 182.088。DNS 的 $L_x/\delta=8\pi$、$L_z/\delta=3\pi$，网格为 $1024\times192\times512$，$U_b^+=1/0.0637309=15.690976$，$C_f=2/(U_b^+)^2=0.00812326$。小周期域的展向宽度和可容纳的流向长波均有限，应和同域加密、扩大计算域的结果一起判断。
 
@@ -82,7 +82,7 @@ run_channel_grid full384 384 64 192 25.132741228718345 9.42477796076938 0.0005 2
 run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200
 ~~~
 
-[通道检查点](../amrex_port/src/AVWiSChannelCheckpoint.cpp)携带速度、采样位置和未完成窗口的 RK 通量和。用 `restart=上一段/flow.chk` 指向输入，`steps` 改为新的终点，提供新报告、检查点和采样文件路径。分段复核时，按时间顺序重复 `--segment 报告 采样文件`。不要在拼接时重复计算端点。
+[通道检查点](../amrex_port/applications/channel/mac/AVWiSChannelCheckpoint.cpp)携带速度、采样位置和未完成窗口的 RK 通量和。用 `restart=上一段/flow.chk` 指向输入，`steps` 改为新的终点，提供新报告、检查点和采样文件路径。分段复核时，按时间顺序重复 `--segment 报告 采样文件`。不要在拼接时重复计算端点。
 
 同域比较使用[加密审计](../amrex_port/tests/turbulent_channel_dns_refinement.py)。它在粗网格和细网格都覆盖的物理位置上比较两组误差。网格加密也改变 LES 滤波宽度，有限时段的误差比不能直接解释为空间阶。
 
@@ -121,7 +121,7 @@ python3 -B "$src/tests/turbulent_channel_dns_refinement.py" \
 
 `avwis_turbulent_channel` 默认使用一个进程。双卡运行需要同一节点上两个 MPI 进程各绑定一张不同的 CUDA 设备。程序检查主机名和设备 UUID，在日志中列出各自的 $y$ 区间。若只启动两个进程，缺少 `channel_gpus=2`，程序会在写输出前退出。
 
-在已分配两张卡的计算节点上，用同一套 FP64、三维、MPI 与 CUDA 均开启的 AMReX 构建。`AMReX_DIR` 指向该安装的 `lib/cmake/AMReX`。A100 对应 SM 80。测试默认关闭，打开后单独执行，避免在只有一张卡的机器上误跑。
+在已分配两张卡的计算节点上，用同一套 FP64、三维、MPI 与 CUDA 均开启的 AMReX 构建。`AMReX_DIR` 指向该安装的 `lib/cmake/AMReX`。A100 对应 SM 80。双卡测试默认关闭，打开后单独执行，避免在只有一张卡的机器上误跑。
 
 ~~~bash
 cmake -S "$src" -B "$AVWIS_BUILD" -DAMReX_DIR="$AMReX_DIR" \
@@ -315,7 +315,7 @@ run_native_grid dynamic96 vwis_cn dynamic none
 
 上述流程要求每条轨迹满足生产统计条件，同时打印其 DNS 对照结果。若还要在误差超限时返回非零退出码，把 `--require-production` 换为 `--require-agreement`。每条轨迹独立判定。
 
-[原生检查点](../amrex_port/tests/curvilinear/VWiSTurbulentChannelCheckpoint.cpp)是含 `Channel` 和 `State` 的目录。前者绑定物理网格、算例来源和积分配置，后者沿用原生状态与历史。`restart_file` 只接受原生检查点。它与交错网格的单文件 `flow.chk` 不能互换。默认 `wall_damping=none` 保留 v1 通道报告与外层契约。启用 Van Driest 时二者使用 v2，`State` 仍按通用 v4 存储并绑定通道契约。续算时自动继承阻尼选择。
+[原生检查点](../amrex_port/applications/channel/native/VWiSTurbulentChannelCheckpoint.cpp)是含 `Channel` 和 `State` 的目录。前者绑定物理网格、算例来源和积分配置，后者沿用原生状态与历史。`restart_file` 只接受原生检查点。它与交错网格的单文件 `flow.chk` 不能互换。默认 `wall_damping=none` 保留 v1 通道报告与外层契约。启用 Van Driest 时二者使用 v2，`State` 仍按通用 v4 存储并绑定通道契约。续算时自动继承阻尼选择。
 
 ### 原生时间加密
 

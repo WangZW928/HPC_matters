@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,7 +31,8 @@ def run(work, name, executable, launcher, ranks, overrides, rejection=None):
         result = subprocess.run(command, cwd=path, stdout=log, stderr=subprocess.STDOUT, timeout=120)
     if rejection:
         require(result.returncode != 0 and rejection in (path / "run.log").read_text()
-                and not (path / "fields.csv").exists(),
+                and not (path / "fields.csv").exists()
+                and not (path / "general_flow.json").exists(),
                 f"{name}: expected rejection {rejection}, see {path / 'run.log'}")
         return None
     require(result.returncode == 0, f"{name}: runtime failed, see {path / 'run.log'}")
@@ -114,6 +116,7 @@ def compatible_restart(work, reader, writer):
             "avwis.verify_rollback=1"]
     continuous = reader("continuous-compatible", mode)
     check_compatible_report(continuous[0], projected=True)
+    require(continuous[0]["rollback_verified"] is True, "rollback verification did not run")
     zero_budget = "avwis.max_initial_projection_energy_loss=0"
     reader("reject-initial-projection-over-budget", [*mode, zero_budget],
            "compatible initial projection exceeded avwis.max_initial_projection_energy_loss")
@@ -136,7 +139,8 @@ def compatible_restart(work, reader, writer):
                 *mode, zero_budget, f"avwis.steps={split}", f"avwis.restart_file={path}"])
             check_compatible_report(loaded, projected=False)
             require(loaded["status"] == "COMPLETED" and loaded["initial_step"] == split
-                    and loaded["series"] == [] and loaded["pressure_sample_ready"]
+                    and loaded["series"] == [] and loaded["rollback_verified"] is False
+                    and loaded["pressure_sample_ready"]
                     and loaded["pressure_sample_bracket"] == written["pressure_sample_bracket"]
                     and all(np.array_equal(loaded_fields[key], written_fields[key]) for key in loaded_fields),
                     "restoring compatible accepted state without advancing changed the fields")
@@ -183,13 +187,59 @@ def main():
     continuous = reader("continuous-default")
     path = work / "default-checkpoint"
     old_default, old_fields = writer("write-default", ["avwis.steps=4", f"avwis.checkpoint_file={path}"])
+    require(old_default["rollback_verified"] is False, "rollback verification ran without a request")
     no_steps, no_step_fields = reader("restart-without-advancing", [
-        "avwis.steps=4", f"avwis.restart_file={path}"])
+        "avwis.steps=4", "avwis.verify_rollback=1", f"avwis.restart_file={path}"])
     require(no_steps["status"] == "COMPLETED" and no_steps["initial_step"] == 4
-            and no_steps["series"] == [] and no_steps["pressure_sample_ready"]
+            and no_steps["series"] == [] and no_steps["rollback_verified"] is False
+            and no_steps["pressure_sample_ready"]
             and no_steps["pressure_sample_time"] == old_default["pressure_sample_time"]
             and all(np.array_equal(no_step_fields[key], old_fields[key]) for key in old_fields),
             "restoring an accepted midpoint without advancing lost checkpoint diagnostics")
+    one_step, _ = reader("restart-with-one-verified-step", [
+        "avwis.steps=5", "avwis.verify_rollback=1", f"avwis.restart_file={path}"])
+    require(one_step["status"] == "COMPLETED" and one_step["initial_step"] == 4
+            and [row["step"] for row in one_step["series"]] == [5]
+            and one_step["rollback_verified"] is True,
+            "rollback verification did not run on the only advanced restart step")
+    bad_paths = "invalid or overlapping general-flow input/output paths"
+    reader("reject-same-report-and-field", ["avwis.report_file=./fields.csv"], bad_paths)
+    retained = work / "retained-output"
+    retained.write_bytes(b"retain output\n")
+    symlink = work / "output-symlink"
+    symlink.symlink_to(retained.name)
+    hardlink = work / "output-hardlink"
+    os.link(retained, hardlink)
+    for name, alias in (("symlink", symlink), ("hardlink", hardlink)):
+        reader(f"reject-{name}-report-and-field", [
+            f"avwis.report_file={alias}", f"avwis.field_file={retained}"], bad_paths)
+        require(retained.read_bytes() == alias.read_bytes() == b"retain output\n",
+                f"{name} collision overwrote existing output")
+
+    checkpoint_alias = work / "checkpoint-alias"
+    checkpoint_alias.symlink_to(path.name, target_is_directory=True)
+    reader("reject-checkpoint-alias", [
+        f"avwis.restart_file={path}", f"avwis.checkpoint_file={checkpoint_alias}"], bad_paths)
+
+    manifest = path / "Manifest"
+    retained_manifest = manifest.read_bytes()
+    reader("reject-restart-payload-output", [
+        f"avwis.restart_file={path}", f"avwis.field_file={manifest}"], bad_paths)
+    require(manifest.read_bytes() == retained_manifest, "output overwrote a restart payload")
+    payload = path / "Header"
+    alias = work / "restart-field-hardlink"
+    retained_payload = payload.read_bytes()
+    os.link(payload, alias)
+    reader("reject-restart-field-hardlink", [
+        f"avwis.restart_file={path}", f"avwis.field_file={alias}"], "file with multiple hard links")
+    require(payload.read_bytes() == alias.read_bytes() == retained_payload,
+            "field output overwrote a hard-linked restart payload")
+
+    reader("reject-report-ancestor-of-restart", [
+        f"avwis.restart_file={path}", f"avwis.report_file={work}"], bad_paths)
+    reader("reject-report-ancestor-of-field", [
+        f"avwis.report_file={work / 'future-output'}",
+        f"avwis.field_file={work / 'future-output' / 'fields.csv'}"], bad_paths)
     resumed = reader("restart-default", [f"avwis.restart_file={path}"])
     require(old_default["pressure_sample_ready"]
             and old_default["pressure_sample_time"] != continuous[0]["pressure_sample_time"],
@@ -222,6 +272,9 @@ def main():
     external = [f"avwis.grid_file={grid}", "avwis.grid_format=xyz",
                 "avwis.periodic=1 0 1", "avwis.velocity_boundary=periodic periodic no_slip no_slip periodic periodic",
                 "avwis.pressure_sample_time=.04"]
+    retained_grid = grid.read_bytes()
+    reader("reject-grid-output", [*external, f"avwis.field_file={grid}"], bad_paths)
+    require(grid.read_bytes() == retained_grid, "output overwrote the grid input")
     continuous = reader("continuous-external", external)
     for split in (4, 6):
         path = work / f"external-checkpoint-{split}"

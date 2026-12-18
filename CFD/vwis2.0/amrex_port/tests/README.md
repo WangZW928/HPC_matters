@@ -1,0 +1,40 @@
+# 回归索引
+
+从远程计算节点运行，先按[构建指南](../../_Docs/04_编译与运行.md)配置一个 `BUILD_TESTING=ON` 的目录。测试程序由 CMake 根据 AMReX 后端和可选依赖注册。用 `ctest --test-dir "$AVWIS_BUILD" -N` 查看当前清单。
+
+| 检查对象 | 实现 | 可用的 CTest 筛选表达式 |
+| --- | --- | --- |
+| 笛卡尔场、边界、投影、C3、时间推进 | [contracts](contracts/)、[CartesianTests.cmake](../cmake/CartesianTests.cmake) | `^avwis_(base_runtime_contract\|p[34568]_\|c3_\|m2_)` |
+| 度量、压力、多重网格、通量与动量 | [curvilinear](curvilinear/)、[CurvilinearTests.cmake](../cmake/CurvilinearTests.cmake) | `^avwis_(p5_metric_\|general_\|compatible_\|vwis_incremental_)` |
+| 实网格、分块和旧版数值对照 | [legacy_grid](legacy_grid/)、[multiblock](multiblock/)、[legacy_replay](legacy_replay/README.md)、[legacy_snes](legacy_snes/) | `^avwis_(legacy_\|multiblock_\|nasa_bump_)` |
+| CN、BDF2、LES 与模型开关 | [FlowAudits.cmake](../cmake/FlowAudits.cmake)、[时间重启](vwis_time_restart_audit.py) | `^avwis_(vwis_time_\|les_\|native_)` |
+| 两类通道、统计与频谱 | [Channel.cmake](../cmake/Channel.cmake)、[双卡短测](turbulent_channel_dual_gpu.py) | `^avwis_(vwis_)?turbulent_channel_` |
+
+## 运行小范围回归
+
+```bash
+cd "${AVWIS_SOURCE:?}"
+bash tests/static_contract_check.sh
+ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
+  -R '^avwis_(base_runtime_contract|general_restart_audit|les_contract)$'
+```
+
+静态检查覆盖关键输入和生产代码对测试头的依赖。编译、MPI 通信、数值误差和重启一致性分别由构建与运行测试核验。单张 GPU 上先串行运行 CUDA 测试，避免并发占卡影响算例自身的超时。两个 MPI 进程共用一张卡不能验证跨设备通信。
+
+## 旧输入和脚本
+
+使用 `avwis` 运行 `solve`、`case_*`、`benchmark_*`。使用 `avwis_contracts` 运行 `contract_*`。后者也能执行生产模式，便于逐步迁移只接受一个 `--exe` 的脚本。可在一次性的运行目录中为原来依赖 `avwis` 命令名的脚本保留兼容入口。
+
+```bash
+run=$(mktemp -d "${AVWIS_RUN_ROOT:?}/compat.XXXXXXXX")
+cd "$run"
+ln -s "$AVWIS_BUILD/avwis_contracts" avwis
+./avwis "$AVWIS_SOURCE/inputs/p1_contract.in"
+./avwis "$AVWIS_SOURCE/inputs/p1_smoke.in"
+```
+
+## 增加测试
+
+通用进程组超时与日志捕获使用 [audit_process.py](audit_process.py)，同构的测试注册使用 [TestHelpers.cmake](../cmake/TestHelpers.cmake)。独立参考公式、网格与边界约定、单位和误差门槛留在对应审计中。新增用例应在独立运行目录写输出，拒绝输入的测试同时核对退出码、原因和原始文件完整性。
+
+[原程序对照](legacy_replay/README.md)涉及额外的网格、PETSc 或预生成数据。离线 Python 样本通过只说明比较器工作正常。判定真实算例时要核对实际执行的两端程序、配置和输出。

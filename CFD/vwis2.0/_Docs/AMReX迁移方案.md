@@ -6,7 +6,7 @@
 
 ### 1.1 模块与所有权
 
-单个 `AVWiSSolver` 拥有同一层的状态、度量、投影和时间工作区。配置解析与运行模式分开。可复用算子放在 `src`，特定初态、解析强迫、误差和输出放在 `cases` 或 `benchmarks`，故障注入留在 `tests`。不让生产时间循环依赖某个验证场。
+在笛卡尔与映射路径中，单个 `AVWiSSolver` 拥有同一层的状态、度量、投影和时间工作区。一般曲线网格使用 [flow](../amrex_port/src/flow/) 的状态与推进接口。专用驱动位于 [applications](../amrex_port/applications/)，两类湍流通道可一起关闭。配置解析与运行模式分开。可复用算子放在 `src`，特定初态、解析强迫、误差和输出放在 `cases` 或 `benchmarks`，故障注入留在 `tests`。不让生产时间循环依赖某个验证场。
 
 原程序将 DMDA 的局部向量用于差分，压力自由度经压缩编号传到 HYPRE。普通单层流体先直接使用 AMReX 分布式场和 MLMG。固体存在时须另行定义活跃自由度与边界行，不能直接沿用全流体矩阵。
 
@@ -61,7 +61,7 @@
 
 ### 2.3 受限隐式动量的实现与验收
 
-[隐式预测模块](../amrex_port/src/AVWiSImplicitMomentum.cpp)采用全周期、均匀 Cartesian、常黏性、单相流假设。选用二阶居中面值，对应检查原程序二阶分支。应力散度包含 $\nu\nabla\cdot(\nabla u+\nabla u^T)$。隐式候选场在投影前可能有散度，不能预先删掉转置梯度项。
+[隐式预测模块](../amrex_port/src/cartesian/AVWiSImplicitMomentum.cpp)采用全周期、均匀 Cartesian、常黏性、单相流假设。选用二阶居中面值，对应检查原程序二阶分支。应力散度包含 $\nu\nabla\cdot(\nabla u+\nabla u^T)$。隐式候选场在投影前可能有散度，不能预先删掉转置梯度项。
 
 Picard 更新为 $F^{k+1}=F^k+\Delta t\,\mathcal R(F^k)$。用所有进程、所有有效面的无穷范数判断
 \[

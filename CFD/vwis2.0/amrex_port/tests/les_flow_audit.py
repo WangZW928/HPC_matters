@@ -348,8 +348,8 @@ def channel_audit(work, executable, launch):
             audit_discrete_work=1, rejection="LES is incompatible with audit_discrete_work")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_audit_args(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--flow", type=Path, required=True)
     parser.add_argument("--channel", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
@@ -361,6 +361,11 @@ def main():
     launch = [args.mpi_exec, "-n", str(args.ranks)] if args.mpi_exec else []
     args.work.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=args.work.resolve(), prefix="run-"))
+    return args, work, launch
+
+
+def main():
+    args, work, launch = parse_audit_args(__doc__)
     flow_audit(work, args.flow.resolve(), launch)
     channel_audit(work, args.channel.resolve(), launch)
     print(f"LES flow audit passed in {work}")
