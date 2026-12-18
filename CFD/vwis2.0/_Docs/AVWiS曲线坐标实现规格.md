@@ -1,6 +1,10 @@
 # AVWiS 曲线坐标实现规格
 
+[手册](README.md) · [变量约定](#术语变量关系与冻结约定) · [几何度量](#坐标映射metric-构造与数据模型) · [压力投影](#压力投影设计) · [实现入口](#生产代码入口) · [验证矩阵](#验证矩阵与容差) · [多块网格](#共形多块结构网格)
+
 本规格定义固定曲线网格的离散目标和验证条件。G0–G4 表示几何与物理能力的验收范围，M1–M6 表示待决的算法选择。当前实现覆盖其中的子集，进度以[任务清单](AMReX移植任务清单.md)为准。
+
+阅读现有代码时，先看[曲线网格的推进入口](00_整体架构.md#曲线网格的时间推进入口)与[三维精度和守恒结果](07_算例与计算结果.md#三维曲线网格的精度与守恒)。本页前半部保留设计时的约定，后半部记录[流动算子](#固定网格的联合动量算子)、[VWiS 网格读取](#从-vwis-文件恢复几何)和[时间契约](#曲线通量驱动的时间契约)。
 
 ## 适用范围
 
@@ -422,9 +426,11 @@ $$
 输出为 $-NGP$，与积分右端比较。要比较物理空间的负 Laplacian，须再除以单元体积。每个面使用法向两点差及两侧单元切向中心差的平均。六个面的贡献涉及中心、六个面邻居和十二个棱邻居。实现直接应用模板，无需存储稀疏矩阵。
 
 [独立合约测试](../amrex_port/tests/curvilinear/GeneralPressureOperatorContract.cpp)使用周期扭曲映射
-\[
+
+$$
 (x,y,z)=(\xi+a\sin(2\pi\eta),\eta+a\sin(2\pi\zeta),\zeta+a\sin(2\pi\xi)),\qquad a=0.045 .
-\]
+$$
+
 Jacobian 在空间变化且下界为 $1-(2\pi a)^3>0$。测试独立组装每行系数，与直接作用结果比较，同时检查常数零空间、全域守恒及移除交叉项后的变化。解析压力为 $\sin(2\pi x)+0.7\cos(2\pi y)+0.3\sin(2\pi z)$，负 Laplacian 为 $(2\pi)^2p$。
 
 该接口只做单层全周期矩阵作用。含物理边界的矩阵和迭代求解由下述接口处理。性能测试时应评估每次布局检查和跨进程别名检查的成本。
@@ -487,7 +493,7 @@ G0 必须首先证明 identity 映射不会改变当前 Cartesian 数值语义�
 | M2 | `Ucont→Ucat` 用六面最小二乘还是 legacy 三 cofactor 解 | 条件数、常量精确、二阶误差、legacy 回归 | OPEN；受限模式已用六面重构，原网格对照待做 |
 | M3 | legacy case 的 pressure BC/datum 映射 | case 输入、legacy 分支和 pressure history 证据 | OPEN；只支持已冻结通用 BC |
 | M4 | G2 deferred correction 是否可进入生产 | 全残差、收敛半径、非正交扫描、成本 | OPEN；已有受限弱剪切实现，适用范围仍需扫描 |
-| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | 现用自定义矩阵自由 BiCGStab。已验证 AMReX 分布式几何多重网格、CPU MPI BoomerAMG、法向 LDLᵀ 和工作区失效重建。几何多重网格已在 1、2、4、8 卡上做[逐场对照](04_编译与运行.md#曲线压力的跨节点对照)。规模扩展性需另测 |
+| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | 现用自定义矩阵自由 BiCGStab。已验证 AMReX 分布式几何多重网格、CPU MPI BoomerAMG、法向 LDLᵀ 和工作区失效重建。几何多重网格已在 1、2、4、8 卡上做[逐场对照](verification/压力与局部守恒.md#曲线压力的跨节点对照)。规模扩展性需另测 |
 | M6 | 离散黏性采用 component Laplacian 还是完整应力散度 | legacy `RHSSolver` 逐项证据和 MMS | OPEN；本规格基线为 component Laplacian |
 
 ## 验证矩阵与容差
@@ -512,18 +518,18 @@ G0 必须首先证明 identity 映射不会改变当前 Cartesian 数值语义�
 | 测试 | 量与初始容差 | 覆盖阶段 | 证明什么 |
 | --- | --- | --- | --- |
 | 正体积/Jacobian | `min(V)>0`, `min(Jx)>0`; reciprocal relative error ≤ $5\times10^{-13}$ | G0+ | 朝向、无折叠、`Jx/Jxi` 语义 |
-| metric identity / GCL | $\max_c\|\sum_m(S_{f+}^m-S_{f-}^m)\|/\sum_f\|S_f\|\le10^{-12}$ | G0+ | 共享面闭合、constant free stream 基础 |
-| metric 互反关系 | $\|a^m\cdot x_{,k}-J_x\delta^m_k\|/(|J_x|+\epsilon)\le10^{-11}$ | G0+ | cofactor/gradient/Jacobian 一致 |
+| 面积向量闭合 / GCL | $\max_c\lVert\sum_m(S_{f+}^m-S_{f-}^m)\rVert/\sum_f\lVert S_f\rVert\le10^{-12}$ | G0+ | 共享面闭合，保持常量流场 |
+| 度量互反关系 | $\lVert a^m\cdot x_{,k}-J_x\delta^m_k\rVert/(\lvert J_x\rvert+\epsilon)\le10^{-11}$ | G0+ | 余子式、梯度与 Jacobian 一致 |
 | constant velocity | `Ucont=u·S` ≤ $10^{-13}$ relative；`D(U)` ≤ $10^{-12}U/L$ | G0+ | 变换和 GCL |
 | linear scalar gradient | identity absolute ≤ $10^{-12}$；mapped $L_2$ rate ≥ 1.8 | G0–G2 | gradient 与 cross metric |
 | `Ucat→Ucont→Ucat` | constant ≤ $10^{-12}$；smooth field $L_2$ rate ≥ 1.8 | G0+ | 同步、非正交重构、条件数 |
-| divergence theorem | $|\sum V D-\sum U_{boundary}|/Q_{scale}\le10^{-12}$ | G0+ | 有限体积守恒、owner 去重 |
+| 散度定理 | $\lvert\sum V D-\sum U_{\rm boundary}\rvert/Q_{\rm scale}\le10^{-12}$ | G0+ | 有限体积守恒，共享面只计一次 |
 | advection constant/linear | constant RHS ≤ $10^{-12}$；smooth MMS $L_2$ rate ≥ 1.8 | G0+ | 保守对流与体积缩放 |
 | viscous constant/linear | RHS ≤ $10^{-12}$；quadratic/MMS $L_2$ rate ≥ 1.8 | G0+ | diagonal/cross diffusive flux |
-| free-stream preservation | 100 步 $\|u-u_0\|_\infty/U\le10^{-11}$，pressure drift ≤ $10^{-11}$ | G1+ | metric、BC、时间流水线整体一致 |
+| 均匀流保持 | 100 步后 $\lVert u-u_0\rVert_\infty/U\le10^{-11}$，压力漂移不超过 $10^{-11}$ | G1+ | 度量、边界与时间推进一致 |
 | projection residual | relative linear residual ≤ $10^{-10}$ | G0+ | 线性系统求解质量 |
-| projection divergence | $\|D^{n+1}\|_\infty\le10^{-10}U/L$ 且相对下降 ≥ $10^8$（可达时） | G0+ | operator/correction 离散一致 |
-| singular compatibility | $|\sum V RHS|/(\sum V\max|RHS|)\le10^{-12}$；注入不兼容 RHS 必须失败 | G0+ | 体积加权 null space 处理 |
+| 投影后散度 | $\lVert D^{n+1}\rVert_\infty\le10^{-10}U/L$ 且相对下降至少 $10^8$ 倍（可达时） | G0+ | 压力算子与校正离散一致 |
+| 奇异系统的相容性 | $\lvert\sum V\,{\rm RHS}\rvert/(\sum V\max\lvert{\rm RHS}\rvert)\le10^{-12}$。注入不相容的右端必须失败 | G0+ | 检查体积加权零空间处理 |
 | full operator action | matrix-free 与显式 19 点 action relative $L_2\le10^{-12}$ | G2–G3 | cross-term 组装准确 |
 | MMS refinement | 至少 $N,2N,4N$；$L_2$ order ≥ 1.8、$L_\infty$ ≥ 1.6 | G1+ | 二阶空间收敛而非单网格吻合 |
 | multibox/MPI | 1/2/4 ranks 和不同 `max_grid_size`：global norms relative ≤ $10^{-12}$ | G0+ | halo、shared-face owner、reduction |
@@ -563,6 +569,8 @@ $$
 现有资料没有冻结以下内容：legacy 所有 case-specific boundary code 的 pressure datum、翘曲面的唯一离散几何解释、完整黏性应力离散、非正交 deferred correction 的稳定范围，以及 custom AMReX multilevel operator 的接口/性能。它们分别由 M1、M3、M4、M5、M6 控制。历史 VFS 手册中的 level set/两相/波浪段落不是当前 `vwis2.0/` 源码能力，不能据此扩展本规格范围，见 [`VFS_算法详解.md` 范围校正](../_History/VFS_算法详解.md#vfs-算法详解)。
 
 ### 实施检查单
+
+这些复核项沿用设计时的勾选记录。审查具体提交时，须按其涉及的网格、边界和后端重查。实施现状和已覆盖范围分别见[曲线子项](AMReX移植任务清单.md#p5-003-曲线坐标子项)与[专项验证](verification/README.md)。
 
 - [ ] 只使用冻结字段名，确认 $J_x$、$J_\xi$、$V_c$ 的值和量纲
 - [ ] 以同一节点几何构造共享 `S_f` 和 `V_c`，通过正体积/GCL
@@ -669,4 +677,4 @@ VFS-wind 通道 `xyz.dat` 含 100×152×100 个节点和 1,479,951 个单元。�
 
 [曲线驱动](../amrex_port/applications/flow/AVWiSGeneralFlow.cpp)由 `time_scheme` 同时决定动量系数、投影冲量、压力时刻与检查点格式。`vwis_bdf2` 使用 CN 启动，接受第一步前保留初态的面通量。从第二步起检查 $F^n,F^{n-1}$ 的同步性、无散条件、相邻步号、时刻和固定步长。入口另保存前一速度端点。规定法向面不参与 Newton 校正，所有参与范数的面只能有一个所有者。
 
-旧入口的 `projection_time_coefficient` 测试和曲线时间推进独立。曲线推进的验收依据为[离散方程与停止条件](03_关键算法.md#原生时间方程与非线性求解)、[相同物理时刻与原生阶段对照](04_编译与运行.md#原程序时间推进对照)以及[重启测试](../amrex_port/tests/vwis_time_restart_audit.py)。首步没有第二个可插值的压力场。BDF2 第二步后若要采样压力，必须保留真实的上一压力时刻。
+旧入口的 `projection_time_coefficient` 测试和曲线时间推进独立。曲线推进的验收依据为[离散方程与停止条件](03_关键算法.md#原生时间方程与非线性求解)、[相同物理时刻与原生阶段对照](verification/原生时间推进.md#原程序时间推进对照)以及[重启测试](../amrex_port/tests/vwis_time_restart_audit.py)。首步没有第二个可插值的压力场。BDF2 第二步后若要采样压力，必须保留真实的上一压力时刻。

@@ -1,205 +1,67 @@
-# VWiS AMReX lid-driven cavity engineering result
+# 顶盖驱动方腔 · Re = 100
 
-_Reproducible CPU demonstration recorded on 2026-08-29; this is not full CFD validation._
+[算例目录](../README.md) · [计算结果](../../_Docs/07_算例与计算结果.md#顶盖驱动方腔) · [数值摘要](raw/summary.json) · [作图记录](raw/figure_manifest.json)
 
----
+上壁以单位速度向右运动，腔内流体从静止起步。到无量纲时间 $tU_{\rm lid}/L=10$，顶盖下方形成向右的高速带，回流经过腔体中心向左运动。图中为历史 CPU 单进程计算的终态。
 
-## 📋 Result summary
+![顶盖向右运动，在方腔内形成顺时针主涡和下角的小回流。颜色为单元中心速度大小，白线为流线。](figures/velocity_streamlines.png)
 
-The AMReX port now supports a named `moving_wall` boundary. This case uses it
-to produce a finite, mass-closed primary recirculation in a square cavity at
-`Re=100`. The run reached `tU_lid/L=10`; kinetic energy and the representative
-center velocity had visually plateaued by approximately `tU_lid/L=4`.
+*颜色直接取自 32 × 32 个单元，积分流线时才对速度插值。* [原始场](raw/final_field.csv) · [矢量图](figures/velocity_streamlines.svg)
 
-> ⚠️ **Evidence boundary:** The result demonstrates that this implementation
-> runs coherently on one grid. It is not validation against Ghia, the legacy
-> VWiS solver, or another independent reference, and it contains no grid/time
-> convergence study.
+## 设置与离散
 
-| Item | Recorded value |
+单位立方体划分为 32 × 32 × 1 个单元，仅 z 周期，因此流动等效为二维。上壁速度为 $(1,0,0)$，左右壁和底壁静止，无滑移。运动黏度为 0.01。用显式 Euler 预测和 MAC 压力投影推进 2,000 步，步长为 0.005。
+
+1. 移动壁外的虚单元速度取 $2\boldsymbol u_{\rm wall}-\boldsymbol u_{\rm in}$。切向面通量按相同关系乘以面积，壁面法向通量严格为零。
+2. 对流项使用中心插值速度和积分面通量，黏性项使用各向三点差分。预测后更新面通量。
+3. 压力修正取齐次 Neumann 边界并去除均值。投影后检查散度、壁面通量和顶盖速度。
+
+## 从流线到数值检查
+
+![竖直中线上的水平速度与水平中线上的竖直速度。标记为相邻两列或两行单元中心值的线性插值。](figures/centerlines.png)
+
+*两条中心线均位于单元中心之间，取相邻两列或两行的线性插值。下表中代表单元的速度直接取自包含中心点的单元。* [中心线 CSV](raw/centerlines.csv) · [矢量图](figures/centerlines.svg)
+
+| 检查项 | 记录值 |
 | --- | ---: |
-| Grid | `32 x 32 x 1` cells |
-| Domain | `[0,1] x [0,1] x [0,1]` |
-| Periodicity | `z` only |
-| Lid velocity | `(1,0,0)` |
-| Kinematic viscosity | `0.01` |
-| Reynolds number | `U_lid L / nu = 100` |
-| Time step / steps | `0.005` / `2000` |
-| Final nondimensional time | `10.000000000000163` |
-| Maximum advective CFL at final step | `0.1891350632` |
-| Explicit diffusive number | `0.2049` |
-| Final kinetic energy | `0.01832113499` |
-| Final center-cell velocity | `(-0.1039676613, 0.02219392273, 0)` |
+| 全程最大的投影后绝对散度 | $4.6853\times10^{-12}$ |
+| 全程最大净质量通量绝对值、顶盖速度重建误差 | 均为 0 |
+| 末步代表单元的 $(u,v)$ | $(−0.10397,\,0.02219)$ |
+| 末步动能 | 0.0183211 |
+| 末步对流 CFL、显式扩散数 | 0.189135、0.2049 |
 
-## ⚙️ Equations and implementation
+![投影后的散度约为十的负十二次方，动能和中心附近速度在时间约为 4 后变化减缓。](figures/time_history.png)
 
-The single-level, constant-density Cartesian solver advances the
-nondimensional incompressible equations
+*对数轴上的零质量通量仅为显示而取 $10^{-30}$，原始值仍为零。* [逐步记录](raw/history.csv) · [矢量图](figures/time_history.svg)
 
-```text
-du/dt + div(u tensor u) = -grad(p) + nu Laplacian(u)
-div(u) = 0
-```
+动能趋平说明该时间段的变化减缓。本例未检验稳态残差，也未做网格或时间加密以及 Ghia 数据对照。旧版累积修正场 `P` 约在 −1748 到 2416 之间，压力尺度尚未核实，保留在 CSV 中，不用于物理压强判断。
 
-with the port's existing explicit Euler predictor and MAC pressure projection.
-Advection uses centered cell values with integrated face volume fluxes;
-viscosity uses the cell-centered three-point Laplacian in each direction. The
-numerical method was not changed for this case.
+**薄层分盒会影响投影。** 在这组 AMReX 26.04 历史试验中，`max_grid_size=16` 时首步投影后散度约为 6.55，改为 8 后约为 $1.20\times10^{-12}$。归档结果固定用 16 个盒，每盒至多 8 × 8 × 1 个单元，散度保护阈值为 $10^{-8}$。不能据此推断任意分盒、MPI 或 CUDA 都能复现此结果。
 
-The boundary conditions are `u=(0,0,0)` at `x=0`, `x=1`, and `y=0`,
-`u=(1,0,0)` at `y=1`, and periodicity in `z`. The one periodic z cell makes the
-run 2D-equivalent while retaining the three-dimensional AMReX data layout.
-Pressure correction has homogeneous Neumann data on all four walls and a
-zero-mean gauge.
+## 在远程计算节点复核
 
-For `moving_wall`, the cell ghost value is
-`U_ghost = 2 U_wall - U_interior`. Tangential face-flux ghosts use the same
-reflection after multiplication by face area, while the wall-normal valid face
-flux is exactly zero. This makes the wall value seen by the viscous stencil
-consistent with the configured velocity. `noslip` retains its prior zero-wall
-reflection. No IBM or EB code path is involved.
+按[构建说明](../../_Docs/04_编译与运行.md)准备启用测试的 CPU 版本。[当前自动检查](../../amrex_port/tests/lid_driven_cavity.cmake)使用 [8 × 8 × 1、8 步输入](../../amrex_port/inputs/p10_lid_cavity_sanity.in)，检查文件结构与基本诊断。
 
-```mermaid
-flowchart LR
-    accTitle: Cavity Time Step Data Flow
-    accDescr: Each explicit cavity step fills moving-wall ghosts, computes momentum terms, updates face fluxes, projects them to low divergence, and records diagnostics.
+~~~bash
+ctest --test-dir "${AVWIS_BUILD:?}" -R '^avwis_lid_driven_cavity_sanity$' \
+  --no-tests=error --output-on-failure
+~~~
 
-    fill_wall[⚙️ Fill wall ghosts] --> momentum[⚙️ Evaluate momentum RHS]
-    momentum --> predict[⚙️ Euler predictor]
-    predict --> face_flux[🔄 Build face flux]
-    face_flux --> project[⚙️ Pressure projection]
-    project --> diagnose[📊 Record diagnostics]
+要按归档物理参数重新计算，可用当前 `avwis` 的 `case_lid_cavity`，在新目录中运行。对照上表时先检查首步散度及输出格式。该命令采用现行接口，图和表来自旧版输出。
 
-    classDef process fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
-    classDef data fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    class fill_wall,momentum,predict,face_flux,project process
-    class diagnose data
-```
+~~~bash
+set -eu
+out=$(mktemp -d "${AVWIS_RUN_ROOT:?}/lid.XXXXXXXX")
+mkdir "$out/raw"
+(
+  cd "$out"
+  "${AVWIS_BUILD:?}/avwis" "${AVWIS_SOURCE:?}/inputs/p10_lid_cavity_sanity.in" \
+    "avwis.n_cell=32 32 1" avwis.max_grid_size=8 avwis.run_steps=2000 \
+    avwis.metadata_file=raw/summary.json avwis.field_file=raw/final_field.csv \
+    avwis.centerline_file=raw/centerlines.csv avwis.history_file=raw/history.csv
+)
+cp "$AVWIS_SOURCE/../run_cases/lid_driven_cavity/plot_results.py" "$out/"
+MPLBACKEND=Agg MPLCONFIGDIR="$out/mpl" python3 -B "$out/plot_results.py"
+~~~
 
-Checkpoint writes use schema version 2 to record and strictly check the
-configured moving-wall velocity. The reader retains the schema-v1 path for
-checkpoints that predate this field; the P8 restart consistency and
-strict-rejection tests remain in the verification suite.
-
-## 📊 Field and centerline results
-
-![Cell-centered velocity magnitude on the 32 by 32 cavity grid, with white streamlines showing one clockwise primary vortex centered in the upper half and small lower-corner recirculations.](figures/velocity_streamlines.png)
-_Figure 1: Final cell-centered velocity magnitude with integrated streamline paths. Color uses the unsmoothed 32 x 32 values; `streamplot` interpolates only to trace paths._
-
-![Two centerline plots: u versus y at x equals 0.5 rises from a small negative interior velocity to the positive lid speed, while v versus x at y equals 0.5 changes sign across the cavity.](figures/centerlines.png)
-_Figure 2: Final centerline `u(y)` and `v(x)`. Each line is linearly interpolated between the two cell-center columns or rows adjacent to 0.5; markers show every resulting sample, with no smoothing._
-
-![Three time-history panels showing projection divergence near 10 to the minus 12 and zero wall mass flux, kinetic energy approaching a plateau, and center-cell u and v approaching stable values by nondimensional time four.](figures/time_history.png)
-_Figure 3: Per-step divergence/mass, kinetic energy, and representative center-cell velocity. Exact zero mass flux is displayed at `1e-30` only on the logarithmic plot; the preserved CSV remains zero._
-
-The accessible machine-readable alternatives are
-[`final_field.csv`](raw/final_field.csv),
-[`centerlines.csv`](raw/centerlines.csv), and
-[`history.csv`](raw/history.csv). SVG versions of every figure are also stored
-under `figures/`.
-
-## ✅ Numerical sanity checks
-
-| Check | Result | Interpretation |
-| --- | ---: | --- |
-| Finite field/history | Pass | No NaN or Inf in exported field or diagnostics |
-| Maximum post-projection `L_inf` divergence | `4.685342392e-12` | Below the case's hard `1e-8` rejection threshold |
-| Final post-projection `L_inf` divergence | `4.364938966e-12` | Projection remained effective at the final step |
-| Final integrated divergence | `-6.098637220e-20` | Roundoff-scale global balance |
-| Maximum absolute net wall flux | `0` | Closed boundary has no mass source |
-| Moving-wall reconstruction error | `0` | Average of top interior/ghost states equals prescribed wall velocity |
-| Final stability guards | CFL `0.1891`; diffusion `0.2049` | Both below the existing explicit limit of 1 |
-
-These checks establish basic engineering sanity only. In particular, they do
-not establish discretization accuracy or agreement with a reference solution.
-
-## 🔧 Reproduction record
-
-### Locked build
-
-| Component | Exact record |
-| --- | --- |
-| Executable | `/home/wangzw/agent-workspace/Projects/HPC_matters/CFD/vwis2.0/build/amrex_port_cavity/vwis_amrex_skeleton` |
-| AMReX package | `/tmp/vwis-p5-amrex-git-install.Ra0ukN/lib/cmake/AMReX` |
-| AMReX release / SHA | `26.04` / `9219ba416b7ba2073dd1b12bf19fdce27391f17b` |
-| Compiler | GNU C++ `13.3.0` |
-| CMake | `3.28.3` |
-| Backend / ranks | CPU / 1 |
-| Plot stack | Matplotlib `3.11.1`, NumPy `2.5.1` |
-
-### Exact commands
-
-All commands were run from the repository root:
-
-```bash
-CFD/vwis2.0/amrex_port/tests/static_contract_check.sh
-
-cmake -S CFD/vwis2.0/amrex_port \
-  -B CFD/vwis2.0/build/amrex_port_cavity \
-  -DAMReX_DIR=/tmp/vwis-p5-amrex-git-install.Ra0ukN/lib/cmake/AMReX \
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-
-cmake --build CFD/vwis2.0/build/amrex_port_cavity -j2
-
-ctest --test-dir CFD/vwis2.0/build/amrex_port_cavity \
-  --output-on-failure -R 'lid_driven_cavity|p8_restart'
-
-VWIS_AMREX_EXE=/home/wangzw/agent-workspace/Projects/HPC_matters/CFD/vwis2.0/build/amrex_port_cavity/vwis_amrex_skeleton \
-  CFD/vwis2.0/run_cases/lid_driven_cavity/run.sh
-
-ctest --test-dir CFD/vwis2.0/build/amrex_port_cavity --output-on-failure
-git diff --check
-```
-
-`run.sh` invokes the executable with `inputs.in`, captures `raw/solver.log` and
-`raw/command.txt`, then calls `plot_results.py`. Re-running it overwrites only
-this case's generated raw/figure files.
-
-## 💾 Artifact inventory
-
-| Artifact | Purpose |
-| --- | --- |
-| `inputs.in` | Frozen case configuration |
-| `run.sh` | Build-independent case runner with executable override |
-| `plot_results.py` | Deterministic Matplotlib rendering code |
-| `raw/summary.json` | Build, method, case, and sanity summary |
-| `raw/final_field.csv` | All 1024 final cell-centered field rows |
-| `raw/centerlines.csv` | 64 interpolated centerline samples |
-| `raw/history.csv` | All 2000 post-step diagnostic samples |
-| `raw/figure_manifest.json` | Plot sources, transformations, and package versions |
-| `raw/solver.log` | Complete AMReX run output |
-| `figures/*.png`, `figures/*.svg` | Static result figures |
-
-The PNG files are opaque RGBA at 200 dpi: `1280x1040`, `1600x760`, and
-`1400x1440` pixels. No journal target or publisher compliance is claimed.
-
-## ⚠️ Limitations and observed failure mode
-
-- The explicit Euler method is only first order in time and is not the legacy
-  PETSc SNES integrator. The conservative `dt=0.005` was chosen without
-  silently changing that method.
-- The field is a single `32x32` grid at one final time. There is no formal
-  steady-state residual, grid study, time-step study, uncertainty estimate, or
-  comparison with Ghia/reference data.
-- The accumulated `P` field reaches approximately `[-1748,2416]`. Pressure is
-  an accumulated correction with unresolved legacy scaling in this port, so it
-  is preserved in `final_field.csv` but is not interpreted or plotted as a
-  validated physical pressure.
-- AMReX 26.04 on this `Nx x Ny x 1` periodic-z geometry did not reliably
-  project the lid-startup field when `max_grid_size` was 16 or larger. One-step
-  probes at `32x32x1` gave post-projection divergence near `6.55` for
-  `max_grid_size=16`, versus about `1.20e-12` for `max_grid_size=8`. The frozen
-  case therefore uses 16 boxes of at most 8 cells and enforces a hard `1e-8`
-  divergence guard. This is documented as a locked-build thin-domain/BoxArray
-  limitation, not hidden as a tuning choice.
-- The path is single-level, uniform Cartesian, CPU, and one rank. It contains
-  no MPI run, GPU run, AMR, LES, IBM, EB, curvilinear metric, or FSI claim.
-- Streamline integration interpolates the cell-centered vector field to trace
-  paths. The colored field is shown at native cells with no smoothing; all raw
-  values and transformations are preserved.
-
-## 🔗 Related records
-
-- [`amrex_port/README.md`](../../amrex_port/README.md) — port capability boundary
-- [`AMReX migration task list`](../../_Docs/AMReX移植任务清单.md) — `P10-002` remains in progress
-- [`raw/summary.json`](raw/summary.json) — authoritative machine-readable run summary
+[绘图脚本](plot_results.py)需要 Matplotlib 和 NumPy。历史环境为 AMReX 26.04、GNU C++ 13.3.0、CMake 3.28.3、Matplotlib 3.11.1、NumPy 2.5.1。[旧输入](inputs.in)和[旧脚本](run.sh)对应早期 `vwis.*` 接口。旧脚本会清理同目录已有输出，请仅作追溯。完整环境和旧命令见[原版运行记录](https://github.com/WangZW928/HPC_matters/blob/a3a1d388cf14a8609ec9518f509ebc3672d4b995/CFD/vwis2.0/run_cases/lid_driven_cavity/README.md)。

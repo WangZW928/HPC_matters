@@ -1,5 +1,7 @@
 # AVWiS 单层不可压缩流求解器
 
+[项目首页](../README.md) · [算例结果](../_Docs/07_算例与计算结果.md) · [模块索引](../_Docs/01_模块详解.md) · [测试入口](tests/README.md)
+
 一般非正交网格从 [avwis_general_flow](applications/flow/AVWiSGeneralFlow.cpp) 开始。默认算例是弯曲的周期通道，沿 x、z 周期，y 两壁静止无滑移。导入外部网格时，按算例指定边界。程序支持单相常密度流动，完整范围见[开发手册](../_Docs/README.md)。
 
 ## 选择程序
@@ -39,7 +41,7 @@ cd "$run"
   avwis.field_file=fields.csv avwis.verify_rollback=1
 ```
 
-检查 `status`、`initial_step` 和 `series`，并按[数据流说明](../_Docs/02_数据流与求解流程.md)核对压力采样时刻。只有实际执行且通过回滚探测才报告 `rollback_verified=true`。未请求探测、重启后未推进时均为 `false`。
+上例完成后打开 `report.json`。应有 `status=COMPLETED`、`initial_step=0`，且 `series` 的最后一项为第 4 步。先核对 `solver_max_divergence` 和 `pressure_residual_l2`，再按[数据流说明](../_Docs/02_数据流与求解流程.md)检查 `time` 和 `pressure_time`。本例请求回滚探测，通过后应有 `rollback_verified=true`。未请求探测或重启后没有推进时，该字段为 `false`。
 
 通用驱动的报告、场和新检查点须使用独立路径，且要与重启目录、网格和拓扑输入分开。启动时会检查同名、符号链接、已有硬链接和上下级目录冲突。直接写入的场文件也拒绝覆盖已有多个硬链接的普通文件。
 
@@ -115,7 +117,7 @@ python3 -B "$AVWIS_SOURCE"/tests/vwis_time_refinement.py --exe "$AVWIS_BUILD/avw
 
 `--levels 3` 仅计算前三档。CPU 默认使用 `normal_ldlt`。无 Eigen 时可选 `--preconditioner geometric_mg`。CUDA 可用 `--backend cuda`，MPI 可用 `--mpi-exec mpiexec --ranks 2`。使用 `normal_ldlt` 的三档精度回归需要串行 CPU、Eigen3 和 NumPy。两种隐式 LES 的独立回归无需 Eigen3。
 
-平滑曲线通道上，两种隐式 LES 均可做[九档时间加密](../_Docs/04_编译与运行.md#九档时间加密与求解容差)。指定 `--les-time implicit --les-wall mixing_length --levels 9 --nonlinear-atol 1e-17`。最后一项仅收紧本次加密试验的动量绝对容差。
+平滑曲线通道上，两种隐式 LES 均可做[九档时间加密](../_Docs/verification/LES闭合与时间精度.md#九档时间加密与求解容差)。指定 `--les-time implicit --les-wall mixing_length --levels 9 --nonlinear-atol 1e-17`。最后一项仅收紧本次加密试验的动量绝对容差。
 
 ## 双壁湍流通道
 
@@ -160,8 +162,8 @@ python3 -B "$AVWIS_SOURCE"/tests/vwis_time_refinement.py --exe "$AVWIS_BUILD/avw
 ctest --test-dir "$AVWIS_BUILD" --no-tests=error -R avwis_les_flow_audit --output-on-failure
 ```
 
-[运行手册](../_Docs/04_编译与运行.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/04_编译与运行.md#原生-les-逐场对照)、[时间加密](../_Docs/04_编译与运行.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/04_编译与运行.md#真实曲线网格的-les-重启)。冻结模式在该测试中趋近一阶，[隐式模式](../_Docs/04_编译与运行.md#隐式-les-与近壁限制)对速度、通量和压力分别检验二阶。
+[运行手册](../_Docs/verification/LES闭合与时间精度.md#大涡模拟)给出两种模型的三维初值与开口通道算例、[PETSc 对照](../_Docs/verification/LES闭合与时间精度.md#原生-les-逐场对照)、[时间加密](../_Docs/verification/LES闭合与时间精度.md#启用-les-后的时间精度)及[跨布局重启](../_Docs/verification/LES近壁与重启.md#真实曲线网格的-les-重启)。冻结模式在该测试中趋近一阶，[隐式模式](../_Docs/verification/LES闭合与时间精度.md#隐式-les-与近壁限制)对速度、通量和压力分别检验二阶。
 
 ### 强拉伸网格的压力增量
 
-`vwis_cn` 和 `vwis_bdf2` 的单场压力增量在舍入尺度停滞时，可在剩余迭代预算内保留一次精炼的高低分量。常规成功步不增加输出字段。补偿步报告 `pressure_compensated_increment=true`、原限值 `pressure_residual_limit`、被拒绝的单场范数 `pressure_single_residual_l2` 和通过的组合范数 `pressure_residual_l2`。完整通道阶段报告用 `phi`、`phi_low` 保存两部分。检查点始终保存已接受的单元压力及面通量。参见[算法](../_Docs/03_关键算法.md#双分量压力增量)和[原生对照](../_Docs/04_编译与运行.md#双分量压力增量验证)。
+`vwis_cn` 和 `vwis_bdf2` 的单场压力增量在舍入尺度停滞时，可在剩余迭代预算内保留一次精炼的高低分量。常规成功步不增加输出字段。补偿步报告 `pressure_compensated_increment=true`、原限值 `pressure_residual_limit`、被拒绝的单场范数 `pressure_single_residual_l2` 和通过的组合范数 `pressure_residual_l2`。完整通道阶段报告用 `phi`、`phi_low` 保存两部分。检查点始终保存已接受的单元压力及面通量。参见[算法](../_Docs/03_关键算法.md#双分量压力增量)和[原生对照](../_Docs/verification/LES近壁与重启.md#双分量压力增量验证)。

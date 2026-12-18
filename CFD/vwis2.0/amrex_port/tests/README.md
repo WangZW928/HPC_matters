@@ -1,5 +1,7 @@
 # 回归索引
 
+[程序和构建开关](../README.md) · [回归结果与判读](../../_Docs/04_编译与运行.md#回归结果与判读) · [专项实验记录](../../_Docs/verification/README.md) · [物理算例](../../_Docs/07_算例与计算结果.md)
+
 从远程计算节点运行，先按[构建指南](../../_Docs/04_编译与运行.md)配置一个 `BUILD_TESTING=ON` 的目录。测试程序由 CMake 根据 AMReX 后端和可选依赖注册。用 `ctest --test-dir "$AVWIS_BUILD" -N` 查看当前清单。
 
 | 检查对象 | 实现 | 可用的 CTest 筛选表达式 |

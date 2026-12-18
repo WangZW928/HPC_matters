@@ -1,17 +1,22 @@
 # Original VWiS periodic Taylor–Green replay
 
+[Build guide](../../../_Docs/04_编译与运行.md) · [Time integration](../../../_Docs/verification/原生时间推进.md) · [Bump channel results](../../../_Docs/07_算例与计算结果.md#凸起通道的压力与出口) · [LES replay](#native-les-and-sgs-traction-replay)
+
 This fixture supplies analytic initial fields in the original PETSc restart format. The executable runs the original `main.C`, including `FlowSolver::Solve`, the PETSc SNES momentum solve, HYPRE pressure correction, projection, and native field output. The initial fields were generated for this test. No archived run was supplied.
 
 ## Run
 
-Use real double-precision PETSc 3.15.5, HYPRE, MPI, and the HDF5 development dependency. On the replay server the environment is provided by `/data/avwis-env/p6/petsc/activate.sh`.
+On an allocated compute node, load real double-precision PETSc 3.15.5 with HYPRE, MPI and the HDF5 development files. The build reads PETSc flags through `pkg-config` and uses `MPICXX` if set. Set `AVWIS_SOURCE` to the absolute path of `amrex_port` and `AVWIS_RUN_ROOT` to a writable directory outside the checkout. Run the examples below from `amrex_port`, replacing any `/path/to/...` values with the corresponding inputs or build directories for that experiment.
 
 ```bash
-source /data/avwis-env/p6/petsc/activate.sh
-python3 -B tests/legacy_replay/build.py --build /data/avwis-env/g9/replay/build
+set -e
+cd "${AVWIS_SOURCE:?}"
+pkg-config --modversion PETSc
+replay=$(mktemp -d "${AVWIS_RUN_ROOT:?}/replay.XXXXXXXX")
+python3 -B tests/legacy_replay/build.py --build "$replay/build"
 python3 -B tests/legacy_replay/audit.py \
-  --exe /data/avwis-env/g9/replay/build/vwis_original \
-  --work /data/avwis-env/g9/replay/audits
+  --exe "$replay/build/vwis_original" \
+  --work "$replay/audits"
 ```
 
 The audit runs with one process. It retains inputs, native output, solver logs, and a canonical terminal CSV. The build stores compile commands, original source hashes, and the exact compatibility-copy diff. The complete original main loop supplies 21 advances on the periodic unit cube with viscosity 0.01, time step 0.002, and initial velocity amplitude 0.25. The fixture disables forcing, IBM, LES, and wall models.
@@ -31,7 +36,7 @@ Analytic checks cover physical cell velocity, integrated periodic face flux, pre
 The paired channel audit uses the official single-block NASA 45 × 21 bump grid with five span nodes. It permutes the axes so that the original VWiS inlet lies on the low K side, reverses the source span index, and keeps all streamwise nodes. It selects source wall-normal node indices 0, 11, 13, 14, 15, 16, 17, 18, 19, and 20 (zero-based) to resolve the transient without the finest boundary-layer spacing. Two straight extensions, one at each end, give both inlet-area stencils the same planar section. The volume flux starts from a discrete streamfunction with unit axial inlet velocity, stationary no-slip walls, and periodic span. Both programs advance 21 steps at `dt = 0.0002` and `nu = 0.01` with zero body force.
 
 ```bash
-source /data/avwis-env/p6/petsc/activate.sh
+pkg-config --modversion PETSc
 python3 -B tests/legacy_replay/build.py --build /path/to/native-original
 python3 -B tests/legacy_replay/build.py --build /path/to/native-projection-corrected \
   --channel-projection-jacobian-fix
@@ -68,11 +73,11 @@ The paired audit passes `vwis_stencil=1` to the channel executable. This selects
 
 The paired driver accepts `vwis_stencil=1 vwis_incremental=1`. For the supplied restart files it reproduces the zero-padded inlet at startup, holds the incoming pressure during the nonlinear predictor and applies the native type-4 outlet before one Neumann correction. The general API uses a physically initialized inlet by default.
 
-Use [the paired replay procedure](../../../_Docs/04_编译与运行.md#配对通道的逐步压力验证) to run `bump_channel_pressure.py` and `native_stage.py`. The former uses native output files for advances 2–21. The latter also checks advance 1 and all pressure increments. The optional `build.py --channel-projection-jacobian-fix --channel-stage-trace` produces `vwis_channel_stage_trace` in its own build directory. Traced and untraced runs must have byte-identical physical field files.
+Use [the paired replay procedure](../../../_Docs/verification/凸起通道.md#配对通道的逐步压力验证) to run `bump_channel_pressure.py` and `native_stage.py`. The former uses native output files for advances 2–21. The latter also checks advance 1 and all pressure increments. The optional `build.py --channel-projection-jacobian-fix --channel-stage-trace` produces `vwis_channel_stage_trace` in its own build directory. Traced and untraced runs must have byte-identical physical field files.
 
 ### Full NASA bump meshes
 
-Use [the long-run procedure](../../../_Docs/04_编译与运行.md#完整-nasa-凸起通道的长时验证) for both original meshes. `bump_channel_full.py prepare` rotates the grid with a one-to-one mapping and builds a divergence-free seed. Pass `--outlet type4` for the incremental scheme. Its final two streamwise face profiles agree at startup. The physical startup uses inlet ghost values populated from the boundary condition. The native restart replay separately tests the original padded inlet history.
+Use [the long-run procedure](../../../_Docs/verification/凸起通道.md#完整-nasa-凸起通道的长时验证) for both original meshes. `bump_channel_full.py prepare` rotates the grid with a one-to-one mapping and builds a divergence-free seed. Pass `--outlet type4` for the incremental scheme. Its final two streamwise face profiles agree at startup. The physical startup uses inlet ghost values populated from the boundary condition. The native restart replay separately tests the original padded inlet history.
 
 `run` records the executable hash, input hashes, controls and launcher. `audit` reconstructs volumes, flux balance, no-slip traces, pressure drop, wall forces and kinetic energy. The pressure drop uses adjacent cell pressures weighted by the open face areas. The optional estimated energy balance omits viscous work at the outlet. `compare` interpolates pressure to the velocity time using both neighboring half steps. Use the same inputs and solver options for `temporal` and `backend`, and both full node sets for `spatial`. Backend checks can set explicit `--velocity-relative-limit 1e-9 --flux-relative-limit 1e-9 --pressure-relative-limit 1e-6` and expected backend and rank counts.
 
@@ -87,10 +92,10 @@ An optional `prepare --derived-coarse` selects every second node of the smaller 
 Prepare the complete meshes with `--outlet type4` as above. From `amrex_port`, retain the object files produced by `build.py`. The following example builds the correction to the J-face Jacobian, then creates a separate diagnostic executable. All source substitutions, hashes and compiler commands stay under the new build directories. The original VWiS checkout is unchanged.
 
 ```bash
-source /data/avwis-env/activate.sh cpu
-source /data/avwis-env/p6/petsc/activate.sh
+cd "${AVWIS_SOURCE:?}"
+pkg-config --modversion PETSc
 r=tests/legacy_replay
-work=$(mktemp -d /data/avwis-env/channel-native.XXXXXXXX)
+work=$(mktemp -d "${AVWIS_RUN_ROOT:?}/channel-native.XXXXXXXX")
 python3 -B "$r/build.py" --channel-projection-jacobian-fix --build "$work/base"
 python3 -B "$r/full_native_projected_inlet.py" --base "$work/base/vwis_original" \
   --build "$work/relaxed" --cartesian-inlet --relax-amg-coarse-grid
@@ -344,7 +349,7 @@ patch, input and executable hashes, compiler commands, native solver
 log, and PETSc stage files. The original checkout stays read-only.
 
 ~~~bash
-source /data/avwis-env/p6/petsc/activate.sh
+pkg-config --modversion PETSc
 r=tests/legacy_replay
 python3 -B "$r/native_les_build.py" --base "$build/cn-full/vwis_cn_projected_inlet_stage_trace" \
   --build "$build/les-cn" --jobs 2
@@ -479,4 +484,4 @@ and checks the corrected flux and rounded endpoint pressure. It records
 the compatibility defect before the roundoff constant is removed and
 both residual norms. The reconstructed residual against the solver RHS
 must meet the original limit. Compact records retain only scalar checks.
-See the [paired runs](../../../_Docs/04_编译与运行.md#双分量压力增量验证).
+See the [paired runs](../../../_Docs/verification/LES近壁与重启.md#双分量压力增量验证).

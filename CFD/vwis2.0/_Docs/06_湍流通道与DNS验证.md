@@ -1,6 +1,11 @@
-# 湍流通道与 DNS 验证
+# 06　湍流通道与 DNS 验证
 
-[开发手册](README.md) · [构建和隐式 LES](04_编译与运行.md#隐式-les-与近壁限制) · [模型与壁距](03_关键算法.md#隐式更新与壁距限制)
+[开发手册](README.md) · [六条轨迹统计表](figures/full512/profiles/channel-summary.csv) · [流场图集](figures/full512/README.md) · [算例解读](07_算例与计算结果.md#湍流通道与-dns)
+
+**四条交错网格轨迹通过了本项目的 DNS 对照。** 同尺寸周期域中，`full512` 的流量偏低 1.135%。两条原生 CN 轨迹都满足生产统计条件，其中加入 Van Driest 阻尼后流量仍低 5.55%，超过 5% 的限值。两类结果来自不同的离散与时间推进。
+
+- 查数据可直接看[采样与判据](#统计及验收)、[小周期域](#小周期域)、[同 DNS 尺寸的周期域](#与-dns-同尺寸的周期域)、[原生时间阶与长时统计](#原生通道时间和物理统计)。
+- 复现实验先看[准备步骤](#复现流程)，再按需选择[交错网格](#交错网格运行)、[多卡续算](#多卡与跨节点续算)、[采集能谱](#近壁一维能谱)或[原生对照](#原生-vwis-运行)。闭合的实现见[构建和隐式 LES](verification/LES闭合与时间精度.md#隐式-les-与近壁限制) · [模型与壁距](03_关键算法.md#隐式更新与壁距限制)。
 
 ## 两条计算路径
 
@@ -11,7 +16,7 @@
 | [交错网格通道](../amrex_port/applications/channel/mac/AVWiSTurbulentChannel.cpp) | AMReX 分层 MAC，三级低存储 RK，每级更新 Smagorinsky 应力并投影。CUDA 用 cuFFT 解两个周期方向，再逐波数解壁法向三对角系统。CPU 用直接 DFT 核对小网格 | 独立发展三维湍流，按实际 RK 权重核对每一层的通量和储存项 |
 | [原生 VWiS 通道](../amrex_port/applications/channel/native/VWiSTurbulentChannel.cpp) | 在同一物理网格上，把交错速度乘面面积，交给 [`advance_vwis_incremental_flow`](../amrex_port/src/flow/AVWiSGeneralAdvance.cpp)。采用 Newton–GMRES、几何多重网格预条件、CN 或 CN 启动的 BDF2。隐式更新常数或动态闭合 | 独立核验导入、隐式推进、压力时间层、重启、亚格子功和原生动量收支 |
 
-两条路径都使用双精度。两种程序均由 `AVWIS_BUILD_CHANNEL=ON` 构建，可关闭 `BUILD_TESTING`。运行 CTest 需要启用测试。交错网格驱动器支持单进程、同节点多卡和跨节点推进。网格与运行设置见 [full512](../amrex_port/cases/full512/)。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](04_编译与运行.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
+两条路径都使用双精度。两种程序均由 `AVWIS_BUILD_CHANNEL=ON` 构建，可关闭 `BUILD_TESTING`。运行 CTest 需要启用测试。交错网格驱动器支持单进程、同节点多卡和跨节点推进。网格与运行设置见 [full512](../amrex_port/cases/full512/)。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](verification/原生时间推进.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
 
 ### 物理设置
 
@@ -27,15 +32,15 @@ $$
 
 ## 复现流程
 
-用[锁定环境](04_编译与运行.md)构建并启用 `BUILD_TESTING`。下列 Bash 命令在同一个会话中顺序执行。Python 审计需要 NumPy，出图另需 Matplotlib。外部 DNS 文件留在运行目录，离线 CTest 不下载数据。
+在已分配的远程计算节点上按[锁定环境](04_编译与运行.md)构建，启用 `BUILD_TESTING` 与 `AVWIS_BUILD_CHANNEL`。以下各节共用同一 Bash 会话的变量，长时算例按需求单独启动。小网格可用 CPU 核对，生产规模应使用 CUDA。Python 审计需要 NumPy，出图另需 Matplotlib。外部 DNS 文件留在运行目录，离线 CTest 不下载数据。
 
-在项目工作树内执行下列命令。先准备已配置的 `AVWIS_BUILD` 构建目录，将 `AVWIS_WORK` 指向可持久保存结果的目录。出图时可用 `AVWIS_PLOT_PYTHON` 指定独立的 Python 解释器。`full512` 的数值审计使用 Python 3.9.13、NumPy 1.21.5 与 h5py 3.1.0。
+`AVWIS_SOURCE` 指向 `amrex_port`，`AVWIS_BUILD` 指向相应的构建目录，`AVWIS_WORK` 指向可持久保存结果的目录。三个路径均取绝对路径。出图时可用 `AVWIS_PLOT_PYTHON` 指定独立的 Python 解释器。`full512` 的数值审计使用 Python 3.9.13、NumPy 1.21.5 与 h5py 3.1.0。
 
 ~~~bash
 set -eu
 : "${AVWIS_BUILD:?set AVWIS_BUILD to the configured build directory}"
-src="$(git rev-parse --show-toplevel)/CFD/vwis2.0/amrex_port"
-work=$(mktemp -d "${AVWIS_WORK:-$HOME}/channel-check.XXXXXXXX")
+src="${AVWIS_SOURCE:?set AVWIS_SOURCE to amrex_port}"
+work=$(mktemp -d "${AVWIS_WORK:?}/channel-check.XXXXXXXX")
 mkdir "$work/dns"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 plot_python=${AVWIS_PLOT_PYTHON:-python3}
@@ -76,10 +81,15 @@ run_channel_grid() {
     --output "$d/audit.json" --profiles "$d/profiles.csv" \
     --blocks 8 --require-agreement
 }
+~~~
+
+以下是四种完整长算配置，每行可单独调用。**首次检查程序和进程绑定，请用 [32 步小试](../amrex_port/cases/full512/README.md#在计算节点短跑)。** 下方的命令会推进 120,000 或 192,000 步。做同域加密对照时需要对应的粗细两档。若需保存各帧能谱，`full512` 应直接从[采集示例](#近壁一维能谱)启动一次。
+
+~~~text
 run_channel_grid small96 96 64 64 6.283185307179586 3.141592653589793 0.0005 2000
 run_channel_grid small128 128 96 96 6.283185307179586 3.141592653589793 0.0003125 3200
 run_channel_grid full384 384 64 192 25.132741228718345 9.42477796076938 0.0005 2000
-run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200
+run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200 1
 ~~~
 
 [通道检查点](../amrex_port/src/channel/mac/AVWiSChannelCheckpoint.cpp)携带速度、采样位置和未完成窗口的 RK 通量和。用 `restart=上一段/flow.chk` 指向输入，`steps` 改为新的终点，提供新报告、检查点和采样文件路径。分段复核时，按时间顺序重复 `--segment 报告 采样文件`。不要在拼接时重复计算端点。
@@ -175,7 +185,7 @@ run_channel_restart() {
 
 ### 近壁一维能谱
 
-以下示例用于第 22,400 步检查点。新算例则将第一行的 `run_channel_restart &` 换成 `run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200 1 &`，最后一个参数指定每个外层时间单位发布一次检查点。两者均在第 64,000 至 192,000 步每 3,200 步取一帧。
+下列代码会启动并跟踪一次长算。函数将新建 `$work/full512`。若该目录已存在，先检查之前的作业与输出。以下示例用于第 22,400 步检查点。新算例则将第一行的 `run_channel_restart &` 换成 `run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200 1 &`，最后一个参数指定每个外层时间单位发布一次检查点。两者均在第 64,000 至 192,000 步每 3,200 步取一帧。
 
 求解器通过原子替换发布检查点。下面的采集循环在同一文件系统上创建硬链接，复查步号后交给至多四个子进程校验和提取。成功写出每帧统计后才解除对应链接。按尚未处理的检查点个数预留空间，每份约 662 MiB。若全部 41 份同时保留，约需 26.5 GiB。仅凭末态无法恢复已错过的谱。
 
@@ -240,7 +250,7 @@ for snapshot in "$d"/spectrum-*.json; do frames+=(--snapshot "$snapshot"); done
   --output "$d/comparison.json"
 ~~~
 
-单帧也可以执行 `python3 -B "$spectrum" sample --checkpoint "$d/flow.chk" --output "$d/frame.json"`。若读取和校验比检查点更新更久，应在每次发布后先保留该步的文件再逐帧处理。提取时只需 NumPy。对照时才需要 h5py 及[数据库的一维能谱](https://turbulence.oden.utexas.edu/channel2015/content/Data_2015_0180.html)。
+单帧也可以执行 `python3 -B "$spectrum" sample --checkpoint "$d/flow.chk" --output "$d/frame.json"`。若读取和校验比检查点更新更久，应在每次发布后先保留该步的文件再逐帧处理。提取时只需 NumPy。对照时才需要 h5py 及[数据库的一维能谱](https://turbulence.oden.utexas.edu/channel2015/content/Data_2015_0180.html)。 每帧谱数据只保留各模态的能量，无法由此恢复条带的空间相位。制作[时间序列动画](figures/full512/motion/near.gif)须另存瞬时切片或各时刻的检查点。
 
 ### 原生平板通道的 Van Driest 对照
 
@@ -303,6 +313,11 @@ report = json.loads(Path(sys.argv[1]).read_text())
 print(sys.argv[1], "DNS agreement", report["dns_agreement"]["passed"])
 CHECK_NATIVE
 }
+~~~
+
+以下每行分别启动一条 40,000 步的原生轨迹。前两条对应[已归档的两组 CN 统计](#长时统计和原生动量收支)。后两条供改变时间积分或闭合模型时使用，未计入[六条轨迹统计表](figures/full512/profiles/channel-summary.csv)。
+
+~~~text
 run_native_grid cn96 vwis_cn smagorinsky none
 run_native_grid van96 vwis_cn smagorinsky van_driest
 run_native_grid bdf96 vwis_bdf2 smagorinsky van_driest
@@ -422,7 +437,7 @@ DNS 的 `Euu_kx` 和 `Euu_kz` 为参考计算单位下的单边谱密度，文�
 | 粗 | 96×64×64 | 384×64×192 | 11.918 | 0.591 | 10.807 | 8.938 | 0.0005 | 120000 |
 | 细 | 128×96×96 | 512×96×288 | 8.938 | 0.387 | 7.209 | 5.959 | 0.0003125 | 192000 |
 
-已完成的三条 MAC 轨迹各保留 1 个起始端点和 800 个采样区间。保护检查每 32 步以及在采样、输出和检查点时执行。下面的最大散度和 CFL 均取已检查的时刻。表中的 $U_b^+$ 相对差取绝对值，剖面列为各自网格上的 $E(q)$。
+四条 MAC 轨迹各保留 1 个起始端点和 800 个采样区间。每 32 步以及在采样、输出和检查点时执行保护检查。最大散度和 CFL 取自已检查的时刻。小周期域首表给出体积平均速度的绝对相对误差和各自网格的剖面误差。完整周期域的流量偏差保留符号，加密对照则将剖面放到共同的物理位置。
 
 ### 小周期域
 
@@ -477,7 +492,7 @@ $L_x/\delta=2\pi$，$L_z/\delta=\pi$。两档均通过数值、统计及两种�
 
 细档前后半段的流量、解析湍动能和雷诺剪应力峰值分别相差 0.045%、0.101% 和 0.163%。网格加密后流量偏差减小，时间块间的标准差略有上升。细档全局动量收支残差为 $1.11\times10^{-16}$，最大对流和扩散 CFL 分别为 0.349 和 0.234。
 
-下表采用驱动壁面单位。将细档与 DNS 线性插值到两者都覆盖的粗档位置，按粗档层厚计算相对 $L_2$ 误差，不外推。时间步、网格间距和模型滤波宽度同时变化，两档结果只能反映联合加密的影响。
+下表采用驱动壁面单位。将细档与 DNS 线性插值到两者都覆盖的粗档位置，按粗档层厚计算相对 $L_2$ 误差，不外推。时间步、网格间距和模型滤波宽度同时变化，两档结果只能反映联合加密的影响。 对 `full512`，直接在细网格上比较得到的均速剖面误差为 1.43%，见[统计表的读法](figures/full512/README.md#统计表的读法)。下表中的 1.45% 用于两档的同位置比较。
 
 | 网格 | $U^+$ | $u_\mathrm{rms}^+$ | $v_\mathrm{rms}^+$ | $w_\mathrm{rms}^+$ | $-\langle u'v'\rangle^+$ | $k^+$ | 总剪应力 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -516,7 +531,7 @@ $L_x/\delta=2\pi$，$L_z/\delta=\pi$。两档均通过数值、统计及两种�
 | 常数 BDF2 | 1.811、1.923、1.967 | 1.806、1.921、1.966 | 1.883、1.966、1.990 |
 | 动态 BDF2 | 1.812、1.924、1.967 | 1.806、1.921、1.966 | 1.883、1.966、1.990 |
 
-两种闭合的 CN 都通过全部三组。BDF2 最粗一组的三个观测阶都低于 1.9，因此五档整体不能宣称通过严格二阶检查。独立复跑 16 到 128 步的四档，四种组合的全部 24 个观测阶取三位小数后为 1.921 到 1.994，`--require-second-order` 通过。重复运行的重叠档位给出相同的观测阶。此结论限于本初值、区间和步长。强非正交开口网格还受投影和物理边界影响，另见[步长敏感性](04_编译与运行.md#相同物理时刻的步长敏感性)。
+两种闭合的 CN 都通过全部三组。BDF2 最粗一组的三个观测阶都低于 1.9，因此五档整体不能宣称通过严格二阶检查。独立复跑 16 到 128 步的四档，四种组合的全部 24 个观测阶取三位小数后为 1.921 到 1.994，`--require-second-order` 通过。重复运行的重叠档位给出相同的观测阶。此结论限于本初值、区间和步长。强非正交开口网格还受投影和物理边界影响，另见[步长敏感性](verification/LES近壁与重启.md#相同物理时刻的步长敏感性)。
 
 #### 近壁速度、压力和壁切的时间误差
 
