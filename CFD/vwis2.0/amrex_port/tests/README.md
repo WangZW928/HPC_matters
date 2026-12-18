@@ -11,6 +11,7 @@
 | 实网格、分块和旧版数值对照 | [legacy_grid](legacy_grid/)、[multiblock](multiblock/)、[legacy_replay](legacy_replay/README.md)、[legacy_snes](legacy_snes/) | `^avwis_(legacy_\|multiblock_\|nasa_bump_)` |
 | CN、BDF2、LES 与模型开关 | [FlowAudits.cmake](../cmake/FlowAudits.cmake)、[时间重启](vwis_time_restart_audit.py) | `^avwis_(vwis_time_\|les_\|native_)` |
 | 两类通道、统计与频谱 | [Channel.cmake](../cmake/Channel.cmake)、[跨进程数重启](turbulent_channel_mpi.py) | `^avwis_(vwis_)?turbulent_channel_` |
+| 浸入边界、静止及振荡圆柱、可选 EB | [ibm](ibm/)、[IBM.cmake](../cmake/IBM.cmake)、[完整轨迹及跨后端比较](../cases/ibm/README.md) | `^avwis_ibm_` |
 
 ## 运行小范围回归
 
@@ -22,6 +23,10 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 ```
 
 静态检查覆盖关键输入和生产代码对测试头的依赖。编译、MPI 通信、数值误差和重启一致性分别由构建与运行测试核验。单张 GPU 上先串行运行 CUDA 测试，避免并发占卡影响算例自身的超时。两个 MPI 进程共用一张卡不能验证跨设备通信。
+
+## 浸入边界回归
+
+`ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_' --output-on-failure --no-tests=error` 运行几何、插值、投影、推进、载荷和圆柱短测。CPU 的 EB 构建另测截断单元。短测为静止 3 步和振荡 16 步。跨后端或完整周期检查按[圆柱说明](../cases/ibm/README.md)运行 [cylinder_audit.py](ibm/cylinder_audit.py)。
 
 ## MAC 通道的分布式验收
 

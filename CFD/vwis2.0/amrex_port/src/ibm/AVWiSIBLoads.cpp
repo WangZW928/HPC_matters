@@ -1,0 +1,407 @@
+#include "AVWiSIBLoads.H"
+
+#include <AMReX_Array4.H>
+#include <AMReX_Geometry.H>
+#include <AMReX_Gpu.H>
+#include <AMReX_GpuContainers.H>
+#include <AMReX_MFIter.H>
+#include <AMReX_MultiFab.H>
+#include <AMReX_ParallelDescriptor.H>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace avwis::ibm {
+namespace {
+
+static_assert(AMREX_SPACEDIM == 3, "IBM loads require a three-dimensional grid");
+
+Vec subtract(Vec const& a, Vec const& b)
+{
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+Vec cross(Vec const& a, Vec const& b)
+{
+    return {a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]};
+}
+
+double dot(Vec const& a, Vec const& b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+bool finite(Vec const& value)
+{
+    return std::all_of(value.begin(), value.end(), [](double x) { return std::isfinite(x); });
+}
+
+struct Stencil {
+    int lower[3];
+    double fraction[3];
+};
+
+struct SampleValue {
+    double pressure;
+    double velocity[3];
+    int fluid;
+};
+
+struct Contribution {
+    Vec normal;
+    Vec arm;
+    double area;
+    double pressure_weight;
+    double shear_weight;
+};
+
+struct BoxSamples {
+    std::vector<Stencil> stencils;
+    std::vector<Contribution> contributions;
+};
+
+using SamplePlan = std::map<int, BoxSamples>;
+
+AMREX_GPU_HOST_DEVICE
+SampleValue sample_fields(Stencil const& stencil,
+                          amrex::Array4<amrex::Real const> const& tags,
+                          amrex::Array4<amrex::Real const> const& velocity,
+                          amrex::Array4<amrex::Real const> const& pressure) noexcept
+{
+    SampleValue sample{};
+    sample.fluid = 1;
+    for (int k = 0; k <= 1; ++k) {
+        double const wz = k == 0 ? 1 - stencil.fraction[2] : stencil.fraction[2];
+        int const z = stencil.lower[2] + k;
+        for (int j = 0; j <= 1; ++j) {
+            double const wy = j == 0 ? 1 - stencil.fraction[1] : stencil.fraction[1];
+            int const y = stencil.lower[1] + j;
+            for (int i = 0; i <= 1; ++i) {
+                double const wx = i == 0 ? 1 - stencil.fraction[0] : stencil.fraction[0];
+                int const x = stencil.lower[0] + i;
+                double const weight = wx * wy * wz;
+                if (weight == 0) {
+                    continue;
+                }
+                auto const tag = tags(x, y, z);
+                if (tag != 0 && tag != 1) {
+                    sample.fluid = 0;
+                    return sample;
+                }
+                sample.pressure += weight * pressure(x, y, z);
+                for (int component = 0; component < 3; ++component) {
+                    sample.velocity[component] += weight * velocity(x, y, z, component);
+                }
+            }
+        }
+    }
+    return sample;
+}
+
+Stencil locate_stencil(amrex::Geometry const& geometry, Vec const& q, amrex::IntVect& owner)
+{
+    auto const& domain = geometry.Domain();
+    Stencil stencil{};
+    for (int axis = 0; axis < 3; ++axis) {
+        auto const count = domain.length(axis);
+        double logical = (q[axis] - geometry.ProbLo(axis)) / geometry.CellSize(axis);
+        if (!std::isfinite(logical)) {
+            throw std::runtime_error("Non-finite IBM load sample");
+        }
+        if (axis == 2) {
+            logical = std::fmod(logical, static_cast<double>(count));
+            if (logical < 0) {
+                logical += count;
+            }
+            if (logical >= count) {
+                logical = 0;
+            }
+        } else if (logical < 0 || logical >= count) {
+            throw std::runtime_error("IBM load sample is outside the XY domain");
+        }
+
+        int const cell = static_cast<int>(logical);
+        owner[axis] = domain.smallEnd(axis) + cell;
+        double const centered = logical - cell - 0.5;
+        stencil.lower[axis] = owner[axis] - (centered < 0);
+        stencil.fraction[axis] = centered < 0 ? centered + 1 : centered;
+        if (axis < 2 && (stencil.lower[axis] < domain.smallEnd(axis)
+                         || (stencil.lower[axis] == domain.bigEnd(axis)
+                             && stencil.fraction[axis] > 0))) {
+            throw std::runtime_error("IBM load stencil uses a cell outside the XY domain");
+        }
+    }
+    // Interpolation indices are left in the owner's halo, including at a Z seam.
+    return stencil;
+}
+
+std::vector<Vec> clip_z(std::vector<Vec> const& polygon, double plane, bool keep_above)
+{
+    std::vector<Vec> result;
+    if (polygon.empty()) {
+        return result;
+    }
+    auto keep = [plane, keep_above](double z) {
+        return keep_above ? z >= plane : z <= plane;
+    };
+    Vec previous = polygon.back();
+    for (Vec const& current : polygon) {
+        if (keep(previous[2]) != keep(current[2])) {
+            double const fraction = (plane - previous[2]) / (current[2] - previous[2]);
+            result.push_back({previous[0] + fraction * (current[0] - previous[0]),
+                              previous[1] + fraction * (current[1] - previous[1]), plane});
+        }
+        if (keep(current[2])) {
+            result.push_back(current);
+        }
+        previous = current;
+    }
+    return result;
+}
+
+void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& search,
+                     Vec const& displacement, Vec const& wall_velocity,
+                     Vec const& moment_center, amrex::MultiFab const& tags,
+                     amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                     double viscosity)
+{
+    if (geometry.Coord() != 0 || !geometry.Domain().ok() || !geometry.isPeriodic(2)
+        || geometry.isPeriodic(0) || geometry.isPeriodic(1)) {
+        throw std::invalid_argument("IBM loads require Cartesian geometry periodic only in Z");
+    }
+    if (!search.closed() || !finite(displacement) || !finite(wall_velocity)
+        || !finite(moment_center) || !std::isfinite(viscosity) || viscosity < 0) {
+        throw std::invalid_argument("IBM loads require a closed surface and valid wall state");
+    }
+    if (tags.nComp() != 1 || pressure.nComp() != 1 || velocity.nComp() != 3
+        || !tags.ixType().cellCentered() || tags.boxArray() != velocity.boxArray()
+        || tags.boxArray() != pressure.boxArray() || tags.DistributionMap() != velocity.DistributionMap()
+        || tags.DistributionMap() != pressure.DistributionMap()) {
+        throw std::invalid_argument("IBM load fields must share a cell-centered layout");
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        if (tags.nGrow(axis) < 1 || velocity.nGrow(axis) < 1 || pressure.nGrow(axis) < 1
+            || !(geometry.CellSize(axis) > 0) || !std::isfinite(geometry.CellSize(axis))) {
+            throw std::invalid_argument("IBM load fields require one halo and positive cell sizes");
+        }
+    }
+}
+
+SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
+                        Vec const& displacement, Vec const& moment_center,
+                        amrex::MultiFab const& tags)
+{
+    std::vector<Vec> points = surface.points;
+    for (Vec& point : points) {
+        for (int axis = 0; axis < 3; ++axis) {
+            point[axis] += displacement[axis];
+        }
+        if (!finite(point) || point[0] < geometry.ProbLo(0) || point[0] > geometry.ProbHi(0)
+            || point[1] < geometry.ProbLo(1) || point[1] > geometry.ProbHi(1)) {
+            throw std::runtime_error("IBM surface is outside the XY domain or non-finite");
+        }
+    }
+
+    auto const z_limits = std::minmax_element(
+        surface.points.begin(), surface.points.end(),
+        [](Vec const& a, Vec const& b) { return a[2] < b[2]; });
+    double const z_lo = geometry.ProbLo(2);
+    double const z_hi = geometry.ProbHi(2);
+    bool const spans_period = (*z_limits.second)[2] - (*z_limits.first)[2] >= z_hi - z_lo;
+    if (spans_period && ((*z_limits.first)[2] + displacement[2] >= z_lo
+                         || (*z_limits.second)[2] + displacement[2] <= z_hi)) {
+        throw std::runtime_error("Spanning IBM load surface must extend beyond both Z boundaries");
+    }
+
+    SamplePlan plan;
+    auto const rank = amrex::ParallelDescriptor::MyProc();
+    auto const& boxes = tags.boxArray();
+    auto const& distribution = tags.DistributionMap();
+    std::vector<std::pair<int, amrex::Box>> owners;
+    for (Triangle const& face : surface.faces) {
+        std::vector<Vec> polygon{points[face[0]], points[face[1]], points[face[2]]};
+        if (spans_period) {
+            polygon = clip_z(clip_z(polygon, z_lo, true), z_hi, false);
+        }
+        if (polygon.size() < 3) {
+            continue;
+        }
+
+        Vec const& origin = surface.points[face[0]];
+        auto const face_cross = cross(subtract(surface.points[face[1]], origin),
+                                      subtract(surface.points[face[2]], origin));
+        double const twice_area = std::sqrt(dot(face_cross, face_cross));
+        if (!(twice_area > 0) || !std::isfinite(twice_area)) {
+            throw std::runtime_error("Invalid IBM load face area");
+        }
+
+        Vec normal;
+        double h = 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            normal[axis] = face_cross[axis] / twice_area;
+            h += std::abs(normal[axis]) * geometry.CellSize(axis);
+        }
+        // The projected cell width bounds the stencil reach toward the local tangent plane.
+        std::array<double, 2> const distance{1.5 * h, 2.5 * h};
+        std::array<double, 2> const pressure_weight{2.5, -1.5};
+        double const norm_squared = distance[0] * distance[0] + distance[1] * distance[1];
+
+        for (std::size_t fan = 1; fan + 1 < polygon.size(); ++fan) {
+            std::array<Vec, 3> const triangle{polygon[0], polygon[fan], polygon[fan + 1]};
+            auto const area_vector = cross(subtract(triangle[1], triangle[0]),
+                                           subtract(triangle[2], triangle[0]));
+            double const area = 0.5 * std::sqrt(dot(area_vector, area_vector));
+            if (area == 0) {
+                continue;
+            }
+
+            // A degree-two rule integrates both affine pressure force and its moment.
+            for (int vertex = 0; vertex < 3; ++vertex) {
+                Vec point;
+                for (int axis = 0; axis < 3; ++axis) {
+                    point[axis] = (4 * triangle[vertex][axis] + triangle[(vertex + 1) % 3][axis]
+                                   + triangle[(vertex + 2) % 3][axis]) / 6;
+                }
+                auto const arm = subtract(point, moment_center);
+                for (int sample = 0; sample < 2; ++sample) {
+                    Vec location;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        location[axis] = point[axis] + distance[sample] * normal[axis];
+                    }
+                    amrex::IntVect owner;
+                    auto const stencil = locate_stencil(geometry, location, owner);
+                    boxes.intersections(amrex::Box(owner, owner), owners);
+                    if (owners.size() != 1) {
+                        throw std::runtime_error("IBM load sample requires one valid owning box");
+                    }
+                    int const box = owners.front().first;
+                    if (distribution[box] == rank) {
+                        auto& requests = plan[box];
+                        requests.stencils.push_back(stencil);
+                        requests.contributions.push_back({normal, arm, sample == 0 ? area / 3 : 0,
+                                                          (area / 3) * pressure_weight[sample],
+                                                          (area / 3) * distance[sample] / norm_squared});
+                    }
+                }
+            }
+        }
+    }
+    return plan;
+}
+
+void accumulate(std::array<double, 13>& sums, Contribution const& contribution,
+                SampleValue const& value, Vec const& wall_velocity, double viscosity)
+{
+    auto const& normal = contribution.normal;
+    Vec const relative = subtract({value.velocity[0], value.velocity[1], value.velocity[2]},
+                                  wall_velocity);
+    double const normal_velocity = dot(relative, normal);
+    Vec pressure_force;
+    Vec viscous_force;
+    for (int axis = 0; axis < 3; ++axis) {
+        pressure_force[axis] = -contribution.pressure_weight * value.pressure * normal[axis];
+        // Fit the wall-relative velocity through zero at the wall, then keep its shear component.
+        double const tangent = relative[axis] - normal_velocity * normal[axis];
+        viscous_force[axis] = viscosity * contribution.shear_weight * tangent;
+    }
+    auto const pressure_moment = cross(contribution.arm, pressure_force);
+    auto const viscous_moment = cross(contribution.arm, viscous_force);
+    for (int axis = 0; axis < 3; ++axis) {
+        sums[axis] += pressure_force[axis];
+        sums[axis + 3] += viscous_force[axis];
+        sums[axis + 6] += pressure_moment[axis];
+        sums[axis + 9] += viscous_moment[axis];
+    }
+    sums[12] += contribution.area;
+}
+
+} // namespace
+
+Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
+                      Vec const& displacement, Vec const& wall_velocity,
+                      Vec const& moment_center, amrex::MultiFab const& tags,
+                      amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                      double viscosity)
+{
+    SamplePlan plan;
+    std::string error;
+    try {
+        validate_inputs(geometry, search, displacement, wall_velocity, moment_center,
+                        tags, velocity, pressure, viscosity);
+        plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags);
+    } catch (std::exception const& failure) {
+        error = failure.what();
+    }
+    int failed = !error.empty();
+    amrex::ParallelDescriptor::ReduceIntMax(failed);
+    if (failed) {
+        throw std::runtime_error(error.empty() ? "IBM load sampling plan failed on another rank" : error);
+    }
+
+    std::array<double, 13> sums{};
+#ifdef AMREX_USE_GPU
+    amrex::Gpu::DeviceVector<Stencil> device_stencils;
+    amrex::Gpu::DeviceVector<SampleValue> device_values;
+    std::vector<SampleValue> host_values;
+#endif
+    for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
+        auto const entry = plan.find(mfi.index());
+        if (entry == plan.end()) {
+            continue;
+        }
+
+        auto const& requests = entry->second;
+        auto const tag_data = tags.const_array(mfi);
+        auto const velocity_data = velocity.const_array(mfi);
+        auto const pressure_data = pressure.const_array(mfi);
+        auto const count = requests.stencils.size();
+#ifdef AMREX_USE_GPU
+        device_stencils.resize(count);
+        device_values.resize(count);
+        host_values.resize(count);
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice, requests.stencils.begin(),
+                         requests.stencils.end(), device_stencils.begin());
+        auto const* stencils = device_stencils.data();
+        auto* values = device_values.data();
+        amrex::ParallelFor(static_cast<amrex::Long>(count),
+                           [=] AMREX_GPU_DEVICE(amrex::Long i) noexcept {
+            values[i] = sample_fields(stencils[i], tag_data, velocity_data, pressure_data);
+        });
+        amrex::Gpu::copy(amrex::Gpu::deviceToHost, device_values.begin(),
+                         device_values.end(), host_values.begin());
+#endif
+        for (std::size_t i = 0; i < count; ++i) {
+#ifdef AMREX_USE_GPU
+            auto const& value = host_values[i];
+#else
+            auto const value = sample_fields(requests.stencils[i], tag_data, velocity_data, pressure_data);
+#endif
+            if (!value.fluid || !std::isfinite(value.pressure)
+                || !finite({value.velocity[0], value.velocity[1], value.velocity[2]})) {
+                failed = 1;
+                continue;
+            }
+            accumulate(sums, requests.contributions[i], value, wall_velocity, viscosity);
+        }
+    }
+    amrex::ParallelDescriptor::ReduceIntMax(failed);
+    if (failed) {
+        throw std::runtime_error("IBM load stencil contains solid, invalid tags or non-finite fields");
+    }
+    amrex::ParallelDescriptor::ReduceRealSum(sums.data(), static_cast<int>(sums.size()));
+    if (!std::all_of(sums.begin(), sums.end(), [](double x) { return std::isfinite(x); })) {
+        throw std::runtime_error("IBM load integration produced a non-finite result");
+    }
+    return {{sums[0], sums[1], sums[2]}, {sums[3], sums[4], sums[5]},
+            {sums[6], sums[7], sums[8]}, {sums[9], sums[10], sums[11]}, sums[12]};
+}
+
+} // namespace avwis::ibm

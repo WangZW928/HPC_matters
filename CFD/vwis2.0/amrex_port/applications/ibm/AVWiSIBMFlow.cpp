@@ -1,0 +1,358 @@
+#include "AVWiSIBAdvance.H"
+#include "AVWiSIBLoads.H"
+#include "AVWiSIBSurface.H"
+
+#include <AMReX.H>
+#include <AMReX_MFIter.H>
+#include <AMReX_MFParallelFor.H>
+#include <AMReX_ParallelDescriptor.H>
+#include <AMReX_ParmParse.H>
+#include <AMReX_PlotFileUtil.H>
+#include <AMReX_Print.H>
+
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace avwis::ibm;
+
+struct Config {
+    std::string surface, output, plot_dir;
+    Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
+    std::array<int,3> n_cell;
+    AdvanceOptions advance;
+    int max_grid_size = 16;
+    int plot_interval = 0;
+    int steps;
+    double dt, reference_area;
+    double motion_period = 1;
+};
+
+template <typename T>
+void read_scalar(amrex::ParmParse const& inputs, char const* name, T& value, bool required = true)
+{
+    if (inputs.countval(name) == 1) {
+        inputs.get(name,value);
+    } else if (required || inputs.contains(name)) {
+        throw std::runtime_error(std::string("IBM input requires one value for ibm.")+name);
+    }
+}
+
+template <typename T>
+std::array<T,3> read_vector(amrex::ParmParse const& inputs, char const* name)
+{
+    if (inputs.countval(name) != 3) {
+        throw std::runtime_error(std::string("IBM input requires three values for ibm.")+name);
+    }
+    std::vector<T> values;
+    inputs.getarr(name,values);
+    return {values[0],values[1],values[2]};
+}
+
+bool positive(double value)
+{
+    return std::isfinite(value) && value > 0;
+}
+
+bool has_motion(Vec const& amplitude)
+{
+    return amplitude[0] != 0 || amplitude[1] != 0 || amplitude[2] != 0;
+}
+
+double angular_frequency(Config const& config)
+{
+    return has_motion(config.motion_amplitude) ? 2*std::acos(-1.0)/config.motion_period : 0;
+}
+
+Config read_config()
+{
+    amrex::ParmParse const inputs("ibm");
+    Config config{};
+    read_scalar(inputs,"surface",config.surface);
+    read_scalar(inputs,"output",config.output);
+    config.prob_lo = read_vector<double>(inputs,"prob_lo");
+    config.prob_hi = read_vector<double>(inputs,"prob_hi");
+    config.moment_center = read_vector<double>(inputs,"moment_center");
+    config.n_cell = read_vector<int>(inputs,"n_cell");
+    if (inputs.contains("motion_amplitude")) {
+        config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
+    }
+    read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
+    read_scalar(inputs,"max_grid_size",config.max_grid_size,false);
+    read_scalar(inputs,"steps",config.steps);
+    read_scalar(inputs,"dt",config.dt);
+    read_scalar(inputs,"reference_area",config.reference_area);
+    bool const plot_requested = inputs.contains("plot_interval") || inputs.contains("plot_dir");
+    if (plot_requested) {
+        read_scalar(inputs,"plot_interval",config.plot_interval);
+        read_scalar(inputs,"plot_dir",config.plot_dir);
+        if (config.plot_interval <= 0 || config.plot_dir.empty()) {
+            throw std::runtime_error("IBM plots require a positive interval and a new plot directory");
+        }
+    }
+    read_scalar(inputs,"inlet_velocity",config.advance.inlet_velocity,false);
+    read_scalar(inputs,"viscosity",config.advance.viscosity,false);
+    read_scalar(inputs,"projection_tolerance",config.advance.projection_tolerance,false);
+    read_scalar(inputs,"projection_max_iterations",config.advance.projection_max_iterations,false);
+    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
+    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
+
+    double const inlet = config.advance.inlet_velocity;
+    double const force_scale = 0.5*config.reference_area*inlet*inlet;
+    if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
+        config.max_grid_size <= 0 || !positive(config.dt) ||
+        !std::isfinite(config.steps*config.dt) || !positive(config.reference_area) ||
+        !positive(force_scale) || !positive(config.motion_period) ||
+        !std::isfinite(config.advance.viscosity) || config.advance.viscosity < 0 ||
+        !positive(config.advance.projection_tolerance) || config.advance.projection_max_iterations <= 0) {
+        throw std::runtime_error("Invalid IBM input for time integration, output, material properties or force normalization");
+    }
+    double const omega = angular_frequency(config);
+    for (int d = 0; d < 3; ++d) {
+        double const amplitude = std::abs(config.motion_amplitude[d]);
+        if (config.n_cell[d] <= 0 || !std::isfinite(config.prob_lo[d]) || !std::isfinite(config.prob_hi[d]) ||
+            !positive(config.prob_hi[d]-config.prob_lo[d]) ||
+            !std::isfinite(config.moment_center[d]-amplitude) ||
+            !std::isfinite(config.moment_center[d]+amplitude) || !std::isfinite(amplitude*omega)) {
+            throw std::runtime_error("Invalid IBM Cartesian bounds, cell counts, center or sinusoidal motion");
+        }
+    }
+    return config;
+}
+
+SurfaceSearch load_surface(Config const& config)
+{
+    std::optional<SurfaceSearch> search;
+    std::string error;
+    try {
+        search.emplace(read_ucd(config.surface));
+        if (!search->closed()) throw std::runtime_error("IBM body surface must be closed");
+        for (auto const& point : search->surface().points) {
+            for (int d = 0; d < 2; ++d) {
+                double const amplitude = std::abs(config.motion_amplitude[d]);
+                if (point[d]-amplitude <= config.prob_lo[d] ||
+                    point[d]+amplitude >= config.prob_hi[d]) {
+                    throw std::runtime_error("IBM body motion reaches a nonperiodic boundary");
+                }
+            }
+        }
+    } catch (std::exception const& failure) {
+        error = failure.what();
+    }
+    int failed = !error.empty();
+    amrex::ParallelDescriptor::ReduceIntMax(failed);
+    if (failed) {
+        if (error.empty()) error = "IBM surface could not be loaded on another rank";
+        throw std::runtime_error(error);
+    }
+    return std::move(*search);
+}
+
+struct Motion {
+    Vec position, displacement, velocity;
+};
+
+Motion motion_at(Config const& config, double time)
+{
+    Motion motion{config.moment_center,{},{}};
+    if (has_motion(config.motion_amplitude)) {
+        double const revolution = std::fmod(time,config.motion_period)/config.motion_period;
+        double const phase = 2*std::acos(-1.0)*revolution;
+        double const speed = angular_frequency(config)*std::cos(phase);
+        for (int d = 0; d < 3; ++d) {
+            motion.displacement[d] = config.motion_amplitude[d]*std::sin(phase);
+            motion.velocity[d] = config.motion_amplitude[d]*speed;
+            motion.position[d] += motion.displacement[d];
+        }
+    }
+    return motion;
+}
+
+class Csv {
+public:
+    explicit Csv(std::string const& path) : m_file(nullptr,std::fclose), m_path(path)
+    {
+        int error = 0;
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            m_file.reset(std::fopen(path.c_str(),"wx"));
+            if (!m_file) error = errno ? errno : EIO;
+        }
+        check_io(error,"create");
+        write("step,time,position_x,position_y,position_z,velocity_x,velocity_y,velocity_z,"
+              "fluid,forced,solid,newly_revealed,newly_covered,fallback_stencils,"
+              "projection_iterations,initial_divergence,divergence,wall_flux_error,inlet_flux,outlet_flux,wetted_area,"
+              "pressure_force_x,pressure_force_y,pressure_force_z,viscous_force_x,viscous_force_y,viscous_force_z,"
+              "pressure_moment_x,pressure_moment_y,pressure_moment_z,viscous_moment_x,viscous_moment_y,viscous_moment_z,"
+              "Cd,Cl\n");
+    }
+
+    void append(int step, double time, Motion const& motion, AdvanceReport const& state,
+                Loads const& loads, double force_scale)
+    {
+        std::string row;
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out << std::setprecision(std::numeric_limits<double>::max_digits10);
+            auto const vector = [&out](Vec const& values) {
+                for (double value : values) out << ',' << value;
+            };
+            out << step << ',' << time;
+            vector(motion.position);
+            vector(motion.velocity);
+            auto const& projection = state.projection;
+            out << ',' << state.fluid << ',' << state.forced << ',' << state.solid
+                << ',' << state.newly_revealed << ',' << state.newly_covered << ',' << state.fallback_stencils
+                << ',' << projection.iterations << ',' << projection.initial_divergence << ',' << projection.divergence
+                << ',' << projection.wall_flux_error << ',' << projection.inlet_flux << ',' << projection.outlet_flux
+                << ',' << loads.area;
+            vector(loads.pressure_force);
+            vector(loads.viscous_force);
+            vector(loads.pressure_moment);
+            vector(loads.viscous_moment);
+            double const drag = loads.pressure_force[0]+loads.viscous_force[0];
+            double const lift = loads.pressure_force[1]+loads.viscous_force[1];
+            out << ',' << drag/force_scale << ',' << lift/force_scale << '\n';
+            row = out.str();
+        }
+        write(row);
+    }
+
+    void close()
+    {
+        int error = 0;
+        if (m_file && std::fclose(m_file.release()) != 0) error = errno ? errno : EIO;
+        check_io(error,"close");
+    }
+
+private:
+    void write(std::string const& row)
+    {
+        int error = 0;
+        if (m_file && (std::fputs(row.c_str(),m_file.get()) < 0 || std::fflush(m_file.get()) != 0)) {
+            error = errno ? errno : EIO;
+        }
+        check_io(error,"write");
+    }
+
+    void check_io(int error, char const* operation) const
+    {
+        amrex::ParallelDescriptor::Bcast(&error,1,amrex::ParallelDescriptor::IOProcessorNumber());
+        if (error != 0) {
+            throw std::runtime_error(std::string("Cannot ")+operation+" IBM CSV "+m_path+": "+std::strerror(error));
+        }
+    }
+
+    std::unique_ptr<std::FILE,decltype(&std::fclose)> m_file;
+    std::string m_path;
+};
+
+void create_plot_directory(std::string const& path)
+{
+    int created = 0;
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::error_code error;
+        created = std::filesystem::create_directory(path,error);
+    }
+    amrex::ParallelDescriptor::Bcast(&created,1,amrex::ParallelDescriptor::IOProcessorNumber());
+    if (!created) throw std::runtime_error("Cannot create new IBM plot directory "+path);
+}
+
+void write_plot(Config const& config, amrex::Geometry const& geometry, Advance const& state,
+                int step, double time, amrex::MultiFab& plot)
+{
+    using namespace amrex;
+    MultiFab::Copy(plot,state.velocity(),0,0,3,0);
+    MultiFab::Copy(plot,state.pressure(),0,3,1,0);
+    MultiFab::Copy(plot,state.tags(),0,4,1,0);
+    auto const h = geometry.CellSizeArray();
+    Real const inverse_volume = 1/(h[0]*h[1]*h[2]);
+    auto const& flux = state.flux();
+    for (MFIter mfi(plot,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const fields = plot.array(mfi);
+        auto const x = flux[0].const_array(mfi);
+        auto const y = flux[1].const_array(mfi);
+        auto const z = flux[2].const_array(mfi);
+        ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
+            fields(i,j,k,5) = ((x(i+1,j,k)-x(i,j,k)) + (y(i,j+1,k)-y(i,j,k)) +
+                               (z(i,j,k+1)-z(i,j,k)))*inverse_volume;
+        });
+    }
+    std::ostringstream filename;
+    filename.imbue(std::locale::classic());
+    filename << config.plot_dir << "/plt" << std::setfill('0') << std::setw(5) << step;
+    WriteSingleLevelPlotfile(filename.str(),plot,{"u","v","w","p","ib_tag","div"},geometry,time,step);
+}
+
+void run()
+{
+    Config const config = read_config();
+    SurfaceSearch const search = load_surface(config);
+    auto const& n = config.n_cell;
+    amrex::Box const domain({0,0,0},{n[0]-1,n[1]-1,n[2]-1});
+    auto const& lo = config.prob_lo;
+    auto const& hi = config.prob_hi;
+    amrex::RealBox const physical(
+        {static_cast<amrex::Real>(lo[0]),static_cast<amrex::Real>(lo[1]),static_cast<amrex::Real>(lo[2])},
+        {static_cast<amrex::Real>(hi[0]),static_cast<amrex::Real>(hi[1]),static_cast<amrex::Real>(hi[2])});
+    amrex::Geometry const geometry(domain,&physical,0,amrex::Array<int,3>{0,0,1}.data());
+    amrex::BoxArray boxes(domain);
+    boxes.maxSize(config.max_grid_size);
+    amrex::DistributionMapping const distribution(boxes);
+    Advance advance(geometry,boxes,distribution,search,config.advance);
+    std::optional<amrex::MultiFab> plot;
+    if (config.plot_interval > 0) {
+        create_plot_directory(config.plot_dir);
+        plot.emplace(boxes,distribution,6,0);
+    }
+    Csv output(config.output);
+
+    double const inlet = config.advance.inlet_velocity;
+    double const force_scale = 0.5*config.reference_area*inlet*inlet;
+    for (int step = 0; ; ++step) {
+        double const time = step*config.dt;
+        auto const motion = motion_at(config,time);
+        auto const state = step == 0
+            ? advance.initialize(config.dt,motion.displacement,motion.velocity)
+            : advance.advance(config.dt,motion.displacement,motion.velocity);
+        auto const loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
+            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity);
+        output.append(step,time,motion,state,loads,force_scale);
+        if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
+            write_plot(config,geometry,advance,step,time,*plot);
+        }
+        if (step == config.steps) break;
+    }
+    output.close();
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    amrex::Initialize(argc,argv);
+    int status = 0;
+    try {
+        run();
+    } catch (std::exception const& error) {
+        amrex::Print() << "IBM flow: " << error.what() << '\n';
+        status = 1;
+    }
+    amrex::Finalize();
+    return status;
+}

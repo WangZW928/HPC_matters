@@ -1,0 +1,41 @@
+#ifndef AVWIS_IB_LOADS_H_
+#define AVWIS_IB_LOADS_H_
+
+#include "AVWiSIBSurface.H"
+
+namespace amrex {
+class Geometry;
+class MultiFab;
+}
+
+namespace avwis::ibm {
+
+struct Loads {
+    Vec pressure_force{};
+    Vec viscous_force{};
+    Vec pressure_moment{};
+    Vec viscous_moment{};
+    double area = 0.0;
+};
+
+/**
+ * Integrate pressure and wall-normal shear on the translated closed surface.
+ * The moment center and surface quadrature remain in world coordinates.
+ * A body whose Z extent is at least one period spans the Z slab and is clipped
+ * at its ends. For a shorter body, only the sample coordinates wrap in Z.
+ * Unit density is assumed. The Cartesian grid is periodic in Z only.
+ *
+ * All ranks call with the same body and geometry. The cell-centered fields share
+ * a valid-box layout, with correctly filled inter-box and periodic halos one cell
+ * deep. The tag values 0 and 1 denote fluid, and 3 denotes solid. A sampling
+ * stencil that uses a solid, invalid, or out-of-domain XY cell fails the call.
+ */
+Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
+                      Vec const& displacement, Vec const& wall_velocity,
+                      Vec const& moment_center, amrex::MultiFab const& tags,
+                      amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                      double viscosity);
+
+} // namespace avwis::ibm
+
+#endif

@@ -1,0 +1,51 @@
+option(AVWIS_BUILD_IBM "Build the Cartesian immersed-boundary flow application and tests" ON)
+if (NOT AVWIS_BUILD_IBM OR AMReX_HIP OR AMReX_SYCL OR NOT AMReX_PRECISION STREQUAL "DOUBLE")
+    return()
+endif()
+
+set(AVWIS_IBM_SOURCES
+    src/ibm/AVWiSIBSurface.cpp
+    src/ibm/AVWiSIBProjection.cpp
+    src/ibm/AVWiSIBInterpolation.cpp
+    src/ibm/AVWiSIBAdvance.cpp
+    src/ibm/AVWiSIBLoads.cpp)
+add_library(avwis_ibm STATIC ${AVWIS_IBM_SOURCES})
+target_include_directories(avwis_ibm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ibm)
+target_link_libraries(avwis_ibm PUBLIC AMReX::amrex)
+target_compile_features(avwis_ibm PUBLIC cxx_std_17)
+avwis_enable_cuda(avwis_ibm DEVICE_LINK ${AVWIS_IBM_SOURCES})
+
+set(ibm_application applications/ibm/AVWiSIBMFlow.cpp)
+add_executable(avwis_ibm_flow ${ibm_application})
+target_link_libraries(avwis_ibm_flow PRIVATE avwis_ibm)
+avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
+
+if (BUILD_TESTING)
+    function(avwis_ibm_test target source)
+        add_executable(${target} ${source})
+        target_link_libraries(${target} PRIVATE avwis_ibm)
+        avwis_enable_cuda(${target} DEVICE_LINK ${source})
+        if (ARGC GREATER 2)
+            add_test(NAME ${target} COMMAND ${ARGN})
+        else()
+            add_test(NAME ${target} COMMAND ${target})
+        endif()
+    endfunction()
+
+    avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
+    avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
+    avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
+    avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
+    avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
+    if (AMReX_EB AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
+        avwis_ibm_test(avwis_ibm_eb_reference tests/ibm/EBReference.cpp
+            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"
+            --eb-reference $<TARGET_FILE:avwis_ibm_eb_reference> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_eb_reference PROPERTIES TIMEOUT 300)
+    endif()
+
+    add_test(NAME avwis_ibm_cylinder
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --quick)
+    set_tests_properties(avwis_ibm_cylinder PROPERTIES TIMEOUT 600)
+endif()

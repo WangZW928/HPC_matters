@@ -1,0 +1,34 @@
+{
+  "case": "immersed_cylinder",
+  "revision_amrex": "9219ba416b7ba2073dd1b12bf19fdce27391f17b",
+  "source": "avwis_ibm_flow / oscillating_cylinder.in / plt00016",
+  "step": 16,
+  "time": 0.08,
+  "k": 1,
+  "z": 0.1875,
+  "coordinates": "cell centers, D=1",
+  "backend": "CPU, 1 rank, double, 48x32x4",
+  "processing": "All 65 trajectory samples including initialization. k=1 slice at step 16 with no resampling. Fluid speed is sqrt(u^2+v^2+w^2) / U_in, U_in=1. Tag 3 is excluded from fluid speed.",
+  "size_px": [
+    1925,
+    1206
+  ],
+  "dpi": [
+    180.00979999999998,
+    180.00979999999998
+  ],
+  "software": {
+    "numpy": "1.21.5",
+    "matplotlib": "3.5.2",
+    "Pillow": "9.2.0",
+    "python": "3.9.13"
+  },
+  "sha256": {
+    "figures/cycle.png": "0c2aa9a8b9ed74adcd5b94ab2744e802bb57778946fea9d1100e8382f1ca412c",
+    "raw/oscillating_cylinder.csv": "d61b949364430f0938156ab4ba3025536617c9b3e9d753430b9edabb18310d9c",
+    "raw/plane.csv": "2da5ad2ccf2ca5d91fc11e235c59f287bd88cc44e48ea41b3b82c682f691b4fd",
+    "raw/static_cylinder.csv": "16a263572138149958cd8a2ffaee79c6158f3a1898ad8fb06311c88d508d3ef4",
+    "plot.py": "880f8a6e8da38473bc6309df57ff136f786f9700bcae44ce4fcfea422bbfd47b",
+    "extract_plane.cpp": "46112b02125b024aeadd39e2a18b222e8cdb6a001290d8b49a03f0451b86220b"
+  }
+}

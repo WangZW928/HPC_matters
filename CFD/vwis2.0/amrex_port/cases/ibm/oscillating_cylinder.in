@@ -1,0 +1,16 @@
+ibm.surface = cylinder.ucd
+ibm.output = oscillating_cylinder.csv
+ibm.prob_lo = -2 -2 0
+ibm.prob_hi = 4 2 0.5
+ibm.n_cell = 48 32 4
+ibm.max_grid_size = 16
+ibm.steps = 64
+ibm.dt = 0.005
+ibm.inlet_velocity = 1
+ibm.viscosity = 0.01
+ibm.projection_tolerance = 1.e-10
+ibm.projection_max_iterations = 1000
+ibm.reference_area = 0.5
+ibm.moment_center = 0 0 0.25
+ibm.motion_amplitude = 0 0.18 0
+ibm.motion_period = 0.32

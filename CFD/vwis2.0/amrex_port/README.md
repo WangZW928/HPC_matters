@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | `avwis_general_flow` | `avwis.*` 参数。一般曲线网格、动量和压力联合推进、CN 与 BDF2、LES | [流动算子](src/flow/)、[几何度量](src/geometry/) |
 | `avwis` | `inputs/*.in`。支持 `solve`、`case_*` 和 `benchmark_*`，用于笛卡尔、正交映射与特定弱剪切算例 | [驱动](applications/cartesian/)、[求解器](src/cartesian/)、[算例](cases/)、[基准](benchmarks/) |
+| `avwis_ibm_flow` | `ibm.*` 参数。闭合三角面、静止或给定平移、单层笛卡尔投影及升阻力 | [驱动](applications/ibm/)、[算法](src/ibm/)、[圆柱输入和运行说明](cases/ibm/README.md) |
 | `avwis_turbulent_channel` | 平板交错网格、三级 RK 与 Fourier 投影。MPI 按壁法向分层，CUDA 每进程一张卡，支持跨节点 | [驱动](applications/channel/mac/)、[计算与通信](src/channel/mac/)、[full512](cases/full512/) |
 | `avwis_vwis_turbulent_channel` | 使用原 VWiS 面模板和原生增量投影的单进程通道 | [原生通道](applications/channel/native/) |
 | `avwis_contracts` | 测试构建提供。接受 `contract_*`，也能处理旧脚本混用的生产模式 | [契约分派](tests/contracts/ContractMain.cpp)、[回归索引](tests/README.md) |
@@ -24,6 +25,7 @@
 | --- | --- | --- |
 | `BUILD_TESTING` | ON | 启用 CTest、`avwis_contracts` 及验证驱动，包括 `avwis_nasa_bump_channel`。普通生产构建可关掉 |
 | `AVWIS_BUILD_CHANNEL` | ON | 在双精度 CPU 或 CUDA 构建中提供两种通道程序。设为 OFF 可省去两套专用驱动和它们的运行测试 |
+| `AVWIS_BUILD_IBM` | ON | 构建双精度 CPU 或 CUDA 浸入边界程序。开启测试且 CPU 依赖支持 EB 时，另有独立的 EB 圆柱对照 |
 | `AVWIS_TEST_CHANNEL_GPUS` | 0 | MPI + CUDA 下取 0 关闭分布式通道测试，取 ≥ 2 的整数指定测试卡数。生产运行由 MPI 进程数决定 |
 | `AVWIS_ENABLE_BOOMERAMG` | OFF | 仅 CPU MPI，可选 HYPRE。单进程的 `normal_ldlt` 依赖另外检测的 Eigen3 |
 | `AVWIS_ENABLE_LEGACY_SNES_COMPARISON`、`AVWIS_ENABLE_LEGACY_GRID_COMPARISON` | OFF | 可选的原 PETSc 对照，需要额外依赖，见[复演说明](tests/legacy_replay/README.md) |
