@@ -8,10 +8,10 @@
 
 | 路径 | 求解器和模型 | 可以检验的量 |
 | --- | --- | --- |
-| [交错网格通道](../amrex_port/applications/channel/mac/AVWiSTurbulentChannel.cpp) | AMReX 单盒 MAC，三级低存储 RK，每级更新 Smagorinsky 应力并投影。CUDA 用 cuFFT 解两个周期方向，再逐波数解壁法向三对角系统。CPU 用直接 DFT 核对小网格 | 独立发展三维湍流，按实际 RK 权重核对每一层的通量和储存项 |
+| [交错网格通道](../amrex_port/applications/channel/mac/AVWiSTurbulentChannel.cpp) | AMReX 分层 MAC，三级低存储 RK，每级更新 Smagorinsky 应力并投影。CUDA 用 cuFFT 解两个周期方向，再逐波数解壁法向三对角系统。CPU 用直接 DFT 核对小网格 | 独立发展三维湍流，按实际 RK 权重核对每一层的通量和储存项 |
 | [原生 VWiS 通道](../amrex_port/applications/channel/native/VWiSTurbulentChannel.cpp) | 在同一物理网格上，把交错速度乘面面积，交给 [`advance_vwis_incremental_flow`](../amrex_port/src/flow/AVWiSGeneralAdvance.cpp)。采用 Newton–GMRES、几何多重网格预条件、CN 或 CN 启动的 BDF2。隐式更新常数或动态闭合 | 独立核验导入、隐式推进、压力时间层、重启、亚格子功和原生动量收支 |
 
-两条路径都使用双精度。两种程序均由 `AVWIS_BUILD_CHANNEL=ON` 构建，可关闭 `BUILD_TESTING`。运行 CTest 需要启用测试。交错网格驱动器默认单进程，也支持同节点双卡协同推进。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](04_编译与运行.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
+两条路径都使用双精度。两种程序均由 `AVWIS_BUILD_CHANNEL=ON` 构建，可关闭 `BUILD_TESTING`。运行 CTest 需要启用测试。交错网格驱动器支持单进程、同节点多卡和跨节点推进。网格与运行设置见 [full512](../amrex_port/cases/full512/)。原生通道使用单进程，可分成多个 AMReX 盒。这里的原生指移植后的 VWiS 模板及时间积分。旧 PETSc 程序的复演见[独立算例](04_编译与运行.md#原程序时间推进对照)。专用通道上的时间阶、吞吐和统计量均只属于该路径。
 
 ### 物理设置
 
@@ -21,7 +21,7 @@ $$
 y_j/\delta=1+\tanh\!\left[s(2j/N_y-1)\right]/\tanh(s),\quad s=1.8.
 $$
 
-[初始化](../amrex_port/applications/channel/mac/AVWiSChannelMomentum.cpp)采用光滑拼接的 Reichardt 均速和离散旋度扰动，随机种子 42。三个方向均参与演化。模型常数 $C_s=0.1$ 对应原生参数 `les_cs2=0.01`。两条路径共用[混合长度上限](../amrex_port/src/common/AVWiSLESClosure.H)。在无滑移壁上只保留分子牵引。DNS 数据仅供事后比较。
+[初始化](../amrex_port/src/channel/mac/AVWiSChannelMomentum.cpp)采用光滑拼接的 Reichardt 均速和离散旋度扰动，随机种子 42。三个方向均参与演化。模型常数 $C_s=0.1$ 对应原生参数 `les_cs2=0.01`。两条路径共用[混合长度上限](../amrex_port/src/common/AVWiSLESClosure.H)。在无滑移壁上只保留分子牵引。DNS 数据仅供事后比较。
 
 参考资料为 [Lee 与 Moser 的通道流数据库](https://turbulence.oden.utexas.edu/channel2015/content/Data_2015_0180.html)和[原文，JFM 774，395–415](https://doi.org/10.1017/jfm.2015.268)。网页的标称 $Re_\tau=180$ 对应文件头的实际值 182.088。DNS 的 $L_x/\delta=8\pi$、$L_z/\delta=3\pi$，网格为 $1024\times192\times512$，$U_b^+=1/0.0637309=15.690976$，$C_f=2/(U_b^+)^2=0.00812326$。小周期域的展向宽度和可容纳的流向长波均有限，应和同域加密、扩大计算域的结果一起判断。
 
@@ -41,7 +41,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 plot_python=${AVWIS_PLOT_PYTHON:-python3}
 cmake --build "$AVWIS_BUILD" -j2 --target avwis_turbulent_channel \
   avwis_vwis_turbulent_channel avwis_turbulent_channel_contract
-ctest --test-dir "$AVWIS_BUILD" -R '^avwis_(vwis_)?turbulent_channel_' \
+ctest --test-dir "$AVWIS_BUILD" -R '^avwis_(vwis_)?turbulent_channel_(contract|audit)$' \
   --no-tests=error --output-on-failure
 for item in mean_prof vel_fluc_prof; do
   f="LM_Channel_0180_${item}.dat"
@@ -54,7 +54,7 @@ done
 
 ### 交错网格运行
 
-全新计算使用本节的 `run_channel_grid`。延续已有轨迹时，跳过对应网格的启动命令，改用[同节点双卡续算](#同节点双卡续算)。需要能谱时，启动前先看[采集方法](#近壁一维能谱)。
+全新计算使用本节的 `run_channel_grid`。延续已有轨迹时，跳过对应网格的启动命令，改用[多卡与跨节点续算](#多卡与跨节点续算)。需要能谱时，启动前先看[采集方法](#近壁一维能谱)。
 
 每隔 $0.05\,\delta/u_{\tau,d}$ 记录原始统计矩。先舍弃 20 个外层时间单位，再采样 40 个。默认每 5 个单位保存一次可恢复的状态。本次 `full512` 为[提取能谱](#近壁一维能谱)每 1 个单位保存一次，采样间隔不变。`steps` 和 `spinup` 为从起点数的绝对步数。
 
@@ -82,7 +82,7 @@ run_channel_grid full384 384 64 192 25.132741228718345 9.42477796076938 0.0005 2
 run_channel_grid full512 512 96 288 25.132741228718345 9.42477796076938 0.0003125 3200
 ~~~
 
-[通道检查点](../amrex_port/applications/channel/mac/AVWiSChannelCheckpoint.cpp)携带速度、采样位置和未完成窗口的 RK 通量和。用 `restart=上一段/flow.chk` 指向输入，`steps` 改为新的终点，提供新报告、检查点和采样文件路径。分段复核时，按时间顺序重复 `--segment 报告 采样文件`。不要在拼接时重复计算端点。
+[通道检查点](../amrex_port/src/channel/mac/AVWiSChannelCheckpoint.cpp)携带速度、采样位置和未完成窗口的 RK 通量和。用 `restart=上一段/flow.chk` 指向输入，`steps` 改为新的终点，提供新报告、检查点和采样文件路径。分段复核时，按时间顺序重复 `--segment 报告 采样文件`。不要在拼接时重复计算端点。
 
 同域比较使用[加密审计](../amrex_port/tests/turbulent_channel_dns_refinement.py)。它在粗网格和细网格都覆盖的物理位置上比较两组误差。网格加密也改变 LES 滤波宽度，有限时段的误差比不能直接解释为空间阶。
 
@@ -117,35 +117,45 @@ python3 -B "$src/tests/turbulent_channel_dns_refinement.py" \
   --output "$work/near-wall"
 ~~~
 
-### 同节点双卡续算
+### 多卡与跨节点续算
 
-`avwis_turbulent_channel` 默认使用一个进程。双卡运行需要同一节点上两个 MPI 进程各绑定一张不同的 CUDA 设备。程序检查主机名和设备 UUID，在日志中列出各自的 $y$ 区间。若只启动两个进程，缺少 `channel_gpus=2`，程序会在写输出前退出。
+[交错网格驱动](../amrex_port/applications/channel/mac/AVWiSTurbulentChannel.cpp)从 MPI 进程数得到并行度。设 P 为进程数，要求 $1 \le P \le N_y$。每个进程至少有一层，每层保留完整周期平面。每个方向至少 4 个单元，当前 FFT 索引要求 $N_x N_y N_z \le 2^{31}-1$。CUDA 运行时每进程使用一张独立 GPU，可跨节点。`channel_gpus=P` 是可选的一致性检查。CPU MPI 省略该参数。
 
-在已分配两张卡的计算节点上，用同一套 FP64、三维、MPI 与 CUDA 均开启的 AMReX 构建。`AMReX_DIR` 指向该安装的 `lib/cmake/AMReX`。A100 对应 SM 80。双卡测试默认关闭，打开后单独执行，避免在只有一张卡的机器上误跑。
+#### 运行与验收
+
+[full512](../amrex_port/cases/full512/README.md) 包含一组 32 步启动和换卡数续算命令。下面的测试独立于正式算例，假设已按[构建说明](04_编译与运行.md)准备好带测试的 CUDA 构建，并已分配两个各有 4 张 GPU 的节点。Open MPI 通过分配获取主机列表，所有进程使用相同路径。切换到其他 MPI 实现时应替换映射选项。
 
 ~~~bash
-cmake -S "$src" -B "$AVWIS_BUILD" -DAMReX_DIR="$AMReX_DIR" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80 \
-  -DPython3_EXECUTABLE="$(command -v python3)" -DBUILD_TESTING=ON -DAVWIS_TEST_CHANNEL_DUAL_GPU=ON
-cmake --build "$AVWIS_BUILD" --parallel 8 --target \
-  avwis_turbulent_channel avwis_turbulent_channel_contract
-ctest --test-dir "$AVWIS_BUILD" --output-on-failure --no-tests=error \
-  -R '^avwis_turbulent_channel_(contract|audit|dual_gpu)$'
+python3 -B "$src/tests/turbulent_channel_mpi.py" \
+  --exe "$AVWIS_BUILD/avwis_turbulent_channel" --backend CUDA \
+  --ranks 8 --nodes 2 --other-ranks 4 --work "$work/mpi-audit" \
+  --mpi-exec mpirun --mpi-preflag=--bind-to --mpi-preflag=none \
+  --mpi-preflag=--map-by --mpi-preflag=ppr:4:node
 ~~~
 
-[双卡回归](../amrex_port/tests/turbulent_channel_dual_gpu.py)将 $13\times15\times11$ 网格按 7、8 层切分。第 14 步位于第 10 至 16 步的采样窗口中间，重启时必须保留已累积的四步面通量。比较对象包括填充层、未完成窗口的通量和、逐层统计及检查点元数据。绝对与相对容差均取 $2\times10^{-12}$。另测两个进程误绑同一卡、进程数不匹配和采样文件冲突。
+[验收脚本](../amrex_port/tests/turbulent_channel_mpi.py)逐进程核对主机、设备 UUID 和半开区间。检查相邻区间衔接、设备独立及报告中的节点数。用不可整除的层数和薄分层检查布局，用第 14 步的中途状态检验第 10 到 16 步的采样积分。与单进程第 29 步参考解比较速度、填充层、所有面收支、采样和动量平衡，逐值绝对及相对容差均为 $2\times10^{-12}$。`--other-ranks Q` 要求 $2\le Q<P$，额外双向切换 P 和 Q。`--nodes` 约束 P 的实际节点数。
 
-在 A100 上，奇数网格从单卡转双卡、从双卡转单卡以及连续双卡三种结果相对单卡的速度、累计通量和统计样本最大差值都是零。双卡层流离散速度与剪应力的最大误差分别为 $5.68\times10^{-14}$ 和 $8.88\times10^{-16}$。CPU 不启用 MPI 及启用 MPI 的两种构建都通过了单进程通道核对，并能拒绝双卡选项。
+通过 CTest 运行基础验收时，配置 `-DAVWIS_TEST_CHANNEL_GPUS=8`，在相同规模的分配中使用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_turbulent_channel_mpi$' --no-tests=error --output-on-failure`。需要约束节点数或跨布局时使用上面的脚本。
 
-下面从时间 $T=7$ 的 `flow-22400.chk` 续算。用 `AVWIS_RESTART` 指向已核验的原始文件。检查点会恢复网格、模型、步长、预热步数、采样周期和轨迹号。这一段包含全部统计时间，运行结束可直接用单个 `--segment` 审计。要同时提取[近壁能谱](#近壁一维能谱)，先定义函数，再按该节说明将它放到后台运行一次。若只需要时均剖面，定义后直接执行 `run_channel_restart`。两种方式选其一，输出目录必须是新目录。
+| `channel_shared_pinned` | `channel_gpu_aware_mpi` | 相邻层交换 |
+| ---: | ---: | --- |
+| 0 | 0 | 默认经页锁定主机缓冲区传输 |
+| 1 | 0 | 同一节点内用共享页锁定窗口，跨节点边界沿用主机缓冲区 |
+| 0 | 1 | 将设备指针交给支持 CUDA 的 MPI，实际通路由 MPI 运行时决定 |
+
+两开关互斥，仅供多进程 CUDA 使用。共享窗口要求 `MPI_WIN_UNIFIED`、`cudaHostRegister` 和足够的锁页额度。选择该方式后，窗口初始化失败会终止作业。用 `--shared-pinned` 或 `--gpu-aware-mpi` 单独验收对应模式。性能结果见[强弱扩展](05_可移植性与GPU优化分析.md#多卡强弱扩展)。
+
+#### 从已有流场收集统计量
+
+从第 22400 步恢复到原定终点，`AVWIS_RESTART` 要指向已核验的文件，`AVWIS_RANKS` 与当前分配一致。此例从统计起点之前启动，单个输出段覆盖整个采样窗口。命令只定义函数。需要采集[近壁能谱](#近壁一维能谱)时，在下一节调用。
 
 ~~~bash
 run_channel_restart() {
-  local d="$work/full512"
-  test -r "$AVWIS_RESTART"
+  local d="$work/full512" ranks="${AVWIS_RANKS:?}"
+  test -r "${AVWIS_RESTART:?}"
   mkdir "$d"
-  mpirun -np 2 "$AVWIS_BUILD/avwis_turbulent_channel" \
-    channel_gpus=2 channel_gpu_aware_mpi=0 restart="$AVWIS_RESTART" \
+  mpirun -np "$ranks" "$AVWIS_BUILD/avwis_turbulent_channel" \
+    channel_gpus="$ranks" restart="$AVWIS_RESTART" \
     steps=192000 checkpoint_interval=3200 guard_interval=32 print_interval=800 \
     report="$d/run.json" samples="$d/samples.jsonl" checkpoint="$d/flow.chk" \
     amrex.the_arena_init_size=268435456 >"$d/run.log" 2>&1
@@ -155,23 +165,9 @@ run_channel_restart() {
 }
 ~~~
 
-双卡有三种传输配置。两项开关都默认为 0，且不能同时取 1。单卡不设置这两项。
+#### 早期双卡对照
 
-| `channel_shared_pinned` | `channel_gpu_aware_mpi` | 主循环的数据路径 |
-| ---: | ---: | --- |
-| 0 | 0 | 普通页锁定主机缓冲，MPI 传输有效载荷 |
-| 1 | 0 | 两进程通过同一节点的 MPI 共享窗口交换数据，MPI 点对点通信只传序号和字节数 |
-| 0 | 1 | 把 CUDA 设备指针交给 MPI，运行时须支持 CUDA 缓冲区。实际传输路径取决于 MPI 配置 |
-
-双 A100 的[五轮对照](05_可移植性与GPU优化分析.md#同节点双卡性能)使用第二行配置。先确认运行时支持 MPI 共享窗口和 `MPI_WIN_UNIFIED`，两个进程都支持 `cudaHostRegister`，锁页额度充足。显式选择后若注册失败，程序会报错退出。可将两个开关恢复为 0 使用普通缓冲。
-
-~~~bash
-python3 -B "$src/tests/turbulent_channel_dual_gpu.py" \
-  --exe "$AVWIS_BUILD/avwis_turbulent_channel" --work "$work/shared-check" \
-  --mpi-exec mpirun --shared-pinned
-~~~
-
-回归通过后，在 `run_channel_restart` 中 `channel_gpus=2` 后加上 `channel_shared_pinned=1`，保持 `channel_gpu_aware_mpi=0`。日志中应有 `shared pinned host`。若使用 CUDA-aware MPI，将上面的回归选项改为 `--gpu-aware-mpi`，选择独立测试目录，并在运行时按表中第三行设置。两种可选路径都要先验证所用的 MPI 运行环境。
+以下两次实验来自[双卡优化版](05_可移植性与GPU优化分析.md#同节点双卡性能)，用于说明已保存轨迹的来源。当前分布式验证单列在[编译与运行](04_编译与运行.md#多卡通道回归)。
 
 发布前用单卡结果验证了三种传输配置。`full512` 从第 22,400 步恢复后推进 256 步，三组终态检查点均与单卡逐字节一致，数值诊断最大绝对差为 0。另用共享缓冲检查输出冲突。若写入进程发现采样文件已存在，双进程会报错退出，保留原文件，不生成成功报告。异常展开期间跳过需要对端参与的窗口释放，避免写入进程在通知其他进程终止前阻塞。
 

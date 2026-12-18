@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `avwis_general_flow` | `avwis.*` 参数。一般曲线网格、动量和压力联合推进、CN 与 BDF2、LES | [流动算子](src/flow/)、[几何度量](src/geometry/) |
 | `avwis` | `inputs/*.in`。支持 `solve`、`case_*` 和 `benchmark_*`，用于笛卡尔、正交映射与特定弱剪切算例 | [驱动](applications/cartesian/)、[求解器](src/cartesian/)、[算例](cases/)、[基准](benchmarks/) |
-| `avwis_turbulent_channel` | 平面交错网格、三级 RK 和傅里叶投影。CUDA 使用 cuFFT，可用同节点双 GPU | [MAC 通道](applications/channel/mac/) |
+| `avwis_turbulent_channel` | 平板交错网格、三级 RK 与 Fourier 投影。MPI 按壁法向分层，CUDA 每进程一张卡，支持跨节点 | [驱动](applications/channel/mac/)、[计算与通信](src/channel/mac/)、[full512](cases/full512/) |
 | `avwis_vwis_turbulent_channel` | 使用原 VWiS 面模板和原生增量投影的单进程通道 | [原生通道](applications/channel/native/) |
 | `avwis_contracts` | 测试构建提供。接受 `contract_*`，也能处理旧脚本混用的生产模式 | [契约分派](tests/contracts/ContractMain.cpp)、[回归索引](tests/README.md) |
 
@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `BUILD_TESTING` | ON | 启用 CTest、`avwis_contracts` 及验证驱动，包括 `avwis_nasa_bump_channel`。普通生产构建可关掉 |
 | `AVWIS_BUILD_CHANNEL` | ON | 在双精度 CPU 或 CUDA 构建中提供两种通道程序。设为 OFF 可省去两套专用驱动和它们的运行测试 |
-| `AVWIS_TEST_CHANNEL_DUAL_GPU` | OFF | 在启用测试与通道的 MPI + CUDA 构建中登记双卡短测 |
+| `AVWIS_TEST_CHANNEL_GPUS` | 0 | MPI + CUDA 下取 0 关闭分布式通道测试，取 ≥ 2 的整数指定测试卡数。生产运行由 MPI 进程数决定 |
 | `AVWIS_ENABLE_BOOMERAMG` | OFF | 仅 CPU MPI，可选 HYPRE。单进程的 `normal_ldlt` 依赖另外检测的 Eigen3 |
 | `AVWIS_ENABLE_LEGACY_SNES_COMPARISON`、`AVWIS_ENABLE_LEGACY_GRID_COMPARISON` | OFF | 可选的原 PETSc 对照，需要额外依赖，见[复演说明](tests/legacy_replay/README.md) |
 
@@ -120,6 +120,8 @@ python3 -B "$AVWIS_SOURCE"/tests/vwis_time_refinement.py --exe "$AVWIS_BUILD/avw
 ## 双壁湍流通道
 
 `avwis_turbulent_channel` 从独立扰动计算三维湍流。`avwis_vwis_turbulent_channel` 可从已发展的面通量启动原生 CN 和 BDF2。两种路径分别输出壁面剪应力和时间序列。原生平板通道可用 `wall_damping=van_driest` 在已知驱动尺度下对比近壁阻尼，默认 `none`。交错通道的[一维能谱](tests/turbulent_channel_spectrum.py)可从多个同域检查点提取。对照 HDF5 参考谱需要 h5py。网格、重启命令、Lee–Moser 数据下载、统计时长、误差与绘图见[湍流通道与 DNS 验证](../_Docs/06_湍流通道与DNS验证.md)。
+
+[full512 的网格、物理量与采样周期](cases/full512/inputs)可直接传给 MAC 驱动。可用进程数为 1 到壁法向单元数，允许不均分。续算时可以改变卡数和节点数。参阅[检查点和通信选项](../_Docs/06_湍流通道与DNS验证.md#多卡与跨节点续算)及[强弱扩展方法与结果](../_Docs/05_可移植性与GPU优化分析.md#多卡强弱扩展)。
 
 ## Smagorinsky 与动态 LES
 

@@ -45,7 +45,7 @@ class ChannelDiagnostics {
 public:
     explicit ChannelDiagnostics(const Mesh& mesh);
 
-    // With a slab, both ranks call after exchanging velocity and eddy
+    // With a slab, all ranks call after exchanging velocity and eddy
     // halos. Each rank gets the same globally ordered statistics.
     Statistics measure(const amrex::FArrayBox& velocity, const amrex::FArrayBox& eddy,
                        const amrex::FArrayBox* budget, int budget_steps,

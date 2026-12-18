@@ -487,7 +487,7 @@ G0 必须首先证明 identity 映射不会改变当前 Cartesian 数值语义�
 | M2 | `Ucont→Ucat` 用六面最小二乘还是 legacy 三 cofactor 解 | 条件数、常量精确、二阶误差、legacy 回归 | OPEN；受限模式已用六面重构，原网格对照待做 |
 | M3 | legacy case 的 pressure BC/datum 映射 | case 输入、legacy 分支和 pressure history 证据 | OPEN；只支持已冻结通用 BC |
 | M4 | G2 deferred correction 是否可进入生产 | 全残差、收敛半径、非正交扫描、成本 | OPEN；已有受限弱剪切实现，适用范围仍需扫描 |
-| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | 现用自定义矩阵自由 BiCGStab。已验证 AMReX 分布式几何多重网格、CPU MPI BoomerAMG、法向 LDLᵀ 和工作区失效重建。多个 CUDA 进程共享单卡，多卡扩展待测 |
+| M5 | G3 使用 custom `MLLinOp` 还是 PETSc/HYPRE 过渡 | AMReX API 原型、19 点 action、BC/null space、GPU/AMR 前景 | 现用自定义矩阵自由 BiCGStab。已验证 AMReX 分布式几何多重网格、CPU MPI BoomerAMG、法向 LDLᵀ 和工作区失效重建。几何多重网格已在 1、2、4、8 卡上做[逐场对照](04_编译与运行.md#曲线压力的跨节点对照)。规模扩展性需另测 |
 | M6 | 离散黏性采用 component Laplacian 还是完整应力散度 | legacy `RHSSolver` 逐项证据和 MMS | OPEN；本规格基线为 component Laplacian |
 
 ## 验证矩阵与容差

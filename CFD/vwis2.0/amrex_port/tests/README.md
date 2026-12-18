@@ -8,7 +8,7 @@
 | 度量、压力、多重网格、通量与动量 | [curvilinear](curvilinear/)、[CurvilinearTests.cmake](../cmake/CurvilinearTests.cmake) | `^avwis_(p5_metric_\|general_\|compatible_\|vwis_incremental_)` |
 | 实网格、分块和旧版数值对照 | [legacy_grid](legacy_grid/)、[multiblock](multiblock/)、[legacy_replay](legacy_replay/README.md)、[legacy_snes](legacy_snes/) | `^avwis_(legacy_\|multiblock_\|nasa_bump_)` |
 | CN、BDF2、LES 与模型开关 | [FlowAudits.cmake](../cmake/FlowAudits.cmake)、[时间重启](vwis_time_restart_audit.py) | `^avwis_(vwis_time_\|les_\|native_)` |
-| 两类通道、统计与频谱 | [Channel.cmake](../cmake/Channel.cmake)、[双卡短测](turbulent_channel_dual_gpu.py) | `^avwis_(vwis_)?turbulent_channel_` |
+| 两类通道、统计与频谱 | [Channel.cmake](../cmake/Channel.cmake)、[跨进程数重启](turbulent_channel_mpi.py) | `^avwis_(vwis_)?turbulent_channel_` |
 
 ## 运行小范围回归
 
@@ -20,6 +20,19 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 ```
 
 静态检查覆盖关键输入和生产代码对测试头的依赖。编译、MPI 通信、数值误差和重启一致性分别由构建与运行测试核验。单张 GPU 上先串行运行 CUDA 测试，避免并发占卡影响算例自身的超时。两个 MPI 进程共用一张卡不能验证跨设备通信。
+
+## MAC 通道的分布式验收
+
+`avwis_turbulent_channel_mpi` 在 CPU MPI 构建中默认使用 3 个进程。MPI + CUDA 构建用 `-DAVWIS_TEST_CHANNEL_GPUS=P` 注册，P 为至少 2 的整数。只分配一张卡时，在 CTest 中加 `-E '^avwis_turbulent_channel_mpi$'`。下面的独立检查假设已经分配一个节点的 4 张卡，允许 Open MPI 分别启动 3、4 个进程。
+
+~~~bash
+python3 -B "$AVWIS_SOURCE/tests/turbulent_channel_mpi.py" \
+  --exe "$AVWIS_BUILD/avwis_turbulent_channel" --backend CUDA \
+  --ranks 4 --other-ranks 3 --nodes 1 --mpi-exec mpirun \
+  --work "$(mktemp -d "${AVWIS_WORK:?}/mac-audit.XXXXXXXX")"
+~~~
+
+测试检查壁法向分层、设备 UUID、采样窗口、动量收支、完整检查点及错误输入。单卡与多卡两个方向都要通过。`--other-ranks` 另测两种并行布局之间的双向重启。更改通信方式或跨节点部署前，先读[启动与约束](../../_Docs/06_湍流通道与DNS验证.md#多卡与跨节点续算)。计时另用[扩展脚本](../benchmarks/channel_scaling.py)。
 
 ## 旧输入和脚本
 

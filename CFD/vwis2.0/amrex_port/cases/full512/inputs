@@ -1,0 +1,22 @@
+# Full512 MAC channel parameters. Output paths are relative to the working directory.
+nx = 512
+ny = 96
+nz = 288
+lx = 25.132741228718345
+lz = 9.42477796076938
+stretch = 1.8
+retau = 182.088
+cs = 0.1
+dt = 0.0003125
+steps = 192000
+spinup = 64000
+sample_interval = 160
+checkpoint_interval = 3200
+print_interval = 2000
+seed = 42
+perturbation = 1
+guard_interval = 32
+report = run.json
+samples = samples.jsonl
+checkpoint = flow.chk
+amrex.the_arena_init_size = 268435456

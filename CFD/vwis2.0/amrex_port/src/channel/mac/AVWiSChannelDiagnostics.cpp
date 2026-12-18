@@ -71,16 +71,22 @@ void add_cell(CellDiagnosticPartial& p, Velocity u, EddyViscosity nut, MeshView 
 
 #ifdef AMREX_USE_MPI
 template <typename Partial>
-void gather_strips(std::vector<Partial>& host, int strips, int split_y, int plane_count)
+void gather_strips(std::vector<Partial>& host, int strips, const ChannelSlab& slab,
+                   bool include_top_face)
 {
-    // Use planes as the MPI displacement unit so offsets fit in int.
+    // Gather complete planes into global y order. The existing strip
+    // reduction then has the same summation order at every rank count.
     MPI_Datatype plane = MPI_DATATYPE_NULL;
     BL_MPI_REQUIRE(MPI_Type_contiguous(strips*sizeof(Partial),MPI_BYTE,&plane));
     BL_MPI_REQUIRE(MPI_Type_commit(&plane));
-    const int counts[] = {split_y,plane_count-split_y};
-    const int offsets[] = {0,split_y};
-    BL_MPI_REQUIRE(MPI_Allgatherv(MPI_IN_PLACE,0,plane,host.data(),counts,offsets,plane,
-                                  amrex::ParallelDescriptor::Communicator()));
+    std::vector<int> counts(slab.ranks()), offsets(slab.ranks());
+    for (int rank = 0; rank < slab.ranks(); ++rank) {
+        offsets[rank] = slab.boundary(rank);
+        counts[rank] = slab.boundary(rank+1)-offsets[rank];
+    }
+    counts.back() += include_top_face ? 1 : 0;
+    BL_MPI_REQUIRE(MPI_Allgatherv(MPI_IN_PLACE,0,plane,host.data(),counts.data(),
+                                  offsets.data(),plane,amrex::ParallelDescriptor::Communicator()));
     BL_MPI_REQUIRE(MPI_Type_free(&plane));
 }
 #endif
@@ -107,9 +113,8 @@ void write_face(std::ostream& out, const std::array<std::vector<Real>,3>& face)
 
 ChannelDiagnostics::ChannelDiagnostics(const Mesh& mesh)
     : strips_(std::min(128,mesh.cells.length(x)*mesh.cells.length(z))),
-      cell_device_(std::size_t(strips_)*mesh.cells.length(y)),
-      face_device_(std::size_t(strips_)*(mesh.cells.length(y)+1)),
-      cell_host_(cell_device_.size()), face_host_(face_device_.size())
+      cell_host_(std::size_t(strips_)*mesh.cells.length(y)),
+      face_host_(std::size_t(strips_)*(mesh.cells.length(y)+1))
 {}
 
 Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
@@ -130,6 +135,8 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
     const int end_face = end_y+(end_y == g.ny ? 1 : 0);
     const bool have_budget = budget != nullptr && budget_steps > 0;
     const auto integrated = have_budget ? budget->const_array() : EddyViscosity{};
+    cell_device_.resize(std::size_t(end_y-begin_y)*strips);
+    face_device_.resize(std::size_t(end_face-begin_y)*strips);
     auto* cells = cell_device_.data();
     auto* faces = face_device_.data();
 
@@ -141,7 +148,7 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
             const int k = q/g.nx;
             add_cell(local,u,nut,g,i,j,k,dt);
         }
-        cells[std::size_t(j)*strips+strip] = local;
+        cells[std::size_t(j-begin_y)*strips+strip] = local;
     });
 
     const amrex::Box face_strips({0,begin_y,0},{strips-1,end_face-1,0});
@@ -172,20 +179,19 @@ Statistics ChannelDiagnostics::measure(const amrex::FArrayBox& velocity,
                 }
             }
         }
-        faces[std::size_t(j)*strips+strip] = local;
+        faces[std::size_t(j-begin_y)*strips+strip] = local;
     });
 
     const std::size_t start = std::size_t(begin_y)*strips;
-    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,cell_device_.begin()+start,
-                          cell_device_.begin()+std::size_t(end_y)*strips,cell_host_.begin()+start);
-    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,face_device_.begin()+start,
-                          face_device_.begin()+std::size_t(end_face)*strips,face_host_.begin()+start);
+    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,cell_device_.begin(),
+                          cell_device_.end(),cell_host_.begin()+start);
+    amrex::Gpu::copyAsync(amrex::Gpu::deviceToHost,face_device_.begin(),
+                          face_device_.end(),face_host_.begin()+start);
     amrex::Gpu::streamSynchronize();
 #ifdef AMREX_USE_MPI
     if (split) {
-        const int split_y = slab->lower() ? end_y : begin_y;
-        gather_strips(cell_host_,strips,split_y,g.ny);
-        gather_strips(face_host_,strips,split_y,g.ny+1);
+        gather_strips(cell_host_,strips,*slab,false);
+        gather_strips(face_host_,strips,*slab,true);
     }
 #endif
 

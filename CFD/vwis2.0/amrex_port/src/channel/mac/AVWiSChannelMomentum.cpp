@@ -10,7 +10,6 @@
 #include <cmath>
 #include <random>
 #include <stdexcept>
-#include <utility>
 
 namespace avwis::channel {
 
@@ -229,8 +228,8 @@ void accumulate_flux(amrex::Array4<Real> budget, int i, int j, int k,
 
 amrex::Box slab_cells(amrex::Box box, const ChannelSlab& slab)
 {
-    box.setSmall(1,slab.begin());
-    box.setBig(1,slab.end()-1);
+    box.setSmall(y,slab.begin());
+    box.setBig(y,slab.end()-1);
     return box;
 }
 
@@ -261,11 +260,12 @@ void fill_slab_local_boundary(amrex::FArrayBox& velocity, const Mesh& mesh, cons
 {
     // Keep the physical wall ghost on its owning rank and leave the internal
     // halo to be overwritten by the exchange.
-    auto region = mesh.velocity_box;
-    if (slab.lower()) {
-        region.setBig(1,slab.end()-1);
-    } else {
-        region.setSmall(1,slab.begin());
+    auto region = velocity.box();
+    if (!slab.lower()) {
+        region.setSmall(y,slab.begin());
+    }
+    if (!slab.upper()) {
+        region.setBig(y,slab.end()-1);
     }
     fill_boundary_region(velocity,mesh,region);
 }
@@ -280,9 +280,7 @@ void fill_velocity_boundary(amrex::FArrayBox& velocity, const Mesh& mesh)
 void fill_slab_boundary(amrex::FArrayBox& velocity, const Mesh& mesh, ChannelSlab& slab)
 {
     fill_slab_local_boundary(velocity,mesh,slab);
-    const int send_y = slab.lower() ? slab.end()-1 : slab.begin();
-    const int receive_y = slab.lower() ? slab.end() : slab.begin()-1;
-    slab.exchange_plane(velocity,send_y,receive_y,x,3);
+    slab.exchange_halos(velocity,x,3);
 }
 
 void initialize_laminar_profile(std::vector<Real>& u, const Mesh& mesh)
@@ -295,7 +293,10 @@ void initialize_laminar_profile(std::vector<Real>& u, const Mesh& mesh)
     }
 }
 
-void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Options& options)
+namespace {
+
+void initialize_velocity_region(amrex::FArrayBox& velocity, const Mesh& mesh,
+                                const Options& options, const amrex::Box& cells)
 {
     const auto g = mesh.view();
     const auto u = velocity.array();
@@ -304,11 +305,14 @@ void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Opt
     if (options.laminar) {
         std::vector<Real> profile;
         initialize_laminar_profile(profile,mesh);
-        amrex::Gpu::DeviceVector<Real> initial(profile.size());
-        amrex::Gpu::copy(amrex::Gpu::hostToDevice,profile.begin(),profile.end(),initial.begin());
+        const int begin = cells.smallEnd(y);
+        const int rows = cells.length(y);
+        amrex::Gpu::DeviceVector<Real> initial(rows);
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice,profile.begin()+begin,
+                         profile.begin()+begin+rows,initial.begin());
         const Real* initial_u = initial.data();
-        amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            u(i,j,k,x) = initial_u[j];
+        amrex::ParallelFor(cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            u(i,j,k,x) = initial_u[j-begin];
             u(i,j,k,y) = 0.0;
             u(i,j,k,z) = 0.0;
         });
@@ -320,7 +324,7 @@ void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Opt
                          device_modes.begin());
         const auto* modes = device_modes.data();
         const int count = static_cast<int>(host_modes.size());
-        amrex::ParallelFor(mesh.cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        amrex::ParallelFor(cells,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const Real center = g.yc[j];
             const Real distance = center < 1.0 ? center : height-center;
             Real ux = wall_law(distance,retau);
@@ -351,7 +355,21 @@ void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Opt
         });
         amrex::Gpu::streamSynchronize();
     }
+}
+
+} // namespace
+
+void initialize_velocity(amrex::FArrayBox& velocity, const Mesh& mesh, const Options& options)
+{
+    initialize_velocity_region(velocity,mesh,options,mesh.cells);
     fill_velocity_boundary(velocity,mesh);
+}
+
+void initialize_slab_velocity(ChannelSlab& slab, const Mesh& mesh, const Options& options)
+{
+    auto& velocity = slab.velocity();
+    initialize_velocity_region(velocity,mesh,options,slab_cells(mesh.cells,slab));
+    fill_slab_boundary(velocity,mesh,slab);
 }
 
 namespace {
@@ -455,9 +473,7 @@ void compute_slab_eddy(amrex::FArrayBox& eddy, const amrex::FArrayBox& velocity,
                        const Mesh& mesh, ChannelSlab& slab)
 {
     compute_eddy_region(eddy,velocity,mesh,slab_cells(mesh.sgs_box,slab));
-    const int send_y = slab.lower() ? slab.end()-1 : slab.begin();
-    const int receive_y = slab.lower() ? slab.end() : slab.begin()-1;
-    slab.exchange_plane(eddy,send_y,receive_y,0,1);
+    slab.exchange_halos(eddy,0,1);
 }
 
 void channel_residual(amrex::FArrayBox& residual, amrex::FArrayBox* face_budget,
@@ -480,30 +496,32 @@ void advance_channel_step(amrex::FArrayBox& velocity, amrex::FArrayBox& residual
     }
 }
 
-void advance_channel_slab_step(amrex::FArrayBox& velocity, amrex::FArrayBox& next_velocity,
-                               amrex::FArrayBox& residual, amrex::FArrayBox& eddy,
-                               amrex::FArrayBox* face_budget,
-                               ChannelProjection& pressure, const Mesh& mesh,
-                               Real dt, ChannelSlab& slab)
+void advance_channel_slab_step(ChannelSlab& slab, ChannelProjection& pressure,
+                               const Mesh& mesh, Real dt, bool collect_budget)
 {
+    auto& residual = slab.residual_[slab.rank()];
+    auto& eddy = slab.eddy();
+    auto* face_budget = collect_budget ? slab.budget() : nullptr;
+    if (!slab.split()) {
+        advance_channel_step(slab.velocity(),residual,eddy,face_budget,pressure,mesh,dt);
+        return;
+    }
+
     const auto cells = slab_cells(mesh.cells,slab);
     for (int stage = 0; stage < 3; ++stage) {
+        auto& velocity = slab.velocity();
         compute_slab_eddy(eddy,velocity,mesh,slab);
-        // The stencil reads only the old field. Reuse its storage as the
-        // destination after this stage, without copying either FAB.
+        // The stencil reads only the old field. Rotate the MultiFab index
+        // after launching the update without copying either velocity.
+        auto& next = slab.velocity_[1-slab.active_][slab.rank()];
         channel_residual_region<true>(residual,face_budget,velocity,eddy,mesh,cells,
                                       rk_carry[stage],rk_flux_weight[stage],
-                                      next_velocity.array(),dt*rk_update[stage]);
-        std::swap(velocity,next_velocity);
-        fill_slab_local_boundary(velocity,mesh,slab);
-        // The upper slab owns the shared y face. Its tentative value is needed
-        // by divergence on the last lower-slab cell before projection.
-        if (slab.lower()) {
-            slab.exchange_plane(velocity,std::nullopt,slab.end(),y,1);
-        } else {
-            slab.exchange_plane(velocity,slab.begin(),std::nullopt,y,1);
-        }
-        pressure.project(velocity,mesh);
+                                      next.array(),dt*rk_update[stage]);
+        slab.active_ = 1-slab.active_;
+        fill_slab_local_boundary(next,mesh,slab);
+        // Divergence needs the tentative y face from the upper neighbor.
+        slab.exchange_halos(next,y,1,true);
+        pressure.project(next,mesh);
     }
 }
 
