@@ -78,6 +78,9 @@ avwis_add_python_test(avwis_m2_face_authority face_authority_audit.py
     --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_face_authority.in
     --work ${CMAKE_CURRENT_BINARY_DIR}/m2_face_authority)
 set_tests_properties(avwis_m2_face_authority PROPERTIES TIMEOUT 360)
+avwis_add_python_test(avwis_c3_hydrostatic c3_hydrostatic.py
+    --exe $<TARGET_FILE:avwis_contracts> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/c3_temporal.in)
+set_tests_properties(avwis_c3_hydrostatic PROPERTIES TIMEOUT 420)
 avwis_add_python_test(avwis_c3_temporal_comparator_contract test_c3_temporal_audit.py)
 avwis_add_python_test(avwis_c3_temporal_audit c3_temporal_audit.py
     --exe $<TARGET_FILE:avwis_contracts> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/c3_temporal.in
