@@ -10,6 +10,26 @@
 #include <sstream>
 #include <stdexcept>
 
+// Pressure has a free constant. Small CPU regression problems opt into a
+// canonical cell order so the roundoff in that constant cannot depend on
+// rank ownership, tiling or the BoxArray. Keep the scalar reduction for
+// production and GPU runs. Only the regression path replicates the field.
+static amrex::Real datum_sum(amrex::MultiFab const& mf)
+{
+#ifndef AMREX_USE_GPU
+    if (amrex::system::regtest_reduction) {
+        amrex::FArrayBox values(mf.boxArray().minimalBox(),1);
+        mf.copyTo(values);
+        long double sum = 0;
+        for (amrex::Long i = 0; i < values.size(); ++i) sum += values.dataPtr()[i];
+        return static_cast<amrex::Real>(sum);
+    }
+#endif
+    amrex::Real sum = mf.sum(0,true);
+    amrex::ParallelDescriptor::ReduceRealSum(sum);
+    return sum;
+}
+
 void compute_metric_face_gradient_flux(amrex::MultiFab const& scalar, int direction,
     MetricData const& metric, std::uint64_t epoch, MappingOperatorConfig const& config,
     amrex::MultiFab& face_flux, MetricFluxPart part)
@@ -175,8 +195,7 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     amrex::MultiFab::Divide(physical_rhs, volume, 0, 0, 1, 0);
     amrex::Real physical_scale = physical_rhs.norm0(0, 0, true);
     amrex::ParallelDescriptor::ReduceRealMax(physical_scale);
-    amrex::Real volume_sum = volume.sum(0, true);
-    amrex::ParallelDescriptor::ReduceRealSum(volume_sum);
+    amrex::Real const volume_sum = datum_sum(volume);
     DeferredProjectionResult result;
     if (physical_scale == 0.0) return result;
     // Startup replay uses the original RHS and tighter tolerances.
@@ -219,8 +238,7 @@ DeferredProjectionResult solve_deferred_metric_poisson(
         result.inner_iterations += mlmg.getNumIters();
         amrex::MultiFab::Copy(volume_weighted_phi, phi, 0, 0, 1, 0);
         amrex::MultiFab::Multiply(volume_weighted_phi, volume, 0, 0, 1, 0);
-        amrex::Real weighted_phi_sum = volume_weighted_phi.sum(0, true);
-        amrex::ParallelDescriptor::ReduceRealSum(weighted_phi_sum);
+        amrex::Real const weighted_phi_sum = datum_sum(volume_weighted_phi);
         phi.plus(-weighted_phi_sum / volume_sum, 0, 1, 0);
         phi.FillBoundary(geometry.periodicity());
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {

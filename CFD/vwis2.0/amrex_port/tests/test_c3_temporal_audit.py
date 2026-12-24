@@ -37,6 +37,16 @@ class AuditContract(unittest.TestCase):
         self.assertEqual(evidence['P']['gate'], 'BLOCKED')
         self.assertAlmostEqual(evidence['P']['ratio'], 0.5)
 
+    def test_correction_time_layers_do_not_replace_cumulative_pressure(self):
+        runs = [snapshot(level) for level in range(3)]
+        for run in runs:
+            dt = run['dt']
+            run['fields']['Phi'] = [5 + (-1)**i*(1+dt) for i in range(8)]
+        result = temporal_evidence(runs)
+        self.assertAlmostEqual(result['last_phi']['observed_order'], 1)
+        self.assertIsNone(result['integrated_correction']['observed_order'])
+        self.assertEqual(result['P']['gate'], 'BLOCKED')
+
     def test_corrupt_or_missing_step_evidence(self):
         for key, changed in [('time', 0.015), ('ranks', 2), ('step', 15),
                              ('projections', []), ('history_error', 1e-8)]:

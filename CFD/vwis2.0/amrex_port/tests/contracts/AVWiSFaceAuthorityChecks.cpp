@@ -1,6 +1,7 @@
 #include "AVWiSContractTestAccess.H"
 #include "RunMode.H"
 #include <AMReX_Arena.H>
+#include <AMReX_ParmParse.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MFParallelFor.H>
@@ -85,6 +86,41 @@ void AVWiSContractTestAccess::run_face_authority_contract(
     auto const initial_projection=m_solver.project_mapped(1.0);
     check(initial_projection.max_divergence_before>1e-3 && initial_projection.max_divergence_after<=1e-10 &&
         initial_projection.full_relative_residual<=1e-11,"initial projection gate");
+    // Diagnostic only: keep the independent projection above, then rerun the
+    // advance from the very same CPU faces to isolate startup roundoff.
+    std::string replay;
+    amrex::ParmParse(avwis_input_namespace()).query("replay_initial_faces",replay);
+    if (!replay.empty()) {
+        std::ifstream input(replay);
+        amrex::Array<amrex::MultiFab const*,3> view{};
+        for (int d=0; d<3; ++d) {
+            auto& f=m_ucont[d];
+            auto const box=amrex::convert(domain,f.ixType());
+            amrex::FArrayBox host(box,1,amrex::The_Pinned_Arena());
+            for (amrex::Long i=0; i<host.size(); ++i) {
+                auto& value=host.dataPtr()[i];
+                check(bool(input >> value) && std::isfinite(value),"invalid initial face replay");
+            }
+            amrex::FArrayBox device(box,1);
+            amrex::Gpu::htod_memcpy(device.dataPtr(),host.dataPtr(),host.size()*sizeof(amrex::Real));
+            auto const source=device.const_array();
+            for (amrex::MFIter it(f); it.isValid(); ++it) {
+                auto const target=f.array(it);
+                amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                    target(i,j,k)=source(i,j,k);
+                });
+            }
+            amrex::Gpu::streamSynchronize();
+            f.OverrideSync(m_geom.periodicity());
+            f.FillBoundary(m_geom.periodicity());
+            view[d]=&f;
+        }
+        input >> std::ws;
+        check(input.eof(),"extra initial face data");
+        sync_metric_ucat_from_ucont(view,metric,epoch,cfg,m_ucat);
+        mark_valid_modified();
+        fill_ghost_cells();
+    }
     for (auto* u:{&m_ucat_old,&m_ucat_older}) amrex::MultiFab::Copy(*u,m_ucat,0,0,3,m_nghost);
     for (int d=0;d<3;++d) for (auto* u:{&m_ucont_old[d],&m_ucont_older[d]})
         amrex::MultiFab::Copy(*u,m_ucont[d],0,0,1,m_nghost);
@@ -113,6 +149,7 @@ void AVWiSContractTestAccess::run_face_authority_contract(
            <<"\"backend\":\"CPU\","
 #endif
            <<"\"ranks\":"<<amrex::ParallelDescriptor::NProcs()<<",\"boxes\":"<<m_ba.size()<<",\"active_ranks\":"<<active
+           <<",\"replayed_faces\":"<<(replay.empty()?"false":"true")
            <<",\"n_cell\":["<<domain.length(0)<<','<<domain.length(1)<<','<<domain.length(2)<<']'
            <<",\"spacing\":["<<h[0]<<','<<h[1]<<','<<h[2]<<"],\"dt\":"<<dt<<",\"nu\":"<<nu<<",\"steps\":"<<steps
            <<",\"epsilon\":"<<cfg.shear_epsilon<<",\"scale\":["<<cfg.analytic_parameters.scale[0]<<','<<cfg.analytic_parameters.scale[1]<<','<<cfg.analytic_parameters.scale[2]

@@ -274,3 +274,13 @@ if (NOT AMReX_MPI AND NOT AMReX_CUDA)
         --work ${CMAKE_CURRENT_BINARY_DIR}/compatible_restart_audit --local-conservation)
     set_tests_properties(avwis_compatible_restart_audit PROPERTIES TIMEOUT 300)
 endif()
+
+avwis_add_test_executable(avwis_temporal_mms
+    SOURCES tests/curvilinear/TemporalMMS.cpp
+    LIBRARIES avwis_general_advance avwis_metric)
+add_test(NAME avwis_temporal_mms COMMAND avwis_temporal_mms)
+set_tests_properties(avwis_temporal_mms PROPERTIES TIMEOUT 300)
+if (AMReX_MPI AND NOT AMReX_CUDA)
+    avwis_add_mpi_test(avwis_temporal_mms_mpi avwis_temporal_mms 2)
+    set_tests_properties(avwis_temporal_mms_mpi PROPERTIES TIMEOUT 300)
+endif()

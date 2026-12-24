@@ -124,6 +124,18 @@ if (AMReX_MPI)
         --reference ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal/audit.json --observe-peer)
     set_tests_properties(avwis_c3_temporal_mpi_audit PROPERTIES
                          TIMEOUT 600 PROCESSORS 4 DEPENDS avwis_c3_temporal_audit)
+    if (NOT AMReX_CUDA)
+        # The layout16 peer above owns just one box. Also exercise four active
+        # ranks with the original 8-cell partition and strict field comparisons.
+        avwis_add_python_test(avwis_c3_temporal_four_active c3_temporal_audit.py
+            --exe $<TARGET_FILE:avwis_contracts> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/c3_temporal.in
+            --work ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal_four_active --backend CPU
+            --mpi-exec ${MPIEXEC_EXECUTABLE} --ranks 4 --max-grid 8
+            --mpi-numproc-flag=${MPIEXEC_NUMPROC_FLAG} ${AVWIS_C7_MPI_FLAGS}
+            --reference ${CMAKE_CURRENT_BINARY_DIR}/c3_temporal/audit.json --require-active-ranks)
+        set_tests_properties(avwis_c3_temporal_four_active PROPERTIES
+                             TIMEOUT 600 PROCESSORS 4 DEPENDS avwis_c3_temporal_audit)
+    endif()
 endif()
 function(add_avwis_rejection_test test_name input_file expected_text)
     set(executable avwis)

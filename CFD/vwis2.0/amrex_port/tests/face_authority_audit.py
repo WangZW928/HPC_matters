@@ -205,7 +205,11 @@ def main():
     parser.add_argument('--final-time', type=float, default=.002)
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--require-decision', '--strict', action='store_true')
+    parser.add_argument('--replay-initial-faces', action='store_true',
+                        help='Also compare advances from shared projected CPU fluxes')
     args = parser.parse_args()
+    if args.replay_initial_faces and not args.cpu:
+        parser.error('replay requires --cpu')
     require(1 <= args.steps <= 1024 and args.final_time > 0 and math.isfinite(args.final_time) and
             args.timeout > 0 and math.isfinite(args.timeout), 'step/time/timeout range')
     Path(args.work).mkdir(parents=True, exist_ok=True)
@@ -245,6 +249,27 @@ def main():
             evidence['backends'][name] = {'status': 'DIAGNOSTICS_COMPLETE', 'fields': comparisons,
                 'full_field_gate': 'PASS' if all(x['gate'] == 'PASS' for x in comparisons.values()) else 'BLOCKED',
                 'blocked_fields': [k for k, x in comparisons.items() if x['gate'] != 'PASS']}
+            if args.replay_initial_faces:
+                # Keep strict comparisons of independently generated fields above.
+                # No replay result contributes to the original decision.
+                fixture = work/'initial_faces.txt'
+                fixture.write_text(''.join(f'{x:.17g}\n' for d in range(3)
+                                           for x in base['fields'][f'initial_Ucont_{d}']))
+                replay = launch(peer_exe, args.input, work, name+'-replay', 4*args.steps,
+                                args.final_time/(4*args.steps), ranks, grid,
+                                extra=[f'avwis.replay_initial_faces={fixture}'],
+                                mpi_exec=args.mpi_exec, timeout=args.timeout)
+                require(replay['ranks'] == ranks and replay['backend'] == peer_backend
+                        and replay['replayed_faces'], 'incorrect replay provenance')
+                require(set(replay['fields']) == set(base['fields']), 'replay field coverage')
+                for d in range(3):
+                    field = f'initial_Ucont_{d}'
+                    require(replay['fields'][field] == base['fields'][field], 'replay input changed')
+                report = inspect(replay)
+                diffs = {k: difference(v, replay['fields'][k]) for k, v in base['fields'].items()}
+                evidence['backends'][name]['replay'] = {
+                    'identity_gate': report['identity_gate'], 'fields': diffs,
+                    'blocked_fields': [k for k, x in diffs.items() if x['gate'] != 'PASS']}
         cases = [
             ('non-affine', ['avwis.mapping.stretch=0.1 0 0'], 'requires nonzero affine analytic_shear'),
             ('zero-epsilon', ['avwis.mapping.epsilon=0'], 'requires nonzero affine analytic_shear'),

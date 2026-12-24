@@ -42,6 +42,11 @@ if (BUILD_TESTING)
     target_link_libraries(avwis_turbulent_channel_contract PRIVATE avwis_turbulent_channel_support)
     avwis_enable_cuda(avwis_turbulent_channel_contract DEVICE_LINK ${channel_contract_source})
     add_test(NAME avwis_turbulent_channel_contract COMMAND avwis_turbulent_channel_contract)
+    add_test(NAME avwis_mac_time_audit
+             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/mac_time_audit.py
+                     --exe $<TARGET_FILE:avwis_turbulent_channel>)
+    set_tests_properties(avwis_mac_time_audit PROPERTIES TIMEOUT 150
+        ENVIRONMENT "AMREX_THE_ARENA_INIT_SIZE=134217728")
     add_test(NAME avwis_turbulent_channel_audit
              COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/turbulent_channel_audit.py
                      --exe $<TARGET_FILE:avwis_turbulent_channel>
