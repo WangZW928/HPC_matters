@@ -14,14 +14,22 @@ def require(condition, message):
 
 
 def sample(args, work, n, dt, steps=1):
-    width = max(8, n//2) if steps > 1 else 8
+    width = 8
     path = work / f'balance-{n}-{dt}.json'
     command = [str(args.exe.resolve()), str(args.input.resolve()),
                'avwis.hydrostatic_reference=1', f'avwis.run_steps={steps}',
                'avwis.mapping.scale=1 1 1', 'avwis.mapping.stretch=0 0 0',
                f'avwis.n_cell={width} {width} {n}', f'avwis.dt={dt}', f'avwis.metadata_file={path}']
+    plot = work / 'pressure'
+    if n == 32 and steps == 128:
+        command.append(f'avwis.c3_pressure_plot={plot}')
     code, output, expired = run_logged(command, path.with_suffix('.log'), 90, cwd=work)
     require(code == 0 and not expired, output[-1500:])
+    if n == 32 and steps == 128:
+        header = (plot/'Header').read_text().splitlines()
+        require(header[1:8] == ['5', 'pressure_estimate_phi', 'accumulated_correction',
+                                'physical_x', 'physical_y', 'physical_z', '3'], 'plot schema')
+        require(abs(float(header[8])-steps*dt) < 1e-13, 'plot time')
     data = json.loads(path.read_text())
     plane = width**2
     cells = plane*n

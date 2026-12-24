@@ -1,5 +1,7 @@
 #include "AVWiSContractTestAccess.H"
 #include "RunMode.H"
+#include "AVWiSCaseRunnerAccess.H"
+#include <AMReX_VisMF.H>
 
 #include <AMReX_Arena.H>
 #include <AMReX_Gpu.H>
@@ -122,6 +124,20 @@ void AVWiSContractTestAccess::run_c3_temporal_contract(
             auto const report=m_solver.last_step_projection();
             require(report.max_divergence_before>1e-8 && report.max_divergence_after<=1e-10 &&
                     report.full_relative_residual<=1e-11 && m_step==step+1,"hydrostatic projection");
+        }
+        std::string plot;
+        amrex::ParmParse(avwis_input_namespace()).query("c3_pressure_plot",plot);
+        if (!plot.empty()) {
+            AVWiSCaseRunnerAccess::write_c3_pressure_plot(m_solver,plot);
+            amrex::MultiFab stored;
+            amrex::VisMF::Read(stored,plot+"/Level_0/Cell");
+            require(stored.nComp()==5 && stored.boxArray()==m_ba,"plot layout");
+            amrex::MultiFab diff(m_ba,m_dm,5,0);
+            diff.ParallelCopy(stored,0,0,5);
+            amrex::MultiFab::Subtract(diff,m_phi,0,0,1,0);
+            amrex::MultiFab::Subtract(diff,m_p,0,1,1,0);
+            amrex::MultiFab::Subtract(diff,m_metric_data.cell_center_coordinates_cc(),0,2,3,0);
+            for (int c=0;c<5;++c) require(maximum(diff,c)==0,"plot readback mismatch");
         }
         field(out,"P",m_p,cells,first);
         field(out,"Phi",m_phi,cells,first);

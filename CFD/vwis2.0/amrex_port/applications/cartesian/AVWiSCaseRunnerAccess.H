@@ -11,6 +11,7 @@ class AVWiSSolver;
 /** Internal bridge for case setup/export that must coordinate solver-owned fields. */
 class AVWiSCaseRunnerAccess {
 public:
+    static void write_c3_pressure_plot(AVWiSSolver const& solver, std::string const& path);
     static void run_nonlinear_taylor_green_case_impl(
         AVWiSSolver& solver, amrex::Real dt, amrex::Real final_time,
         amrex::Real viscosity, std::string const& report_path);

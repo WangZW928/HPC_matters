@@ -6,6 +6,7 @@
 #include <AMReX_MFParallelFor.H>
 #include <AMReX_ParallelDescriptor.H>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
@@ -180,6 +181,19 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     op.setBCoeffs(0, coefficient_view);
     op.setLevelBC(0, &boundary_values);
     amrex::MLMG mlmg(op);
+    // Dampen modes along weakly coupled directions before and after
+    // coarse correction on elongated cells of the affine shear grid.
+    if (config.state_contract == "experimental_dual_state" &&
+        config.mapping_type == "analytic_shear" && config.shear_epsilon != 0 &&
+        config.analytic_parameters.stretch == amrex::Array<amrex::Real,3>{0,0,0}) {
+        auto const scale = config.analytic_parameters.scale;
+        auto const lo = std::min({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
+        auto const hi = std::max({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
+        if (hi >= 4*lo) {
+            mlmg.setPreSmooth(8);
+            mlmg.setPostSmooth(8);
+        }
+    }
     mlmg.setMaxIter(1600);
     mlmg.setMaxFmgIter(0);
     mlmg.setVerbose(0);

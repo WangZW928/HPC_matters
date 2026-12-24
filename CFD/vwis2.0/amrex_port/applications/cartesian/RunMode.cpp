@@ -1,4 +1,7 @@
 #include "RunMode.H"
+#include "AVWiSCaseRunnerAccess.H"
+#include <AMReX_PlotFileUtil.H>
+#include <limits>
 
 #include "CartesianBenchmarkCase.H"
 #include "LidDrivenCavityCase.H"
@@ -18,6 +21,28 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+void AVWiSCaseRunnerAccess::write_c3_pressure_plot(
+    AVWiSSolver const& solver, std::string const& path)
+{
+    auto const& cfg = solver.m_mapping_operator;
+    if (cfg.mapping_type != "analytic_shear" || cfg.shear_epsilon == 0 ||
+        cfg.state_contract != "experimental_dual_state" ||
+        cfg.pressure_contract != "accumulated_correction" || solver.m_step == 0 ||
+        solver.m_step > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("c3_pressure_plot requires a completed nonzero shear dual-state step");
+    }
+    // The pressure-free predictor makes Phi the last discrete multiplier.
+    // Preserve P for history. The plot time labels the completed step.
+    amrex::MultiFab fields(solver.m_ba, solver.m_dm, 5, 0);
+    amrex::MultiFab::Copy(fields, solver.m_phi, 0, 0, 1, 0);
+    amrex::MultiFab::Copy(fields, solver.m_p, 0, 1, 1, 0);
+    amrex::MultiFab::Copy(fields, solver.m_metric_data.cell_center_coordinates_cc(), 0, 2, 3, 0);
+    if (!fields.is_finite()) throw std::runtime_error("nonfinite C3 plot field");
+    amrex::WriteSingleLevelPlotfile(path, fields,
+        {"pressure_estimate_phi", "accumulated_correction", "physical_x", "physical_y", "physical_z"},
+        solver.m_geom, solver.m_time, static_cast<int>(solver.m_step));
+}
 
 namespace {
 enum class RunMode {
@@ -71,6 +96,11 @@ void run_solve_loop(AVWiSSolver& solver, RunConfiguration const& config)
 {
     for (int step = 0; step < config.run_steps; ++step) {
         solver.advance_one_step(config.dt, config.viscosity, config.body_force);
+    }
+    std::string plot;
+    amrex::ParmParse(avwis_input_namespace()).query("c3_pressure_plot", plot);
+    if (!plot.empty()) {
+        AVWiSCaseRunnerAccess::write_c3_pressure_plot(solver, plot);
     }
     if (!config.checkpoint_file.empty()) {
         solver.write_checkpoint(config.checkpoint_file);
