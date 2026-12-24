@@ -17,6 +17,8 @@ struct AdvanceOptions {
     double viscosity = 0.01;
     double projection_tolerance = 1.e-10;
     int projection_max_iterations = 1000;
+    // Experimental fixed-wall mode: apply mirror interpolation to increments.
+    bool stationary_increment = false;
 };
 
 struct AdvanceReport {

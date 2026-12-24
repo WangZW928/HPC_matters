@@ -200,6 +200,20 @@ void check_advance()
     check_mask(flow,true);
     check_fields(flow,stopped);
 
+    AdvanceOptions increments;
+    increments.stationary_increment = true;
+    Advance stationary(geometry,cells,mapping,body,increments);
+    must_throw<std::invalid_argument>([&] { stationary.initialize(dt,{},{0,0,0.1}); },
+                                      "Stationary update accepted a moving wall");
+    const auto rest = stationary.initialize(dt);
+    check_fields(stationary,rest);
+    auto saved = snapshot(stationary.velocity());
+    must_throw<std::invalid_argument>([&] { stationary.advance(dt,shifted,{}); },
+                                      "Stationary update accepted a displacement");
+    check_unchanged(saved,stationary.velocity());
+    auto const next = stationary.advance(dt,{},{});
+    check_fields(stationary,next);
+
     AdvanceOptions limits;
     limits.projection_max_iterations = 1;
     Advance limited(geometry,cells,mapping,body,limits);

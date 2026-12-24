@@ -16,6 +16,7 @@
 namespace {
 
 using avwis::ibm::Loads;
+using avwis::ibm::ShearScheme;
 using avwis::ibm::Surface;
 using avwis::ibm::SurfaceSearch;
 using avwis::ibm::Vec;
@@ -50,7 +51,7 @@ Vec moment(Vec const& center, Vec const& force)
             arm[0] * force[1] - arm[1] * force[0]};
 }
 
-Surface prism(std::initializer_list<double> heights)
+Surface prism(std::initializer_list<double> heights, bool symmetric_sides = false)
 {
     Surface surface;
     int ring = 0;
@@ -58,7 +59,7 @@ Surface prism(std::initializer_list<double> heights)
         surface.points.insert(surface.points.end(),
                               {{-0.5, -0.375, z}, {0.5, -0.375, z},
                                {0.5, 0.375, z}, {-0.5, 0.375, z}});
-        if (ring > 0) {
+        if (ring > 0 && !symmetric_sides) {
             int const base = 4 * (ring - 1);
             for (int corner = 0; corner < 4; ++corner) {
                 int const a = base + corner;
@@ -72,6 +73,24 @@ Surface prism(std::initializer_list<double> heights)
     int const cap = 4 * (ring - 1);
     surface.faces.insert(surface.faces.end(),
                          {{0, 2, 1}, {0, 3, 2}, {cap, cap + 1, cap + 2}, {cap, cap + 2, cap + 3}});
+    if (symmetric_sides) {
+        // A centered fan makes each rectangular rule symmetric in both
+        // tangential directions, so odd moment terms cancel in pairs.
+        for (int base = 0; base < cap; base += 4) {
+            for (int corner = 0; corner < 4; ++corner) {
+                int const a = base + corner;
+                int const b = base + (corner + 1) % 4;
+                int const center = static_cast<int>(surface.points.size());
+                Vec position{};
+                for (int d = 0; d < 3; ++d) {
+                    position[d] = (surface.points[a][d] + surface.points[b + 4][d]) / 2;
+                }
+                surface.points.push_back(position);
+                surface.faces.insert(surface.faces.end(), {{a, b, center}, {b, b + 4, center},
+                    {b + 4, a + 4, center}, {a + 4, a, center}});
+            }
+        }
+    }
     return surface;
 }
 
@@ -104,6 +123,113 @@ void fill_fields(amrex::Geometry const& geometry, amrex::MultiFab& tags,
     tags.FillBoundary(geometry.periodicity());
     velocity.FillBoundary(geometry.periodicity());
     pressure.FillBoundary(geometry.periodicity());
+}
+
+double load_error(Vec const& actual, Vec const& expected)
+{
+    return std::hypot(actual[0] - expected[0], actual[1] - expected[1],
+                      actual[2] - expected[2]);
+}
+
+void check_load_refinement()
+{
+    SurfaceSearch const surface(prism({0.25, 0.75}, true));
+    Vec const center{0.125, -0.125, 0.625};
+    Vec const wall_speed{0, 0, fluid_reference_speed};
+    double const viscosity = 0.2;
+    double const side_area = 1.75;
+    // The X faces are at x - center.x = +/- 0.5. The manufactured
+    // pressure jump is 2.25 across area 0.75*0.5. The pressure at
+    // corresponding tangential locations is identical on the other opposing faces.
+    Vec const pressure_force{-2.25 * 0.75 * 0.5, 0, 0};
+    // The Z caps have no tangential shear. The four side faces each
+    // see wall-normal slope shear_rate and tangential direction Z.
+    Vec const shear_force{0, 0, viscosity * shear_rate * side_area};
+    Vec const pressure_moment = moment(center, pressure_force);
+    Vec const shear_moment = moment(center, shear_force);
+    std::array<double, 6> previous{};
+    for (int n : {32, 64, 128}) {
+        amrex::Box const domain(amrex::IntVect(0, 0, 0), amrex::IntVect(n - 1, n - 1, n / 4 - 1));
+        amrex::RealBox const bounds({-2, -2, 0}, {2, 2, 1});
+        std::array<int, 3> const periodic{0, 0, 1};
+        amrex::Geometry const geometry(domain, &bounds, amrex::CoordSys::cartesian, periodic.data());
+        amrex::BoxArray boxes(domain);
+        boxes.maxSize(amrex::IntVect(16, 16, 8));
+        amrex::DistributionMapping const distribution(boxes);
+        amrex::MultiFab tags(boxes, distribution, 1, 1);
+        amrex::MultiFab velocity(boxes, distribution, 3, 1);
+        amrex::MultiFab pressure(boxes, distribution, 1, 1);
+        tags.setVal(-1);
+        auto const lower = geometry.ProbLoArray();
+        auto const h = geometry.CellSizeArray();
+        for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
+            auto const tag = tags.array(mfi);
+            auto const u = velocity.array(mfi);
+            auto const p = pressure.array(mfi);
+            amrex::ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                double const x = lower[0] + (i + 0.5) * h[0] - 0.125;
+                double const y = lower[1] + (j + 0.5) * h[1] + 0.125;
+                double const z = lower[2] + (k + 0.5) * h[2];
+                double const dx = std::abs(x) - 0.5;
+                double const dy = std::abs(y) - 0.375;
+                double const distance = amrex::max(dx, dy);
+                tag(i, j, k) = distance <= 0 && z > 0.375 && z < 0.875 ? 3 : 0;
+                double const d = amrex::max(distance, 0.0);
+                p(i, j, k) = 4 + 2 * x + x * x * x;
+                u(i, j, k, 0) = 0;
+                u(i, j, k, 1) = 0;
+                u(i, j, k, 2) = fluid_reference_speed + d * (shear_rate + d * (0.5 + 0.25 * d));
+            });
+        }
+        tags.FillBoundary(geometry.periodicity());
+        velocity.FillBoundary(geometry.periodicity());
+        pressure.FillBoundary(geometry.periodicity());
+
+        auto const linear = integrate_loads(geometry, surface, displacement, wall_speed,
+                                            moment_center, tags, velocity, pressure, viscosity);
+        auto const quadratic = integrate_loads(geometry, surface, displacement, wall_speed,
+                                               moment_center, tags, velocity, pressure,
+                                               viscosity, ShearScheme::Quadratic);
+        check_close(linear.area, 3.25, "manufactured surface area");
+        check_close(quadratic.area, linear.area, "load scheme preserves area");
+        check_close(quadratic.pressure_force, linear.pressure_force, "load scheme preserves pressure force");
+        check_close(quadratic.pressure_moment, linear.pressure_moment, "load scheme preserves pressure moment");
+
+        std::array<double, 6> const errors{
+            load_error(linear.pressure_force, pressure_force),
+            load_error(linear.pressure_moment, pressure_moment),
+            load_error(linear.viscous_force, shear_force),
+            load_error(linear.viscous_moment, shear_moment),
+            load_error(quadratic.viscous_force, shear_force),
+            load_error(quadratic.viscous_moment, shear_moment)};
+        std::array<char const*, 6> const names{
+            "pressure force", "pressure moment", "linear shear force", "linear shear moment",
+            "quadratic shear force", "quadratic shear moment"};
+        for (int i = 0; i < static_cast<int>(errors.size()); ++i) {
+            amrex::Print() << "IBM load n=" << n << " " << names[i] << " error=" << errors[i];
+            if (!(errors[i] > 1.0e-12) || !std::isfinite(errors[i])) {
+                throw std::runtime_error(std::string(names[i]) + " refinement error is unresolved");
+            }
+            if (n > 32) {
+                double const order = std::log2(previous[i] / errors[i]);
+                amrex::Print() << " order=" << order;
+                double const minimum = i == 2 || i == 3 ? 0.9 : 1.9;
+                double const maximum = i == 2 || i == 3 ? 1.2 : 2.3;
+                if (!(order >= minimum && order <= maximum)) {
+                    throw std::runtime_error(std::string(names[i]) + " refinement order out of range");
+                }
+            }
+            amrex::Print() << '\n';
+        }
+        previous = errors;
+    }
+    // Reject large errors that happen to decrease at the expected rate.
+    std::array<double, 6> const finest_limits{0.005, 0.005, 0.014, 0.011, 0.0004, 0.0004};
+    for (int i = 0; i < static_cast<int>(previous.size()); ++i) {
+        if (previous[i] > finest_limits[i]) {
+            throw std::runtime_error("IBM manufactured load error exceeds finest-grid bound");
+        }
+    }
 }
 
 void run_test()
@@ -163,6 +289,8 @@ void run_test()
     check_close(seam.pressure_force, seam_force, "compact Z-seam pressure force");
     check_close(seam.pressure_moment, moment({0.125, -0.125, 1}, seam_force),
                 "compact body moment uses the unwrapped lever arm");
+
+    check_load_refinement();
 
     tags.setVal(3, 0, 1, 1);
     try {

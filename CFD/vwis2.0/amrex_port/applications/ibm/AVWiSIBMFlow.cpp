@@ -36,6 +36,7 @@ struct Config {
     Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
     std::array<int,3> n_cell;
     AdvanceOptions advance;
+    ShearScheme shear_scheme = ShearScheme::LinearFit;
     int max_grid_size = 16;
     int plot_interval = 0;
     int steps;
@@ -95,8 +96,19 @@ Config read_config()
     read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
     read_scalar(inputs,"max_grid_size",config.max_grid_size,false);
     read_scalar(inputs,"steps",config.steps);
+    read_scalar(inputs,"stationary_increment",config.advance.stationary_increment,false);
+    if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
+        throw std::runtime_error("IBM stationary_increment requires a fixed body");
+    }
     read_scalar(inputs,"dt",config.dt);
     read_scalar(inputs,"reference_area",config.reference_area);
+    std::string shear = "linear_fit";
+    read_scalar(inputs,"shear_scheme",shear,false);
+    if (shear == "quadratic") {
+        config.shear_scheme = ShearScheme::Quadratic;
+    } else if (shear != "linear_fit") {
+        throw std::runtime_error("ibm.shear_scheme requires linear_fit or quadratic");
+    }
     bool const plot_requested = inputs.contains("plot_interval") || inputs.contains("plot_dir");
     if (plot_requested) {
         read_scalar(inputs,"plot_interval",config.plot_interval);
@@ -331,7 +343,7 @@ void run()
             ? advance.initialize(config.dt,motion.displacement,motion.velocity)
             : advance.advance(config.dt,motion.displacement,motion.velocity);
         auto const loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
-            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity);
+            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity,config.shear_scheme);
         output.append(step,time,motion,state,loads,force_scale);
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);

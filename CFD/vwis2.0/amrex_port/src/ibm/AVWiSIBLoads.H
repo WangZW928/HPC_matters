@@ -10,6 +10,8 @@ class MultiFab;
 
 namespace avwis::ibm {
 
+enum class ShearScheme { LinearFit, Quadratic };
+
 struct Loads {
     Vec pressure_force{};
     Vec viscous_force{};
@@ -23,6 +25,9 @@ struct Loads {
  * The moment center and surface quadrature remain in world coordinates.
  * A body whose Z extent is at least one period spans the Z slab and is clipped
  * at its ends. For a shorter body, only the sample coordinates wrap in Z.
+ * LinearFit fits the two wall-relative samples through the wall value.
+ * Quadratic interpolates the wall value and both samples, then evaluates
+ * the derivative at the wall. Its accuracy also depends on the sample interpolation.
  * Unit density is assumed. The Cartesian grid is periodic in Z only.
  *
  * All ranks call with the same body and geometry. The cell-centered fields share
@@ -34,7 +39,7 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity);
+                      double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit);
 
 } // namespace avwis::ibm
 

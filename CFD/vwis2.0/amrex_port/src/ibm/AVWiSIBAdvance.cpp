@@ -201,7 +201,7 @@ struct detail::AdvanceImpl {
     void prepare_velocity(GeometryPlan const& geometry_plan, std::vector<Recovery> const& recovery,
                           Vector wall);
     void predict_momentum(GeometryPlan const& geometry_plan, Vector wall, Real dt);
-    void provisional_flux(GeometryPlan const& geometry_plan, Vector wall);
+    void provisional_flux(GeometryPlan const& geometry_plan, Vector wall, Real dt);
     void reconstruct(GeometryPlan const& geometry_plan, Vector wall);
     void require_initialized() const;
     AdvanceReport step(bool initialize, double dt, Vec const& displacement, Vec const& wall);
@@ -512,12 +512,16 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Ve
     }
 }
 
-void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Vector wall)
+void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Vector wall, Real dt)
 {
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
     const Real inlet = options.inlet_velocity;
     const bool advance_existing = bool(plan);
+    const bool increment_forced = options.stationary_increment;
+    // Restore the mirror trace over one streamwise cell transit time.
+    // Increment-only transfer leaves an undamped offset after projection.
+    const Real relaxation = increment_forced ? -std::expm1(-dt*inlet/spacing[0]) : 0;
     for (int d = 0; d < 3; ++d) {
         const Real face_area = area[d];
         for (amrex::MFIter mfi(candidate.flux[d]); mfi.isValid(); ++mfi) {
@@ -548,13 +552,18 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
                 } else if (tags(left) == solid_cell || tags(right) == solid_cell) {
                     integrated = face_area*wall[d];
                 } else if (advance_existing
-                           && tags(left) == regular_cell && tags(right) == regular_cell
-                           && old_tags(left) == regular_cell && old_tags(right) == regular_cell) {
+                           && (increment_forced ||
+                               (tags(left) == regular_cell && tags(right) == regular_cell
+                                && old_tags(left) == regular_cell && old_tags(right) == regular_cell))) {
                     // Keep the authoritative flux on persistent regular
-                    // faces and transfer only the explicit velocity increment.
+                    // faces, optionally also on fixed-wall forcing faces.
                     const Real increment = (u(left,d) - before(left,d))
                                          + (u(right,d) - before(right,d));
                     integrated = old_flux(right) + Real(0.5)*face_area*increment;
+                    if (increment_forced && (tags(left) == forced_cell || tags(right) == forced_cell)) {
+                        const Real trace = Real(0.5)*face_area*(before(left,d) + before(right,d));
+                        integrated += relaxation*(trace - old_flux(right));
+                    }
                 } else {
                     // Initialization, the forcing layer and faces changing
                     // classification use the current predictor's face trace.
@@ -613,6 +622,9 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
         throw std::invalid_argument("End caps of a z-spanning IBM surface must remain outside the domain");
     }
 
+    if (options.stationary_increment && (wall != Vec{} || (plan && displacement != position))) {
+        throw std::invalid_argument("IBM stationary_increment requires a fixed body and zero wall speed");
+    }
     std::vector<Recovery> recovery;
     amrex::Long recovery_fallbacks = 0;
     auto updated = !plan || displacement != position
@@ -643,7 +655,20 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
                             wall_device);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
-    provisional_flux(geometry_plan,wall_device);
+    if (!initialize && options.stationary_increment) {
+        // The predictor has been consumed. Reuse its storage for the unforced
+        // start field, so both endpoints use identical, frozen mirror donors.
+        // Transfer the explicit mirror increment separately from trace relaxation.
+        // No O(1) interpolation defect is divided by dt in the pressure RHS.
+        MultiFab::Copy(predicted,start,0,0,3,0);
+        predicted.FillBoundary(geometry.periodicity(),false);
+        for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {
+            apply_interpolation(start,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
+                                wall_device);
+        }
+        fill_velocity_halos(geometry,start,inlet);
+    }
+    provisional_flux(geometry_plan,wall_device,dt);
 
     candidate.pressure.setVal(0);
     report.projection = project(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,wall,dt,
