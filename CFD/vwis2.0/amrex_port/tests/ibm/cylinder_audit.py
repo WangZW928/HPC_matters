@@ -274,6 +274,33 @@ def main():
         run(static + ["ibm.steps=0", "ibm.output=occupied_plot.csv", "ibm.plot_interval=1", "ibm.plot_dir=frames"],
             directory, "occupied_plot", "Cannot create new IBM plot directory")
         check_plot(directory / "frames")
+        run(static + ["ibm.steps=3", "ibm.output=quadratic.csv", "ibm.shear_scheme=quadratic"],
+            directory, "quadratic")
+        quadratic = rows(directory / "quadratic.csv")
+        check_sequence(quadratic, 3, moving=False)
+        linear = rows(table)[:4]
+        for a, b in zip(linear, quadratic):
+            for key in a:
+                if not key.startswith("viscous_") and key not in ("Cd", "Cl"):
+                    close(a[key], b[key], 1e-11, f"shear scheme affected {key}", 1e-12)
+        check(any(abs(a["viscous_force_x"]-b["viscous_force_x"]) > 1e-8
+                  for a, b in zip(linear, quadratic)), "shear scheme did not affect wall traction")
+        run(static + ["ibm.shear_scheme=invalid", "ibm.output=invalid_shear.csv"],
+            directory, "invalid_shear", "ibm.shear_scheme requires")
+        check(not (directory / "invalid_shear.csv").exists(), "invalid shear produced output")
+        run(static + ["ibm.steps=3", "ibm.output=increment.csv", "ibm.stationary_increment=1"],
+            directory, "increment")
+        increment = rows(directory / "increment.csv")
+        check_sequence(increment, 3, moving=False)
+        compare(increment[:1], linear[:1], "common initialization")
+        check(abs(increment[-1]["Cd"]-linear[-1]["Cd"]) > 1e-8, "missing forcing-face update")
+        run(application + [str(CASES / "oscillating_cylinder.in"), "ibm.stationary_increment=1",
+                           "ibm.output=invalid_motion.csv"], directory, "invalid_motion",
+            "stationary_increment requires a fixed body")
+        check(not (directory / "invalid_motion.csv").exists(), "unsupported motion produced output")
+        if args.compare is not None:
+            for filename in ("quadratic.csv", "increment.csv"):
+                compare(rows(directory / filename), rows(args.compare / filename), filename)
         baseline = table.read_bytes()
         run(static + ["ibm.steps=0"], directory, "overwrite", "Cannot create IBM CSV")
         check(table.read_bytes() == baseline, "existing output was overwritten")

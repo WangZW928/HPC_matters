@@ -1,6 +1,7 @@
 #include "AVWiSContractTestAccess.H"
 #include "RunMode.H"
 #include <AMReX_Arena.H>
+#include <AMReX_ParmParse.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MFParallelFor.H>
@@ -85,6 +86,85 @@ void AVWiSContractTestAccess::run_face_authority_contract(
     auto const initial_projection=m_solver.project_mapped(1.0);
     check(initial_projection.max_divergence_before>1e-3 && initial_projection.max_divergence_after<=1e-10 &&
         initial_projection.full_relative_residual<=1e-11,"initial projection gate");
+    // Refine the initial projected flux before 1/dt amplifies its defect.
+    // TwoSum recovers bits lost when adding nearly cancelling face pairs.
+    // A plain sum here can violate periodic compatibility at residual scale.
+    for (amrex::MFIter it(m_projection_rhs);it.isValid();++it) {
+        auto const x=m_ucont[0].const_array(it);
+        auto const y=m_ucont[1].const_array(it);
+        auto const z=m_ucont[2].const_array(it);
+        auto const rhs=m_projection_rhs.array(it);
+        amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            amrex::Real const terms[]={x(i,j,k),-x(i+1,j,k),y(i,j,k),
+                                       -y(i,j+1,k),z(i,j,k),-z(i,j,k+1)};
+            amrex::Real total=0, correction=0;
+            for (auto term : terms) {
+                auto const next=total+term;
+                auto const part=next-total;
+                correction+=(total-(next-part))+(term-part);
+                total=next;
+            }
+            rhs(i,j,k)=total+correction;
+        });
+    }
+    amrex::MultiFab delta(m_ba,m_dm,1,1);
+    auto const refinement=solve_deferred_metric_poisson(delta,m_projection_rhs,metric,epoch,cfg,m_geom);
+    amrex::Array<amrex::MultiFab const*,3> refined_faces{};
+    for (int d=0;d<3;++d) {
+        auto& face=m_ucont[d];
+        amrex::MultiFab gradient(face.boxArray(),m_dm,1,0);
+        compute_metric_face_gradient_flux(delta,d,metric,epoch,cfg,gradient);
+        amrex::MultiFab::Subtract(face,gradient,0,0,1,0);
+        face.OverrideSync(m_geom.periodicity());
+        face.FillBoundary(m_geom.periodicity());
+        refined_faces[d]=&face;
+    }
+    compute_metric_divergence(refined_faces,metric,epoch,cfg,m_projection_rhs);
+    auto const refined_div=maximum(m_projection_rhs);
+    check(refined_div<=initial_projection.max_divergence_after && refined_div<=1e-13 &&
+          refinement.full_relative_residual<=1e-11,"startup flux refinement");
+    sync_metric_ucat_from_ucont(refined_faces,metric,epoch,cfg,m_ucat);
+    // Both stages are part of one dt=1 projection of the initial data.
+    amrex::MultiFab::Add(m_phi,delta,0,0,1,0);
+    m_phi.FillBoundary(m_geom.periodicity());
+    amrex::MultiFab::Copy(m_p,m_phi,0,0,1,0);
+    mark_valid_modified();
+    fill_ghost_cells();
+    // Diagnostic only: keep the independent projection above, then rerun the
+    // advance from the very same CPU faces to isolate startup roundoff.
+    std::string replay;
+    amrex::ParmParse(avwis_input_namespace()).query("replay_initial_faces",replay);
+    if (!replay.empty()) {
+        std::ifstream input(replay);
+        amrex::Array<amrex::MultiFab const*,3> view{};
+        for (int d=0; d<3; ++d) {
+            auto& f=m_ucont[d];
+            auto const box=amrex::convert(domain,f.ixType());
+            amrex::FArrayBox host(box,1,amrex::The_Pinned_Arena());
+            for (amrex::Long i=0; i<host.size(); ++i) {
+                auto& value=host.dataPtr()[i];
+                check(bool(input >> value) && std::isfinite(value),"invalid initial face replay");
+            }
+            amrex::FArrayBox device(box,1);
+            amrex::Gpu::htod_memcpy(device.dataPtr(),host.dataPtr(),host.size()*sizeof(amrex::Real));
+            auto const source=device.const_array();
+            for (amrex::MFIter it(f); it.isValid(); ++it) {
+                auto const target=f.array(it);
+                amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                    target(i,j,k)=source(i,j,k);
+                });
+            }
+            amrex::Gpu::streamSynchronize();
+            f.OverrideSync(m_geom.periodicity());
+            f.FillBoundary(m_geom.periodicity());
+            view[d]=&f;
+        }
+        input >> std::ws;
+        check(input.eof(),"extra initial face data");
+        sync_metric_ucat_from_ucont(view,metric,epoch,cfg,m_ucat);
+        mark_valid_modified();
+        fill_ghost_cells();
+    }
     for (auto* u:{&m_ucat_old,&m_ucat_older}) amrex::MultiFab::Copy(*u,m_ucat,0,0,3,m_nghost);
     for (int d=0;d<3;++d) for (auto* u:{&m_ucont_old[d],&m_ucont_older[d]})
         amrex::MultiFab::Copy(*u,m_ucont[d],0,0,1,m_nghost);
@@ -113,6 +193,7 @@ void AVWiSContractTestAccess::run_face_authority_contract(
            <<"\"backend\":\"CPU\","
 #endif
            <<"\"ranks\":"<<amrex::ParallelDescriptor::NProcs()<<",\"boxes\":"<<m_ba.size()<<",\"active_ranks\":"<<active
+           <<",\"replayed_faces\":"<<(replay.empty()?"false":"true")
            <<",\"n_cell\":["<<domain.length(0)<<','<<domain.length(1)<<','<<domain.length(2)<<']'
            <<",\"spacing\":["<<h[0]<<','<<h[1]<<','<<h[2]<<"],\"dt\":"<<dt<<",\"nu\":"<<nu<<",\"steps\":"<<steps
            <<",\"epsilon\":"<<cfg.shear_epsilon<<",\"scale\":["<<cfg.analytic_parameters.scale[0]<<','<<cfg.analytic_parameters.scale[1]<<','<<cfg.analytic_parameters.scale[2]
@@ -266,7 +347,9 @@ void AVWiSContractTestAccess::run_face_authority_contract(
            <<"\"momentum_drift\":"<<drift<<",\"history_error\":"<<history_error<<",\"R_error\":"<<recovery
            <<",\"predictor_correction_error\":"<<identity_error<<",\"max_cfl\":"<<max_cfl<<",\"max_diffusion\":"<<max_diffusion
            <<",\"force_probe_body_force\":[0.013,-0.007,0.005],\"initial_projection\":{\"before\":"<<initial_projection.max_divergence_before
-           <<",\"after\":"<<initial_projection.max_divergence_after<<",\"residual\":"<<initial_projection.full_relative_residual<<"},\"projections\":[";
+           <<",\"after\":"<<initial_projection.max_divergence_after
+           <<",\"refined_after\":"<<refined_div<<",\"refinement_residual\":"<<refinement.full_relative_residual
+           <<",\"residual\":"<<initial_projection.full_relative_residual<<"},\"projections\":[";
         for (std::size_t n=0;n<reports.size();++n) {
             if (n) out<<',';auto const& r=reports[n];
             out<<"{\"before\":"<<r.max_divergence_before<<",\"after\":"<<r.max_divergence_after<<",\"residual\":"<<r.full_relative_residual

@@ -197,7 +197,7 @@ void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& searc
 
 SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                         Vec const& displacement, Vec const& moment_center,
-                        amrex::MultiFab const& tags)
+                        amrex::MultiFab const& tags, ShearScheme shear_scheme)
 {
     std::vector<Vec> points = surface.points;
     for (Vec& point : points) {
@@ -254,6 +254,14 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
         std::array<double, 2> const pressure_weight{2.5, -1.5};
         double const norm_squared = distance[0] * distance[0] + distance[1] * distance[1];
 
+        std::array<double, 2> quadratic_weight{};
+        if (shear_scheme == ShearScheme::Quadratic) {
+            // Derivative at zero of the interpolant through the wall and both samples.
+            double const delta = distance[1] - distance[0];
+            quadratic_weight = {distance[1] / (distance[0] * delta),
+                            -distance[0] / (distance[1] * delta)};
+        }
+
         for (std::size_t fan = 1; fan + 1 < polygon.size(); ++fan) {
             std::array<Vec, 3> const triangle{polygon[0], polygon[fan], polygon[fan + 1]};
             auto const area_vector = cross(subtract(triangle[1], triangle[0]),
@@ -284,11 +292,15 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                     }
                     int const box = owners.front().first;
                     if (distribution[box] == rank) {
+                        double const sample_area = area / 3;
+                        double const derivative_weight = shear_scheme == ShearScheme::Quadratic
+                            ? sample_area * quadratic_weight[sample]
+                            : sample_area * distance[sample] / norm_squared;
                         auto& requests = plan[box];
                         requests.stencils.push_back(stencil);
-                        requests.contributions.push_back({normal, arm, sample == 0 ? area / 3 : 0,
-                                                          (area / 3) * pressure_weight[sample],
-                                                          (area / 3) * distance[sample] / norm_squared});
+                        requests.contributions.push_back({normal, arm, sample == 0 ? sample_area : 0,
+                                                          sample_area * pressure_weight[sample],
+                                                          derivative_weight});
                     }
                 }
             }
@@ -308,7 +320,7 @@ void accumulate(std::array<double, 13>& sums, Contribution const& contribution,
     Vec viscous_force;
     for (int axis = 0; axis < 3; ++axis) {
         pressure_force[axis] = -contribution.pressure_weight * value.pressure * normal[axis];
-        // Fit the wall-relative velocity through zero at the wall, then keep its shear component.
+        // The derivative weights apply to wall-relative tangential velocity.
         double const tangent = relative[axis] - normal_velocity * normal[axis];
         viscous_force[axis] = viscosity * contribution.shear_weight * tangent;
     }
@@ -329,14 +341,18 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity)
+                      double viscosity, ShearScheme shear_scheme)
 {
     SamplePlan plan;
     std::string error;
     try {
         validate_inputs(geometry, search, displacement, wall_velocity, moment_center,
                         tags, velocity, pressure, viscosity);
-        plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags);
+        if (shear_scheme != ShearScheme::LinearFit && shear_scheme != ShearScheme::Quadratic) {
+            throw std::invalid_argument("Unknown IBM shear reconstruction");
+        }
+        plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags,
+                            shear_scheme);
     } catch (std::exception const& failure) {
         error = failure.what();
     }

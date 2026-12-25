@@ -6,9 +6,30 @@
 #include <AMReX_MFParallelFor.H>
 #include <AMReX_ParallelDescriptor.H>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
+
+// Pressure has a free constant. Small CPU regression problems opt into a
+// canonical cell order so the roundoff in that constant cannot depend on
+// rank ownership, tiling or the BoxArray. Keep the scalar reduction for
+// production and GPU runs. Only the regression path replicates the field.
+static amrex::Real datum_sum(amrex::MultiFab const& mf)
+{
+#ifndef AMREX_USE_GPU
+    if (amrex::system::regtest_reduction) {
+        amrex::FArrayBox values(mf.boxArray().minimalBox(),1);
+        mf.copyTo(values);
+        long double sum = 0;
+        for (amrex::Long i = 0; i < values.size(); ++i) sum += values.dataPtr()[i];
+        return static_cast<amrex::Real>(sum);
+    }
+#endif
+    amrex::Real sum = mf.sum(0,true);
+    amrex::ParallelDescriptor::ReduceRealSum(sum);
+    return sum;
+}
 
 void compute_metric_face_gradient_flux(amrex::MultiFab const& scalar, int direction,
     MetricData const& metric, std::uint64_t epoch, MappingOperatorConfig const& config,
@@ -160,6 +181,19 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     op.setBCoeffs(0, coefficient_view);
     op.setLevelBC(0, &boundary_values);
     amrex::MLMG mlmg(op);
+    // Dampen modes along weakly coupled directions before and after
+    // coarse correction on elongated cells of the affine shear grid.
+    if (config.state_contract == "experimental_dual_state" &&
+        config.mapping_type == "analytic_shear" && config.shear_epsilon != 0 &&
+        config.analytic_parameters.stretch == amrex::Array<amrex::Real,3>{0,0,0}) {
+        auto const scale = config.analytic_parameters.scale;
+        auto const lo = std::min({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
+        auto const hi = std::max({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
+        if (hi >= 4*lo) {
+            mlmg.setPreSmooth(8);
+            mlmg.setPostSmooth(8);
+        }
+    }
     mlmg.setMaxIter(1600);
     mlmg.setMaxFmgIter(0);
     mlmg.setVerbose(0);
@@ -175,8 +209,7 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     amrex::MultiFab::Divide(physical_rhs, volume, 0, 0, 1, 0);
     amrex::Real physical_scale = physical_rhs.norm0(0, 0, true);
     amrex::ParallelDescriptor::ReduceRealMax(physical_scale);
-    amrex::Real volume_sum = volume.sum(0, true);
-    amrex::ParallelDescriptor::ReduceRealSum(volume_sum);
+    amrex::Real const volume_sum = datum_sum(volume);
     DeferredProjectionResult result;
     if (physical_scale == 0.0) return result;
     // Startup replay uses the original RHS and tighter tolerances.
@@ -219,8 +252,7 @@ DeferredProjectionResult solve_deferred_metric_poisson(
         result.inner_iterations += mlmg.getNumIters();
         amrex::MultiFab::Copy(volume_weighted_phi, phi, 0, 0, 1, 0);
         amrex::MultiFab::Multiply(volume_weighted_phi, volume, 0, 0, 1, 0);
-        amrex::Real weighted_phi_sum = volume_weighted_phi.sum(0, true);
-        amrex::ParallelDescriptor::ReduceRealSum(weighted_phi_sum);
+        amrex::Real const weighted_phi_sum = datum_sum(volume_weighted_phi);
         phi.plus(-weighted_phi_sum / volume_sum, 0, 1, 0);
         phi.FillBoundary(geometry.periodicity());
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {

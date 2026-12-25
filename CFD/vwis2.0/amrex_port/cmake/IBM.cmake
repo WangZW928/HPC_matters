@@ -44,6 +44,8 @@ if (BUILD_TESTING)
         set_tests_properties(avwis_ibm_eb_reference PROPERTIES TIMEOUT 300)
     endif()
 
+    add_test(NAME avwis_ibm_load_audit
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_load_audit.py")
     add_test(NAME avwis_ibm_cylinder
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --quick)

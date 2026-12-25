@@ -20,3 +20,5 @@ avwisbcs.enabled = 0
 avwis.dt = 2.5e-4
 avwis.run_steps = 8
 avwis.viscosity = 0.01
+# Stabilize the periodic pressure datum across CPU rank counts.
+amrex.regtest_reduction = 1

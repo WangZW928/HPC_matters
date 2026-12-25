@@ -1,5 +1,7 @@
 #include "AVWiSContractTestAccess.H"
 #include "RunMode.H"
+#include "AVWiSCaseRunnerAccess.H"
+#include <AMReX_VisMF.H>
 
 #include <AMReX_Arena.H>
 #include <AMReX_Gpu.H>
@@ -65,6 +67,11 @@ void AVWiSContractTestAccess::run_c3_temporal_contract(
     amrex::ParmParse(avwis_input_namespace()).query("face_authority_reference",face_authority_reference);
     bool pressure_increment_reference=false;
     amrex::ParmParse(avwis_input_namespace()).query("pressure_increment_reference",pressure_increment_reference);
+    bool balance=false;
+    amrex::ParmParse(avwis_input_namespace()).query("hydrostatic_reference",balance);
+    require(!(balance && (consistent_reference || pressure_reference ||
+                         face_authority_reference || pressure_increment_reference)),
+            "reference selectors are mutually exclusive");
     require(!(pressure_increment_reference && (consistent_reference || pressure_reference || face_authority_reference)),
             "reference selectors are mutually exclusive");
     if (pressure_increment_reference) { run_pressure_increment_contract(path,dt,nu,steps); return; }
@@ -74,6 +81,71 @@ void AVWiSContractTestAccess::run_c3_temporal_contract(
     if (face_authority_reference) { run_face_authority_contract(path,dt,nu,steps); return; }
     require(m_mapping_operator.state_contract=="experimental_dual_state",
             "legacy temporal/reference requires experimental_dual_state; use face_authority_reference=1");
+    if (balance) {
+        // Hydrostatic equilibrium u=0, p=(1+t)sin(2*pi*z), f=grad(p).
+        // Seed a nonconstant previous P to distinguish history from Phi.
+        require(m_mapping_operator.mapping_type=="analytic_shear" &&
+                m_mapping_operator.shear_epsilon!=0 && steps>=1 && steps<=4096 &&
+                m_mapping_operator.analytic_parameters.stretch==amrex::Array<amrex::Real,3>{0,0,0} &&
+                m_mapping_operator.analytic_parameters.scale==amrex::Array<amrex::Real,3>{1,1,1},
+                "hydrostatic probe requires unit affine shear and 1..4096 Euler steps");
+        constexpr amrex::Real wave=6.283185307179586476925286766559;
+        auto const cells=m_geom.Domain();
+        auto const dz=m_metric_data.logical_grid().spacing[2];
+        amrex::MultiFab forcing(m_ba,m_dm,3,0);
+        forcing.setVal(0);
+        m_ucat.setVal(0);
+        m_phi.setVal(0);
+        for (amrex::MFIter it(m_p);it.isValid();++it) {
+            auto const p=m_p.array(it);
+            auto const f=forcing.array(it);
+            amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                auto const angle=wave*(k+0.5)*dz;
+                p(i,j,k)=0.25*std::cos(angle);
+                f(i,j,k,2)=wave*std::cos(angle);
+            });
+        }
+        mark_valid_modified();
+        sync_ucont_from_ucat();
+        std::ofstream out;
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            out.open(path);
+            out.precision(17);
+            out<<"{";
+        }
+        bool first=true;
+        field(out,"old",m_p,cells,first);
+        for (int step=0;step<steps;++step) {
+            // Explicit Euler samples f=(1+t) grad(sin(2*pi*z)) at the left endpoint.
+            if (step>0) {
+                forcing.mult((1+step*dt)/(1+(step-1)*dt),2,1,0);
+            }
+            m_solver.advance_one_step(dt,nu,{},&forcing);
+            auto const report=m_solver.last_step_projection();
+            require(report.max_divergence_before>1e-8 && report.max_divergence_after<=1e-10 &&
+                    report.full_relative_residual<=1e-11 && m_step==step+1,"hydrostatic projection");
+        }
+        std::string plot;
+        amrex::ParmParse(avwis_input_namespace()).query("c3_pressure_plot",plot);
+        if (!plot.empty()) {
+            AVWiSCaseRunnerAccess::write_c3_pressure_plot(m_solver,plot);
+            amrex::MultiFab stored;
+            amrex::VisMF::Read(stored,plot+"/Level_0/Cell");
+            require(stored.nComp()==5 && stored.boxArray()==m_ba,"plot layout");
+            amrex::MultiFab diff(m_ba,m_dm,5,0);
+            diff.ParallelCopy(stored,0,0,5);
+            amrex::MultiFab::Subtract(diff,m_phi,0,0,1,0);
+            amrex::MultiFab::Subtract(diff,m_p,0,1,1,0);
+            amrex::MultiFab::Subtract(diff,m_metric_data.cell_center_coordinates_cc(),0,2,3,0);
+            for (int c=0;c<5;++c) require(maximum(diff,c)==0,"plot readback mismatch");
+        }
+        field(out,"P",m_p,cells,first);
+        field(out,"Phi",m_phi,cells,first);
+        field(out,"Ucat",m_ucat,cells,first);
+        field(out,"Fz",m_ucont[2],cells,first);
+        if (amrex::ParallelDescriptor::IOProcessor()) out<<"}\n";
+        return;
+    }
     if (consistent_reference) { run_consistent_reference(path,dt,nu,steps); return; }
     if (pressure_reference) { run_pressure_reference(path,dt,nu); return; }
     require(m_mapping_operator.mapping_type=="analytic_shear" &&

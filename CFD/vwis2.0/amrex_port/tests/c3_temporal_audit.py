@@ -66,8 +66,32 @@ def pressure_without_datum(value):
     return [x-mean for x in p]
 
 
+def correction_diagnostics(runs):
+    """Separate the last multiplier and accumulated impulse from cumulative P.
+
+    Both are discrete diagnostics. Neither replaces the existing pressure gate.
+    """
+    result = {}
+    for name in ('last_phi', 'integrated_correction'):
+        fields = []
+        for run in runs:
+            volumes = run['fields']['cell_volume']
+            if name == 'last_phi':
+                values = run['fields']['Phi']
+            else:
+                values = [run['dt']*x for x in run['fields']['P']]
+            mean = math.fsum(x*w for x, w in zip(values, volumes))/math.fsum(volumes)
+            fields.append([x-mean for x in values])
+        differences = [weighted_rms([a-b for a, b in zip(first, second)], volumes)
+                       for first, second in zip(fields, fields[1:])]
+        result[name] = {'adjacent_l2': differences,
+                        'observed_order': (math.log2(differences[0]/differences[1])
+                                           if min(differences) > 1e-14 else None)}
+    return result
+
+
 def temporal_evidence(runs):
-    evidence = {}
+    evidence = correction_diagnostics(runs)
     for key in ('Ucat', 'Ucont_0', 'Ucont_1', 'Ucont_2', 'P'):
         values = [pressure_without_datum(v) if key == 'P' else v['fields'][key] for v in runs]
         errors = []
@@ -127,6 +151,7 @@ def main():
     p.add_argument('--mpi-numproc-flag', default='-n')
     p.add_argument('--tile')
     p.add_argument('--reference', help='Existing independently validated audit summary for full-field comparison')
+    p.add_argument('--require-active-ranks', action='store_true')
     p.add_argument('--require-pressure-convergence', action='store_true')
     p.add_argument('--observe-peer', action='store_true',
                    help='Keep failed peer field gates BLOCKED in evidence; require all advance invariants')
@@ -160,6 +185,8 @@ def main():
         require(returncode == 0, f'{name}: exit {returncode}; see {work / (name+".log")}')
         v = json.loads(report.read_text())
         validate(v, steps, dt, args.ranks, args.backend)
+        if args.require_active_ranks:
+            require(v['active_ranks'] == args.ranks, 'not all requested ranks owned boxes')
         runs[name] = v
     for name in ('dt2', 'dt4', 'long'):
         require(runs[name]['fields']['cell_volume'] == runs['dt']['fields']['cell_volume'], 'metric changed')
