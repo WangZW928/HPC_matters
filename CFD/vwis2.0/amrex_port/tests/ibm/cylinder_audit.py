@@ -298,8 +298,18 @@ def main():
                            "ibm.output=invalid_motion.csv"], directory, "invalid_motion",
             "stationary_increment requires a fixed body")
         check(not (directory / "invalid_motion.csv").exists(), "unsupported motion produced output")
+        run(static + ["ibm.stationary_increment=1", "ibm.persistent_increment=1",
+                      "ibm.output=conflict.csv"], directory, "conflict", "mutually exclusive")
+        check(not (directory / "conflict.csv").exists(), "conflicting modes produced output")
+        run(application + [str(CASES / "oscillating_cylinder.in"), "ibm.persistent_increment=1",
+                           "ibm.steps=16", "ibm.output=persistent.csv"], directory, "persistent")
+        persistent = rows(directory / "persistent.csv")
+        check_sequence(persistent, 16, moving=True)
+        baseline_motion = rows(directory / "oscillating_cylinder.csv")
+        compare(persistent[:1], baseline_motion[:1], "moving initialization")
+        check(abs(persistent[1]["Cl"]-baseline_motion[1]["Cl"]) > 1e-8, "missing persistent update")
         if args.compare is not None:
-            for filename in ("quadratic.csv", "increment.csv"):
+            for filename in ("quadratic.csv", "increment.csv", "persistent.csv"):
                 compare(rows(directory / filename), rows(args.compare / filename), filename)
         baseline = table.read_bytes()
         run(static + ["ibm.steps=0"], directory, "overwrite", "Cannot create IBM CSV")

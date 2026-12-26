@@ -214,6 +214,25 @@ void check_advance()
     auto const next = stationary.advance(dt,{},{});
     check_fields(stationary,next);
 
+    AdvanceOptions persistent;
+    persistent.persistent_increment = true;
+    Advance moving(geometry,cells,mapping,body,persistent);
+    moving.initialize(dt);
+    auto const fixed = moving.advance(dt,{},{});
+    check_fields(moving,fixed);
+    auto fixed_velocity = snapshot(stationary.velocity());
+    check_unchanged(fixed_velocity,moving.velocity());
+    auto const crossing = moving.advance(dt,shifted,{0,0,-0.3});
+    check(crossing.newly_covered == 8 && crossing.newly_revealed == 8,
+          "Persistent increment lost a crossing at the periodic seam");
+    check_fields(moving,crossing);
+    auto const back = moving.advance(dt,{},{0,0,0.3});
+    check_fields(moving,back);
+    check_mask(moving,false);
+    persistent.stationary_increment = true;
+    must_throw<std::invalid_argument>([&] { Advance invalid(geometry,cells,mapping,body,persistent); },
+                                      "Multiple forcing-face update modes were accepted");
+
     AdvanceOptions limits;
     limits.projection_max_iterations = 1;
     Advance limited(geometry,cells,mapping,body,limits);

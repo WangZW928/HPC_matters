@@ -97,6 +97,10 @@ Config read_config()
     read_scalar(inputs,"max_grid_size",config.max_grid_size,false);
     read_scalar(inputs,"steps",config.steps);
     read_scalar(inputs,"stationary_increment",config.advance.stationary_increment,false);
+    read_scalar(inputs,"persistent_increment",config.advance.persistent_increment,false);
+    if (config.advance.stationary_increment && config.advance.persistent_increment) {
+        throw std::runtime_error("IBM increment modes are mutually exclusive");
+    }
     if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
         throw std::runtime_error("IBM stationary_increment requires a fixed body");
     }

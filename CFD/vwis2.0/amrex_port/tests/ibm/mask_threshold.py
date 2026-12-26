@@ -23,7 +23,7 @@ def first_transition():
     return (low+high)/2
 
 
-def pair(exe, work, steps, threshold, offset):
+def pair(exe, work, steps, threshold, offset, persistent=False):
     dt = PERIOD/steps
     turn = steps//4
     histories = []
@@ -32,7 +32,8 @@ def pair(exe, work, steps, threshold, offset):
         name = f"m{steps}-{offset}-{sign}"
         run([str(exe), str(CASES/"oscillating_cylinder.in"), f"ibm.dt={dt}",
              f"ibm.steps={turn+1}", f"ibm.motion_amplitude=0 {amplitude} 0",
-             f"ibm.output={name}.csv"], work, name)
+             f"ibm.output={name}.csv"] + (["ibm.persistent_increment=1"] if persistent else []),
+            work, name)
         history, _, _ = read_history(work/f"{name}.csv")
         require(len(history) == turn+2, "incomplete trajectory")
         changes = verify_motion(history, steps, amplitude)
@@ -56,6 +57,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True, help='new output directory')
+    parser.add_argument('--persistent-increment', action='store_true')
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir()
@@ -64,11 +66,12 @@ def main():
     results = []
     for steps in (64, 128, 256):
         for offset in (1e-6, 1e-7):
-            row = pair(args.exe.resolve(), work, steps, threshold, offset)
+            row = pair(args.exe.resolve(), work, steps, threshold, offset, args.persistent_increment)
             print(steps, offset, row['Cl'], flush=True)
             results.append(row)
     with (work/'threshold.json').open('x') as out:
-        json.dump(dict(threshold=threshold, results=results), out, indent=2, allow_nan=False)
+        json.dump(dict(threshold=threshold, persistent_increment=args.persistent_increment,
+                       results=results), out, indent=2, allow_nan=False)
 
 
 if __name__ == '__main__':

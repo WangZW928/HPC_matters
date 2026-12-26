@@ -32,6 +32,16 @@ if (BUILD_TESTING)
         endif()
     endfunction()
 
+    if (NOT AMReX_CUDA AND NOT AMReX_MPI)
+        add_executable(avwis_ibm_threshold_probe tests/ibm/ThresholdProbe.cpp)
+        target_link_libraries(avwis_ibm_threshold_probe PRIVATE avwis_ibm)
+        add_test(NAME avwis_ibm_pressure_split
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/threshold_probe.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --probe $<TARGET_FILE:avwis_ibm_threshold_probe>
+                --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_pressure_split PROPERTIES TIMEOUT 300)
+    endif()
+
     avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)

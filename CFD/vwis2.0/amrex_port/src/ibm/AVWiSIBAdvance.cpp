@@ -242,6 +242,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || options.projection_max_iterations < 1) {
         throw std::invalid_argument("Invalid IBM advance options");
     }
+    if (options.stationary_increment && options.persistent_increment) {
+        throw std::invalid_argument("IBM increment modes are mutually exclusive");
+    }
     lower.fill(std::numeric_limits<double>::infinity());
     upper.fill(-std::numeric_limits<double>::infinity());
     for (auto const& p : surface.surface().points) {
@@ -518,7 +521,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
     const auto hi = geometry.Domain().bigEnd();
     const Real inlet = options.inlet_velocity;
     const bool advance_existing = bool(plan);
-    const bool increment_forced = options.stationary_increment;
+    const bool increment_forced = options.stationary_increment || options.persistent_increment;
     // Restore the mirror trace over one streamwise cell transit time.
     // Increment-only transfer leaves an undamped offset after projection.
     const Real relaxation = increment_forced ? -std::expm1(-dt*inlet/spacing[0]) : 0;
@@ -552,11 +555,12 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
                 } else if (tags(left) == solid_cell || tags(right) == solid_cell) {
                     integrated = face_area*wall[d];
                 } else if (advance_existing
+                           && old_tags(left) != solid_cell && old_tags(right) != solid_cell
                            && (increment_forced ||
                                (tags(left) == regular_cell && tags(right) == regular_cell
                                 && old_tags(left) == regular_cell && old_tags(right) == regular_cell))) {
-                    // Keep the authoritative flux on persistent regular
-                    // faces, optionally also on fixed-wall forcing faces.
+                    // An old wall flux is never a fluid history value. On a
+                    // surviving fluid face both traces use the current geometry.
                     const Real increment = (u(left,d) - before(left,d))
                                          + (u(right,d) - before(right,d));
                     integrated = old_flux(right) + Real(0.5)*face_area*increment;
@@ -565,8 +569,8 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
                         integrated += relaxation*(trace - old_flux(right));
                     }
                 } else {
-                    // Initialization, the forcing layer and faces changing
-                    // classification use the current predictor's face trace.
+                    // Initialization, newly opened faces and the default
+                    // forcing layer use the current predictor's face trace.
                     integrated = Real(0.5)*face_area*(u(left,d) + u(right,d));
                 }
                 flux(right) = integrated;
@@ -655,11 +659,12 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
                             wall_device);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
-    if (!initialize && options.stationary_increment) {
+    if (!initialize && (options.stationary_increment || options.persistent_increment)) {
         // The predictor has been consumed. Reuse its storage for the unforced
         // start field, so both endpoints use identical, frozen mirror donors.
         // Transfer the explicit mirror increment separately from trace relaxation.
-        // No O(1) interpolation defect is divided by dt in the pressure RHS.
+        // This avoids reapplying a finite interpolation defect on surviving
+        // faces. A changing mask can still introduce a finite wall flux jump.
         MultiFab::Copy(predicted,start,0,0,3,0);
         predicted.FillBoundary(geometry.periodicity(),false);
         for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {

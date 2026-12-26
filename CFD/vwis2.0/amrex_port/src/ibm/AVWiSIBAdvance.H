@@ -19,6 +19,9 @@ struct AdvanceOptions {
     int projection_max_iterations = 1000;
     // Experimental fixed-wall mode: apply mirror interpolation to increments.
     bool stationary_increment = false;
+    // Experimental: carry flux only across faces that remain fluid on both sides.
+    // Newly opened faces still use the current predictor trace.
+    bool persistent_increment = false;
 };
 
 struct AdvanceReport {
