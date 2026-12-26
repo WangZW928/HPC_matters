@@ -75,6 +75,7 @@ if (BUILD_TESTING)
     set_tests_properties(avwis_ibm_surface_flow PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_projection tests/ibm/RegularProjectionTest.cpp)
+    avwis_ibm_test(avwis_ibm_wall_stress tests/ibm/WallStressTest.cpp)
     add_test(NAME avwis_ibm_regular_flow
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_flow_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

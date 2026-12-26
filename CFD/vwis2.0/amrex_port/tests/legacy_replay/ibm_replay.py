@@ -123,7 +123,7 @@ def prepare(work, port, channel, write_cylinder, imp_tol, step_tol, mffd_err):
     write_json(work / "inputs.json", manifest)
 
 
-def observations(directory, channel):
+def observations(directory, channel, *, viscosity=.01):
     log = (directory / "original.log").read_text(errors="replace")
     times = re.findall(r"^Time: (\d+)\s+(\S+)", log, re.M)
     snes = re.findall(r"^REPLAY_SNES (.*)$", log, re.M)
@@ -149,8 +149,8 @@ def observations(directory, channel):
         rows.append(row)
     centers = re.findall(r"^Mu:\s+(\S+) X_c:\s+(\S+)\s+(\S+)\s+(\S+)", log, re.M)
     if len(centers) != ADVANCES or not np.allclose(np.asarray(centers, dtype=float),
-                                                  (.01, -.25, 0., 0.), atol=1e-14, rtol=0):
-        failures.append("native viscosity or moment center does not match static_cylinder.in")
+                                                  (viscosity, -.25, 0., 0.), atol=1e-14, rtol=0):
+        failures.append("native viscosity or moment center does not match the cylinder controls")
     for warning in ("IBM Searching Fail!", "Nearest Cell Searching Error!", "PETSC ERROR:"):
         if warning in log:
             failures.append(f"original.log contains {log.count(warning)} occurrences of {warning}")
