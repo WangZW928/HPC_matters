@@ -169,6 +169,11 @@ Config read_config(std::string const& name)
     read_scalar(global,"mirror_remap",remap,false);
     if (remap != 0 && remap != 1) throw std::invalid_argument("ibm.mirror_remap requires 0 or 1");
     config.advance.mirror_remap = remap != 0;
+    int sweep = 0;
+    read_scalar(global,"open_sweep",sweep,false);
+    if (sweep != 0 && sweep != 1) throw std::invalid_argument("ibm.open_sweep requires 0 or 1");
+    if (sweep && !remap) throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
+    config.advance.open_sweep = sweep != 0;
     if (config.advance.stationary_increment && config.advance.persistent_increment) {
         throw std::runtime_error("IBM increment modes are mutually exclusive");
     }
@@ -378,6 +383,9 @@ Config read_config(std::string const& name)
         (global.contains("restart") && config.restart.empty()) ||
         (!config.restart.empty() && config.restart == config.checkpoint)) {
         throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
+    }
+    if (sweep && (config.y_stretch != 0 || config.rotor.enabled || rfsi || global.contains("bodies"))) {
+        throw std::invalid_argument("ibm.open_sweep requires a single translating body on a uniform grid");
     }
     if (config.y_stretch != 0) {
         if (global.contains("bodies") || config.thin || config.rotor.enabled ||

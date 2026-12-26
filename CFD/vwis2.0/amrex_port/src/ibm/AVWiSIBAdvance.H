@@ -79,6 +79,9 @@ struct AdvanceOptions {
     // the accepted fields and the residual sees immutable wall stresses.
     bool regular_les = false;
     RegularWallModel regular_wall = RegularWallModel::Disabled;
+    // Experimental translating body only. Requires mirror_remap. Smooth
+    // image changes and transfer relative momentum when centers switch.
+    bool open_sweep = false;
 };
 
 struct AdvanceReport {

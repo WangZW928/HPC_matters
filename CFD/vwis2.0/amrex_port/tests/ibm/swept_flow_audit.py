@@ -216,7 +216,7 @@ def interval(work, phase, n, polys, amplitude, old, new, regions):
     return summary, residuals, mean, new["relative"]
 
 
-def run_branch(command, folder, steps, polygons, amplitude, regions, high):
+def run_branch(command, folder, steps, polygons, amplitude, regions, high, extra=()):
     turn = steps//4
     folder.mkdir()
     options = [str(CASES/"oscillating_cylinder.in"), "ibm.surface=../cylinder.ucd",
@@ -227,7 +227,7 @@ def run_branch(command, folder, steps, polygons, amplitude, regions, high):
                 f"ibm.plot_dir={n}.plt", f"ibm.plot_interval={n}"]
         if history:
             args.append(f"ibm.restart={n-1}.chk")
-        run(command+options+args, folder, str(n))
+        run(command+options+list(extra)+args, folder, str(n))
         history += rows(folder/f"{n}.csv")
         require([r["step"] for r in history] == list(range(n+1)), "incomplete accepted trajectory")
         states.append(read_state(folder, n, history[-1]))
@@ -238,7 +238,7 @@ def run_branch(command, folder, steps, polygons, amplitude, regions, high):
             for i, phase in enumerate(PHASES)]
 
 
-def difference(phase, low, high, regions, writer):
+def difference(phase, low, high, regions, writer, check_open=True):
     """Separate the high-minus-low change into aperture and flow contributions."""
     ref, a, wa, ua = low
     test, b, wb, ub = high
@@ -249,7 +249,7 @@ def difference(phase, low, high, regions, writer):
     delta["flow_term"] = dt*net([.5*(x+y)*(v-u) for x, y, u, v in zip(wa, wb, ua, ub)])
     split = delta["relative"]-delta["gcl"]-delta["opening_term"]-delta["flow_term"]
     require(peak(split)/V < 1.e-13, "incomplete high-minus-low balance")
-    if phase == "turn":
+    if check_open and phase == "turn":
         require(max(x["new_relative_rate"] for x in test["links"][:2]) > 1.e-10,
                 "missing real flux on the newly coupled faces")
     for k, j, i in np.argwhere(regions["patch"]):
@@ -287,7 +287,7 @@ def compare(coarse, fine):
     return ratios
 
 
-def audit(args, work):
+def audit(args, work, extra=()):
     command = [] if args.ranks == 1 else ["mpiexec", "-n", str(args.ranks)]
     command.append(str(args.exe.resolve()))
     run([sys.executable, "-B", str(CASES/"make_cylinder.py"), "cylinder.ucd"], work, "mesh")
@@ -304,12 +304,12 @@ def audit(args, work):
                   command=command, scope="3-D accepted full-face rates, diagnostic aperture reweighting")
     branches = []
     for name, sign in (("low", -1), ("high", 1)):
-        data = run_branch(command, work/name, args.steps, polys, threshold+sign*EPS, regions, sign > 0)
+        data = run_branch(command, work/name, args.steps, polys, threshold+sign*EPS, regions, sign > 0, extra)
         report[name] = [entry[0] for entry in data]
         branches.append(data)
     with (work/"patch.csv").open("x", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=[])
-        report["difference"] = [difference(phase, a, b, regions, writer)
+        report["difference"] = [difference(phase, a, b, regions, writer, check_open=not extra)
                                 for phase, a, b in zip(PHASES, *branches)]
     if args.coarse:
         report["fine_over_coarse"] = compare(json.loads(args.coarse.read_text()), report)
@@ -320,6 +320,7 @@ def audit(args, work):
                   {key: r[key]["patch"]["max_rate"] for key in
                    ("full", "gcl", "binary", "endpoint", "relative", "linear")}, flush=True)
     (work/"summary.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
+    return report
 
 
 if __name__ == "__main__":

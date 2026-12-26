@@ -16,6 +16,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBRegularInterpolation.cpp
     src/ibm/AVWiSIBRegularMomentum.cpp
     src/ibm/AVWiSIBRegularWall.cpp
+    src/ibm/AVWiSIBOpenSweep.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
@@ -145,6 +146,7 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)
     set_tests_properties(avwis_ibm_remap PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
+    avwis_ibm_test(avwis_ibm_open_sweep tests/ibm/OpenSweepTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     add_test(NAME avwis_ibm_face_cli
@@ -199,6 +201,17 @@ if (BUILD_TESTING)
     add_test(NAME avwis_ibm_swept_volume
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
     if (avwis_numpy_import_result STREQUAL "0")
+        if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+            add_test(NAME avwis_ibm_open_fsi
+                COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_switch_restart.py"
+                    --cpu $<TARGET_FILE:avwis_ibm_flow> --open-sweep --cpu-only
+                    --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(avwis_ibm_open_fsi PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+        endif()
+        add_test(NAME avwis_ibm_open_flow
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/open_sweep_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --quick)
+        set_tests_properties(avwis_ibm_open_flow PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
         add_test(NAME avwis_ibm_swept_flow
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_flow_audit.py"
                 --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --steps 64)

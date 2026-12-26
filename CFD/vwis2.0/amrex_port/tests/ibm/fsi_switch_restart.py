@@ -14,19 +14,26 @@ def audit(args, work, initial, event, remap):
 
     def solve(name, command, first, last, *options):
         path = work/f"{name}.csv"
+        mode = ["ibm.open_sweep=1"] if args.open_sweep else []
         run(command+[str(CASES/"fsi_cylinder.in"), f"ibm.steps={last}", f"ibm.output={path}",
                      f"ibm.initial_displacement=0 {initial} 0", f"ibm.mirror_remap={int(remap)}",
-                     *options], work, name)
+                     *mode, *options], work, name)
         return read(path, first, last)
 
-    ref = solve("reference", [args.cpu], 0, 6)
+    def snapshot(name):
+        return [f"ibm.checkpoint={name}"] if args.open_sweep else []
+
+    second = [args.cpu] if args.cpu_only else ["mpiexec", "-n", str(args.ranks), args.mpi]
+    third = [args.cpu] if args.cpu_only else [args.cuda]
+    ref = solve("reference", [args.cpu], 0, 6, *snapshot("continuous"))
     translation(ref, initial, True)
     changed = [i for i, row in enumerate(ref) if row["newly_covered"] or row["newly_revealed"]]
     check(changed == [3] and ref[3][event] == 8, "expected an eight-cell switch on step three")
     prefix = solve("cpu", [args.cpu], 0, 2, "ibm.checkpoint=before")
-    middle = solve("mpi", ["mpiexec", "-n", str(args.ranks), args.mpi], 3, 3,
-                   "ibm.max_grid_size=8", "ibm.restart=before", "ibm.checkpoint=after")
-    tail = solve("cuda", [args.cuda], 4, 6, "ibm.max_grid_size=12", "ibm.restart=after")
+    middle = solve("middle" if args.cpu_only else "mpi", second, 3, 3, "ibm.max_grid_size=8",
+                   "ibm.restart=before", "ibm.checkpoint=after")
+    tail = solve("tail" if args.cpu_only else "cuda", third, 4, 6, "ibm.max_grid_size=12",
+                 "ibm.restart=after", *snapshot("resumed"))
     chain = prefix+middle+tail
     translation(chain, initial, True)
     maxima = {"structure": 0., "loads": 0., "other": 0.}
@@ -44,24 +51,51 @@ def audit(args, work, initial, event, remap):
                 group = "structure"
             maxima[group] = max(maxima[group], abs(a[key]-value))
             close(a[key], value, 1.e-8 if group == "loads" else 2.e-10, key, 1.e-10)
-    return dict(initial=initial, event=event, mirror_remap=remap, max_difference=maxima,
-                positions=[r["position_y"] for r in chain[2:5]],
-                lift=[r["Cl"] for r in chain[2:5]])
+    if args.open_sweep:
+        from regular_translation_restart import LIMITS, field
+        for key in ("Velocity", "Pressure", "Fx", "Fy", "Fz"):
+            error = field(work/"continuous", key)-field(work/"resumed", key)
+            maxima[key] = float(abs(error).max())
+            check(maxima[key] <= LIMITS[key], f"{event}: restart changed {key}")
+    keys = ("step", "position_y", "velocity_y", "pressure_force_y", "viscous_force_y",
+            "Cd", "Cl", "projection_iterations", "fsi_iterations", "fsi_residual",
+            "newly_covered", "newly_revealed")
+    return dict(initial=initial, event=event, mirror_remap=remap, open_sweep=args.open_sweep,
+                backends="cpu" if args.cpu_only else "cpu-mpi-cuda", max_difference=maxima,
+                positions=[r["position_y"] for r in chain[2:5]], lift=[r["Cl"] for r in chain[2:5]],
+                reference=[{k: r[k] for k in keys} for r in ref[2:5]],
+                resumed=[{k: r[k] for k in keys} for r in chain[2:5]],
+                fsi_iterations=[int(r["fsi_iterations"]) for r in chain])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("cpu", "mpi", "cuda", "work-root"):
-        parser.add_argument("--"+name, type=Path, required=True)
-    parser.add_argument("--ranks", type=int, default=4)
-    args = parser.parse_args()
-    if args.ranks < 2:
-        parser.error("use at least two MPI ranks")
     for name in ("cpu", "mpi", "cuda"):
-        setattr(args, name, str(getattr(args, name).resolve()))
+        parser.add_argument("--"+name, type=Path, required=name == "cpu")
+    parser.add_argument("--ranks", type=int, default=4)
+    parser.add_argument("--open-sweep", action="store_true", help="test the coupled open_sweep mode")
+    parser.add_argument("--cpu-only", action="store_true", help="change box layouts on the CPU")
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--work-root", type=Path)
+    destination.add_argument("--work", type=Path, help="retain checkpoints, CSVs and summary")
+    args = parser.parse_args()
+    if not args.cpu_only and (not args.mpi or not args.cuda or args.ranks < 2):
+        parser.error("provide MPI and CUDA executables and at least two ranks, or use --cpu-only")
+    for name in ("cpu", "mpi", "cuda"):
+        if getattr(args, name):
+            setattr(args, name, str(getattr(args, name).resolve()))
+    if args.work:
+        args.work = args.work.resolve()
+        args.work.mkdir(parents=True)
     results = []
-    for remap in (False, True):
+    for remap in ((True,) if args.open_sweep else (False, True)):
         for q, event in ((.0245, "newly_revealed"), (-.027, "newly_covered")):
-            with tempfile.TemporaryDirectory(dir=args.work_root.resolve()) as scratch:
-                results.append(audit(args, Path(scratch), q, event, remap))
+            if args.work:
+                scratch = args.work/(event+("-mirror" if remap else ""))
+                scratch.mkdir()
+                results.append(audit(args, scratch, q, event, remap))
+                (args.work/"summary.json").write_text(json.dumps(results, allow_nan=False, indent=2)+"\n")
+            else:
+                with tempfile.TemporaryDirectory(dir=args.work_root.resolve()) as scratch:
+                    results.append(audit(args, Path(scratch), q, event, remap))
     print(json.dumps(results, allow_nan=False, indent=2))

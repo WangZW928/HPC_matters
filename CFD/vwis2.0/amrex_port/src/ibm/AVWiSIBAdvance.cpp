@@ -5,6 +5,7 @@
 #include "AVWiSIBInterpolation.H"
 #include "AVWiSIBMappedAdvance.H"
 #include "AVWiSIBMappedLoads.H"
+#include "AVWiSIBOpenSweep.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBRegularProjection.H"
@@ -84,7 +85,16 @@ struct TilePlan {
     amrex::Gpu::DeviceVector<Interpolation> forced;
 };
 
-using Recovery = amrex::Gpu::DeviceVector<Interpolation>;
+struct ReleasingStencil {
+    IntVect cell;
+    ImageStencil shadow;
+    Real beta;
+};
+
+struct Recovery {
+    amrex::Gpu::DeviceVector<Interpolation> revealed;
+    amrex::Gpu::DeviceVector<ReleasingStencil> releasing;
+};
 
 struct GeometryPlan {
     explicit GeometryPlan(MultiFab mapped)
@@ -168,7 +178,8 @@ int neighboring_body(IntVect const& p, amrex::Array4<int const> const& solid)
 }
 
 void apply_interpolation(MultiFab& destination, MultiFab const& source,
-                         amrex::MFIter const& mfi, Recovery const& stencils, detail::WallView walls,
+                         amrex::MFIter const& mfi,
+                         amrex::Gpu::DeviceVector<Interpolation> const& stencils, detail::WallView walls,
                          WallLaw law)
 {
     if (stencils.empty()) {
@@ -197,6 +208,23 @@ void apply_interpolation(MultiFab& destination, MultiFab const& source,
         }
         for (int n = 0; n < 3; ++n) {
             output(entry.cell,n) = entry.stencil.velocity(input,n,wall.trace(n,entry.arm_a,entry.arm_b));
+        }
+    });
+}
+
+void release_stencils(MultiFab& velocity, MultiFab const& predicted,
+                      amrex::MFIter const& mfi, Recovery const& recovery, Vector wall)
+{
+    if (recovery.releasing.empty()) return;
+    auto const* entries = recovery.releasing.data();
+    auto const input = predicted.const_array(mfi);
+    auto const output = velocity.array(mfi);
+    amrex::ParallelFor(amrex::Long(recovery.releasing.size()),[=] AMREX_GPU_DEVICE(amrex::Long s) noexcept {
+        auto const& entry = entries[s];
+        for (int n = 0; n < 3; ++n) {
+            Real const trace = entry.shadow.velocity(input,n,wall[n]);
+            Real& value = output(entry.cell,n);
+            value = detail::sweep_rate(value,trace,entry.beta);
         }
     });
 }
@@ -297,11 +325,17 @@ struct detail::AdvanceImpl {
                                                std::vector<double> const& radii,
                                                std::vector<Recovery>& recovery,
                                                amrex::Long& recovery_fallbacks) const;
+    void prepare_releasing_stencils(GeometryPlan const& geometry_plan, Placement const& body, Real width,
+                                     std::vector<Recovery>& recovery) const;
     void prepare_velocity(GeometryPlan const& geometry_plan, std::vector<Recovery> const& recovery,
                           WallTable const& walls, WallLaw law);
     void predict_momentum(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls);
+    bool sweep_active(GeometryPlan const& geometry_plan) const noexcept
+    {
+        return options.open_sweep && plan && plan.get() != &geometry_plan;
+    }
     void require_initialized() const;
     void require_trial() const;
     BodyMotion const& single_motion() const;
@@ -414,6 +448,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.wallfunction && options.viscosity <= 0) {
         throw std::invalid_argument("IBM wallfunction requires positive viscosity");
     }
+    if (options.open_sweep && !options.mirror_remap) {
+        throw std::invalid_argument("IBM open_sweep requires mirror_remap");
+    }
     if (options.mirror_remap &&
         (bodies.size() != 1 || bodies.front().thin || options.wallfunction || options.viscosity <= 0 ||
          options.stationary_increment || options.persistent_increment)) {
@@ -520,7 +557,9 @@ bool detail::AdvanceImpl::active_box(amrex::Box const& box, Placement const& bod
 void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
                                        std::vector<Placement const*> const& active) const
 {
-    const amrex::Box region = amrex::grow(valid,image_radius);
+    // A donor losing its forcing status can lie image_radius cells
+    // from its target. Its former solid neighbor lies one cell farther.
+    const amrex::Box region = amrex::grow(valid,image_radius+int(options.open_sweep));
     const amrex::Box extended = amrex::grow(region,1);
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
@@ -905,7 +944,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
                 restore.push_back(image(p,body,source_tags.const_array()));
                 totals[6] += restore.back().stencil.method != ImageMethod::triangle;
             }
-            upload(restore,recovery[local]);
+            upload(restore,recovery[local].revealed);
         }
         if (active.empty()) {
             tile.host_tags.clear();
@@ -937,10 +976,14 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         }
     }
     next->tags.FillBoundary(geometry.periodicity(),false);
-    if (options.mirror_remap) next->distance.FillBoundary(geometry.periodicity(),false);
+    if (options.mirror_remap) {
+        next->distance.FillBoundary(geometry.periodicity(),false);
+    }
     if (next->owner) next->owner->FillBoundary(geometry.periodicity(),false);
     if (next->cuts) next->cuts->FillBoundary(geometry.periodicity(),false);
-    if (next->counts.thin_faces || options.legacy_regular) {
+    // A positive mobility preserves connectivity on unchanged masks.
+    bool const sweep_change = options.open_sweep && (!plan || totals[3] || totals[4]);
+    if (next->counts.thin_faces || options.legacy_regular || sweep_change) {
         require_outlet(geometry,next->tags,next->cuts.get(),[&](int local) {
             auto const& tags = next->tiles[local].host_tags;
             return tags.isAllocated() ? tags.const_array() : amrex::Array4<int const>{};
@@ -963,6 +1006,64 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     next->counts.fallback_stencils = totals[5];
     recovery_fallbacks = totals[6];
     return next;
+}
+
+void detail::AdvanceImpl::prepare_releasing_stencils(GeometryPlan const& geometry_plan,
+                                                     Placement const& body, Real width,
+                                                     std::vector<Recovery>& recovery) const
+{
+    // A crossing also changes the set of valid image donors. Continue
+    // the old constraint at the NEW pose using common regular donors.
+    // Fade it only where a former solid has freed the target or one
+    // of its donors. Keep these stencils local to this trial.
+    auto const& surface = *bodies.front().surface;
+    for (amrex::MFIter mfi(geometry_plan.tags); mfi.isValid(); ++mfi) {
+        int const local = mfi.LocalIndex();
+        auto const& previous = plan->tiles[local].host_tags;
+        auto const& current = geometry_plan.tiles[local].host_tags;
+        if (!previous.isAllocated() || !current.isAllocated()) continue;
+        auto const old = previous.const_array();
+        auto const now = current.const_array();
+        auto const donors = amrex::grow(mfi.validbox(),image_radius);
+        amrex::BaseFab<Real> weights(donors,1,amrex::The_Cpu_Arena());
+        auto const factor = weights.array();
+        amrex::BaseFab<int> shared(donors,1,amrex::The_Cpu_Arena());
+        auto const common = shared.array();
+        bool affected = false;
+        for (amrex::BoxIterator bit(donors); bit.ok(); ++bit) {
+            auto const q = bit();
+            common(q) = now(q) == regular_cell && old(q) == regular_cell ? regular_cell : unavailable_cell;
+            factor(q) = 1;
+            if (now(q) != regular_cell || old(q) == regular_cell) continue;
+            auto const adjacent = amrex::grow(amrex::Box(q,q),1);
+            for (amrex::BoxIterator src(adjacent); src.ok(); ++src) {
+                auto const p = src();
+                if (old(p) != solid_cell) continue;
+                Real const gap = surface.nearest(reference_point(p,body)).distance;
+                factor(q) = std::min(factor(q),sweep_factor(gap,width));
+            }
+            affected = affected || factor(q) < 1;
+        }
+        if (!affected) continue;
+        std::vector<ReleasingStencil> releasing;
+        for (amrex::BoxIterator bit(mfi.validbox()); bit.ok(); ++bit) {
+            auto const p = bit();
+            if (old(p) != forced_cell || now(p) == solid_cell) continue;
+            Real beta = factor(p);
+            if (now(p) == forced_cell) {
+                auto const s = image(p,body,now).stencil;
+                if (s.method != ImageMethod::wall_value) {
+                    for (auto const& donor : s.donors) beta = std::min(beta,factor(donor));
+                }
+            }
+            if (beta == 1) continue;
+            auto const shadow = image(p,body,shared.const_array()).stencil;
+            releasing.push_back({p,shadow,beta});
+        }
+        auto& target = recovery[local].releasing;
+        target.resize(releasing.size());
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice,releasing.begin(),releasing.end(),target.begin());
+    }
 }
 
 void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
@@ -988,8 +1089,15 @@ void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
         if (plan && !recovery.empty()) {
             // Recovery stencils were built from the new pose and the previous
             // owner; their samples exclude both old and newly covered solids.
-            apply_interpolation(start,accepted.velocity,mfi,recovery[mfi.LocalIndex()],wall,law);
+            apply_interpolation(start,accepted.velocity,mfi,recovery[mfi.LocalIndex()].revealed,wall,law);
         }
+    }
+    if (sweep_active(geometry_plan) &&
+        (geometry_plan.counts.newly_revealed || geometry_plan.counts.newly_covered)) {
+        auto const& old = accepted_motions.front();
+        auto const old_wall = wall_field(geometry,old.wall_velocity,old.rotor);
+        transfer_sweep_momentum(geometry,plan->tags,geometry_plan.tags,accepted.velocity,
+                                start,predicted,old_wall.base,walls.host.front().base);
     }
     fill_velocity_halos(geometry,start,inlet);
 }
@@ -1005,6 +1113,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
     const int x_low = geometry.Domain().smallEnd(0);
     const auto inv_dx = inv_spacing;
     const auto face_area = area;
+    bool const sweeping = sweep_active(geometry_plan);
     for (amrex::MFIter mfi(predicted); mfi.isValid(); ++mfi) {
         const auto wall = walls.view(mfi);
         const auto tags = geometry_plan.tags.const_array(mfi);
@@ -1012,6 +1121,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
         const auto cuts = cut_view(geometry_plan.cuts.get(),mfi);
         const auto old_cuts = cut_view(plan->cuts.get(),mfi);
         const auto old_flux = face_views(accepted.flux,mfi);
+        const auto beta = sweeping ? face_views(mobility,mfi) : FaceViews{};
         const auto u = start.const_array(mfi);
         const auto next = predicted.array(mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
@@ -1047,7 +1157,9 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
                                          || cut_face(old_cuts,face,d);
                         const Real speed = opened ? Real(0.5)*(u(p,d) + u(other,d))
                                                   : old_flux[d](face)/face_area[d];
-                        momentum_flux = speed * (speed*side >= 0 ? center : neighbor);
+                        momentum_flux = sweeping
+                            ? sweep_advection(speed,wall.first.base[d],beta[d](face),side,center,neighbor)
+                            : speed * (speed*side >= 0 ? center : neighbor);
                     }
                     balance += side*momentum_flux;
                     second_difference += neighbor - center;
@@ -1073,6 +1185,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
     }
     const bool advance_existing = bool(plan);
     const bool remap = options.mirror_remap;
+    bool const sweeping = sweep_active(geometry_plan);
     const auto previous_wall = remap && advance_existing
         ? wall_field(geometry,accepted_motions.front().wall_velocity,accepted_motions.front().rotor)
         : detail::WallField{};
@@ -1158,7 +1271,13 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                         const Real gap_sq = gap*gap;
                         // Keep a positive pressure coupling at nearly coincident centers.
                         inverse = amrex::max(Real(1.e-14),gap_sq/(gap_sq+Real(0.5)*diffusion_sq*weight));
-                        const Real trace = (a*a*u(left,d)+b*b*u(right,d))/weight;
+                        Real trace = (a*a*u(left,d)+b*b*u(right,d))/weight;
+                        if (sweeping) {
+                            // Fade only the wall-relative part of the image
+                            // trace. The implicit inverse already weights
+                            // the predictor and the pressure gradient.
+                            trace = sweep_rate(trace,wall.first.base[d],factor(right));
+                        }
                         integrated = inverse*integrated+(Real(1)-inverse)*face_area*trace;
                     }
                 } else if (advance_existing && !cut_face(old_cuts,right,d)
@@ -1181,6 +1300,8 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                     integrated = Real(0.5)*face_area*(u(left,d) + u(right,d));
                 }
                 flux(right) = integrated;
+                // The advector is complete. Each valid face now replaces
+                // only its own beta with the inverse used by projection.
                 if (remap) factor(right) = inverse;
             });
         }
@@ -1215,6 +1336,9 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& displacement = motion.displacement;
     auto const& wall = motion.wall_velocity;
     auto const& rotor = motion.rotor;
+    if (options.open_sweep && rotor.enabled) {
+        throw std::invalid_argument("IBM open_sweep requires a nonrotating body");
+    }
     if (options.surface_statistics && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
         throw std::invalid_argument("Surface statistics require a stationary body at its reference pose");
     }
@@ -1474,6 +1598,18 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         std::optional<amrex::Gpu::DeviceScalar<int>> invalid;
         if (!initialize && options.wallfunction) invalid.emplace(0);
         WallLaw const law{options.viscosity,options.roughness_size,invalid ? invalid->dataPtr() : nullptr};
+        bool const sweeping = sweep_active(geometry_plan);
+        if (sweeping) {
+            auto const& a = accepted_motions.front().displacement;
+            auto const& b = motions.front().displacement;
+            double const travel = std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+            double const width = std::max(travel,std::sqrt(options.viscosity*dt));
+            prepare_sweep_weights(geometry,geometry_plan.tags,geometry_plan.distance,width,mobility);
+            if (report.newly_revealed) {
+                Placement const body{0,bounds.front(),Pose(b,motions.front().rotor),0};
+                prepare_releasing_stencils(geometry_plan,body,width,recovery);
+            }
+        }
         prepare_velocity(geometry_plan,recovery,walls,law);
         if (initialize) {
             MultiFab::Copy(predicted,start,0,0,3,0);
@@ -1486,6 +1622,10 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
             apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
                                 walls.view(mfi),law);
+            if (sweeping && report.newly_revealed) {
+                release_stencils(candidate.velocity,predicted,mfi,recovery[mfi.LocalIndex()],
+                                 walls.host.front().base);
+            }
         }
         fill_velocity_halos(geometry,candidate.velocity,inlet);
         if (!initialize && (options.stationary_increment || options.persistent_increment)) {
