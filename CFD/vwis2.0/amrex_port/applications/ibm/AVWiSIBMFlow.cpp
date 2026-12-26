@@ -328,6 +328,11 @@ Config read_config(std::string const& name)
     } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
         throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
     }
+    int symmetry = 0;
+    read_scalar(global,"regular_symmetry",symmetry,false);
+    if (symmetry != 0 && symmetry != 1) throw std::invalid_argument("ibm.regular_symmetry requires 0 or 1");
+    if (symmetry && fsi) throw std::invalid_argument("ibm.regular_symmetry requires a stationary body");
+    config.advance.regular_symmetry = symmetry != 0;
     int refresh = 0;
     read_scalar(global,"regular_refresh",refresh,false);
     if (refresh != 0 && refresh != 1) throw std::invalid_argument("ibm.regular_refresh requires 0 or 1");

@@ -144,6 +144,7 @@ void trial(std::string const& mode, bool corner, bool balance, bool centered,
     auto const& mesh = model.mesh;
     AdvanceOptions options;
     options.legacy_regular = options.legacy_cn = options.regular_refresh = true;
+    options.regular_symmetry = centered;
     Advance flow(grid,cells,mapping,mesh,options);
     auto const init = flow.initialize(dt);
     auto const& tags = flow.tags();
@@ -166,7 +167,7 @@ void trial(std::string const& mode, bool corner, bool balance, bool centered,
         AdvanceReport cn{};
         if (k) {
             detail::predict_regular_cn(grid,tags,old->q,old->u,old->p,k == 1,options,dt,
-                                       rhs,candidate,next->q,next->u,cn,centered);
+                                       rhs,candidate,next->q,next->u,cn);
         }
         auto const before = observe(grid,tags,next->q);
         next->p.setVal(0);
@@ -177,7 +178,7 @@ void trial(std::string const& mode, bool corner, bool balance, bool centered,
         detail::recover_regular(grid,tags,next->q,next->u);
         // Preserve the inlet history. Only the low-y / high-x corner uses
         // the native padded input when corner=false at startup.
-        detail::regular_cn_halos(grid,next->u,old->u,options.inlet_velocity,!k && !corner,!k);
+        detail::regular_cn_halos(grid,next->u,old->u,options.inlet_velocity,!k,!k,corner);
         auto const post = observe(grid,tags,next->q);
         auto const force = legacy_face_loads(grid,{0,0,.25},tags,next->u,next->p,options.viscosity).cartesian;
         auto const& r = budget.projection;

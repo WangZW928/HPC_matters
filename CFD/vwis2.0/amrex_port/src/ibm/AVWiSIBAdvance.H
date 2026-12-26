@@ -71,6 +71,9 @@ struct AdvanceOptions {
     bool regular_refresh = false;
     // Native -imm value. Modes 2 and 3 require a fixed body and legacy_cn.
     int legacy_imm = 1;
+    // Static -imm 1 experiment. Reflect both outlet corners consistently and
+    // center a transverse CN derivative if both sides are obstructed.
+    bool regular_symmetry = false;
 };
 
 struct AdvanceReport {

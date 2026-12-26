@@ -100,6 +100,10 @@ if (BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/legacy_imm_audit.py"
                 --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(avwis_ibm_legacy_imm PROPERTIES TIMEOUT 300)
+        add_test(NAME avwis_ibm_regular_symmetry
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_symmetry_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_regular_symmetry PROPERTIES TIMEOUT 300)
         add_test(NAME avwis_ibm_regular_refresh
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_refresh_audit.py"
                 --exe $<TARGET_FILE:avwis_ibm_flow> --controls-only --work-root "${CMAKE_CURRENT_BINARY_DIR}")

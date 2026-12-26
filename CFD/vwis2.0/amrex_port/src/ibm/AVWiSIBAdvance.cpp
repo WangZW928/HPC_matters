@@ -357,6 +357,11 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.legacy_imm < 1 || options.legacy_imm > 3) {
         throw std::invalid_argument("legacy_imm requires 1, 2 or 3");
     }
+    if (options.regular_symmetry && (!options.legacy_cn || !options.legacy_regular ||
+        options.legacy_imm != 1 || options.projected_regular_start || translation != RegularTranslation::Disabled)) {
+        throw std::invalid_argument("regular_symmetry requires stationary legacy_regular, legacy_cn, "
+                                    "legacy_imm=1 and uniform startup");
+    }
     if (options.legacy_imm != 1 && (!options.legacy_regular || !options.legacy_cn ||
         options.projected_regular_start || options.regular_refresh || translation != RegularTranslation::Disabled)) {
         throw std::invalid_argument("legacy_imm 2/3 requires stationary legacy_regular and legacy_cn "
@@ -1487,7 +1492,8 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     if (options.legacy_cn) {
         candidate.cn_seed = initialize;
-        regular_cn_halos(geometry,candidate.velocity,initialize ? start : accepted.velocity,inlet,initialize);
+        regular_cn_halos(geometry,candidate.velocity,initialize ? start : accepted.velocity,
+                         inlet,initialize,false,options.regular_symmetry);
     }
     fill_pressure_halos(geometry,candidate.pressure,options.legacy_regular);
     fill_flux_halos(geometry,candidate.flux,inlet,area,metric);
@@ -1690,7 +1696,7 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     fill_velocity_halos(grid,state.velocity,inlet,impl_->options.legacy_cn);
     if (impl_->options.legacy_cn) {
         detail::regular_cn_halos(grid,state.velocity,state.cn_seed ? impl_->start : state.velocity,
-                                 inlet,state.cn_seed,true);
+                                 inlet,state.cn_seed,true,impl_->options.regular_symmetry);
     }
     fill_pressure_halos(grid,state.pressure,impl_->options.legacy_regular);
     fill_flux_halos(grid,state.flux,inlet,impl_->area);

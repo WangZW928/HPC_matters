@@ -142,7 +142,7 @@ Real evaluate(amrex::Geometry const& geometry, MultiFab const& tags, Faces const
 } // namespace
 
 void regular_cn_halos(amrex::Geometry const& geometry, MultiFab& velocity, MultiFab const& previous,
-                      Real inlet, bool seed, bool restore)
+                      Real inlet, bool seed, bool restore, bool symmetric_corner)
 {
     velocity.FillBoundary(0,3,IntVect(1),geometry.periodicity());
     auto const lo = geometry.Domain().smallEnd();
@@ -160,7 +160,7 @@ void regular_cn_halos(amrex::Geometry const& geometry, MultiFab& velocity, Multi
                         Real const uniform = n == 0 ? inlet : 0;
                         v(i,j,k,n) = seed ? uniform : 2*uniform-old(lo[0],j,k,n);
                     }
-                } else if (seed && i > hi[0] && j < lo[1]) {
+                } else if (seed && !symmetric_corner && i > hi[0] && j < lo[1]) {
                     // The initial Contra2Cart sweep visits the low-J slip
                     // wall before refreshing the high-K outlet. Reflect the
                     // supplied exterior value, as in the native K,J,I loop.
@@ -178,10 +178,11 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
                         Faces const& old_flux, MultiFab const& old_velocity, MultiFab const& old_pressure,
                         bool from_seed, AdvanceOptions const& options, Real dt,
                         MultiFab& old_rhs, MultiFab& trial_rhs, Faces& flux,
-                        MultiFab& velocity, AdvanceReport& report, bool centered_blocked)
+                        MultiFab& velocity, AdvanceReport& report)
 {
     Real const h = geometry.CellSize(0);
     Real const nu_h = h*options.viscosity;
+    bool const centered_blocked = options.regular_symmetry;
     Faces defect;
     for (int d = 0; d < 3; ++d) {
         defect[d].define(flux[d].boxArray(),flux[d].DistributionMap(),1,0);
