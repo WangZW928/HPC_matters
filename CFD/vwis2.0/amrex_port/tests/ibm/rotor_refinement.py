@@ -26,12 +26,15 @@ def evaluate(path, steps, width):
             "switches": int(sum(r["newly_covered"]+r["newly_revealed"] for r in rows))}
 
 
-def study(work, exe):
+def study(work, exe, fine=False):
     if exe:
         work.mkdir(parents=True)
         subprocess.run([sys.executable, str(CASES/"make_rotor.py"), "rotor.ucd"], cwd=work, check=True)
     results = []
-    for width, steps in ((36,144), (54,144), (72,144), (72,72)):
+    cases = [(36,144), (54,144), (72,144), (72,72)]
+    if fine:
+        cases.extend((width,288) for width in (36,54,72))
+    for width, steps in cases:
         path = work/f"held-{width}-{steps}.csv"
         if exe:
             dt = 0.36/steps
@@ -50,6 +53,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--exe", type=Path, help="omit to read existing matched-release histories")
+    parser.add_argument("--fine", action="store_true", help="also run 288 steps on each grid")
     args = parser.parse_args()
-    print(json.dumps(study(args.work.resolve(), args.exe.resolve() if args.exe else None),
+    print(json.dumps(study(args.work.resolve(), args.exe.resolve() if args.exe else None, args.fine),
                      indent=2, allow_nan=False))
