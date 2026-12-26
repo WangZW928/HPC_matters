@@ -15,6 +15,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBInterpolation.cpp
     src/ibm/AVWiSIBRegularInterpolation.cpp
     src/ibm/AVWiSIBRegularMomentum.cpp
+    src/ibm/AVWiSIBRegularWall.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
@@ -81,6 +82,9 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_flow PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_regular_momentum tests/ibm/RegularMomentumTest.cpp)
+    add_executable(avwis_ibm_regular_wall_replay EXCLUDE_FROM_ALL tests/ibm/RegularWallReplay.cpp)
+    target_link_libraries(avwis_ibm_regular_wall_replay PRIVATE avwis_ibm)
+    avwis_enable_cuda(avwis_ibm_regular_wall_replay DEVICE_LINK tests/ibm/RegularWallReplay.cpp)
     # Paired initialization study uses external reference trajectories.
     add_executable(avwis_ibm_regular_seed EXCLUDE_FROM_ALL tests/ibm/RegularSeedStudy.cpp)
     target_link_libraries(avwis_ibm_regular_seed PRIVATE avwis_ibm)

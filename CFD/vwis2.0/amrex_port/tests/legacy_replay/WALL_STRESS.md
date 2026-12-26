@@ -122,3 +122,44 @@ exactly and recovers both residual fields with a maximum error of
 3.47e-18. Applying the same rule afresh to each candidate changes the
 second residual by up to 2.241e-9 at Re=100. `report.json` keeps those
 differences separate from the residual reconstruction errors.
+
+## Reconstruct the wall fields independently
+
+Use the instrumented output from the same run and the same shell.
+This second comparison takes the old Cartesian velocity, pressure and
+mask plus the first two candidate velocities from the native program.
+The friction history starts at zero and is advanced by the port. The
+body mesh is generated again and checked against all original nodes
+and triangles. No native normal, image donor, gradient, eddy viscosity
+or wall stress is passed into the C++ implementation.
+
+```bash
+cmake --build "$build" --parallel 4 --target avwis_ibm_regular_wall_replay
+python3 -B "$fixture/regular_wall_audit.py" --probe "$job/wall" \
+    --work "$job/field-results" --exe "$build/avwis_ibm_regular_wall_replay" \
+    --size 48 8 --ranks 1
+```
+
+The first layout uses one box. The second uses 24 boxes and crosses
+the cylinder with multiple box boundaries. Use four MPI ranks for the
+distributed run. On both layouts the test compares the complete
+eddy viscosity, local velocity, friction velocity, two copies of every
+exposed face, and the ordinary traction on every regular-cell face.
+At each evaluation it checks both the recorded native wall residual
+and the independent result using the current candidate only. The
+history-dependent cache exists solely in the replay executable.
+
+Two native indexing details matter. `ImmersedBoundary.C` prepends cells
+during the K,J,I traversal. The port resolves strictly earlier donor
+dependencies in parallel layers and uses the pre-visit velocity elsewhere.
+On the two exterior I planes, the original near-body padding keeps
+tag 2. Only the interior loop converts it to 1. The wall-model transverse
+gradient in `Compute1_du_*` treats this padding as blocked at 1.1.
+The ordinary velocity and LES gradients use 0.1 for both tags.
+The Python check inspects both native padding planes, so changing this
+assumption fails explicitly.
+
+These are four advances at two particular Reynolds numbers on an
+extruded cylinder. They check the operators for the recorded inputs.
+They do not establish the order of accuracy of a high-Re flow or the
+behavior of moving, rough, skew-grid or multi-body walls.
