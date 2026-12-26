@@ -252,3 +252,7 @@ weak loads must lie within half a digit of the native `%.6e` output.
 The absolute force limits are `5e-8`, `5e-5`, `5e-8`, `5e-8`, respectively.
 The moving-wall force history and later structural comparisons quantify
 differences and do not certify matching coupled solutions.
+
+The [joint checkpoint replay](JOINT_RESTART.md) uses instrumented native
+states, including the old inlet and the preceding physical structure
+state, to restart the fixed-tag weak cylinder on CPU, MPI and CUDA.

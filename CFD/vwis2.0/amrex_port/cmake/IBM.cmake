@@ -45,6 +45,10 @@ if (BUILD_TESTING)
     endfunction()
 
     if (NOT AMReX_CUDA AND NOT AMReX_MPI)
+        # CPU writer for the native weak-coupling cylinder only.
+        # joint_restart.py verifies the original PETSc run before conversion.
+        add_executable(avwis_ibm_joint_checkpoint EXCLUDE_FROM_ALL tests/legacy_replay/JointCheckpoint.cpp)
+        target_link_libraries(avwis_ibm_joint_checkpoint PRIVATE avwis_ibm)
         add_executable(avwis_ibm_threshold_probe tests/ibm/ThresholdProbe.cpp)
         add_dependencies(avwis_ibm_checks avwis_ibm_threshold_probe)
         target_link_libraries(avwis_ibm_threshold_probe PRIVATE avwis_ibm)
