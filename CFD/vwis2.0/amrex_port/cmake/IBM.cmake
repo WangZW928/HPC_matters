@@ -76,6 +76,10 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_flow PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_regular_momentum tests/ibm/RegularMomentumTest.cpp)
+    # Paired initialization study uses external reference trajectories.
+    add_executable(avwis_ibm_regular_seed EXCLUDE_FROM_ALL tests/ibm/RegularSeedStudy.cpp)
+    target_link_libraries(avwis_ibm_regular_seed PRIVATE avwis_ibm)
+    avwis_enable_cuda(avwis_ibm_regular_seed DEVICE_LINK tests/ibm/RegularSeedStudy.cpp)
     add_test(NAME avwis_ibm_regular_cn
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_momentum_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
@@ -167,6 +171,12 @@ if (BUILD_TESTING)
 
     add_test(NAME avwis_ibm_swept_volume
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
+    if (avwis_numpy_import_result STREQUAL "0")
+        add_test(NAME avwis_ibm_swept_flow
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_flow_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --steps 64)
+        set_tests_properties(avwis_ibm_swept_flow PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+    endif()
     add_test(NAME avwis_ibm_swept_projection
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_projection.py" --quick)
     set_tests_properties(avwis_ibm_swept_projection PROPERTIES TIMEOUT 60 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
