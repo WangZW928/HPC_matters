@@ -311,6 +311,12 @@ Config read_config(std::string const& name)
     } else if (global.contains("regular_start")) {
         throw std::invalid_argument("ibm.regular_start requires ibm.projection_scheme=legacy_regular");
     }
+    if (global.contains("legacy_imm")) {
+        if (!config.advance.legacy_regular) {
+            throw std::invalid_argument("ibm.legacy_imm requires ibm.projection_scheme=legacy_regular");
+        }
+        read_scalar(global,"legacy_imm",config.advance.legacy_imm);
+    }
     std::string momentum = "explicit";
     read_scalar(global,"momentum_scheme",momentum,false);
     if (momentum == "legacy_cn") {

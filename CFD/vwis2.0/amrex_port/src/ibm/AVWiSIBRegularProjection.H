@@ -7,13 +7,14 @@ namespace avwis::ibm::detail {
 
 enum class RegularRepair {
     interface_flux, // VolumeFlux, -imm 1
-    legacy_outlet   // AddIBMFluxtoOutlet, -imm 2. Incompatible RHS fails.
+    legacy_outlet,  // AddIBMFluxtoOutlet, -imm 2. Incompatible RHS fails.
+    zero_interface  // VolumeFlux(Vec,...), -imm 3. All regular/forced faces.
 };
 
 struct RegularFaceReport {
     amrex::Long regular_to_forced{};
     amrex::Long forced_to_regular{};
-    amrex::Long selected{};
+    amrex::Long selected{}; // Every interface face in -imm 3, otherwise above threshold.
     double raw_flux{};
     double clipped_flux{};
     double corrected_flux{};
@@ -47,7 +48,8 @@ RegularReport project_regular(amrex::Geometry const& geometry, amrex::MultiFab c
 // and maximum divergence. No face correction or pressure solve is applied.
 RegularReport regular_seed_report(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                                   amrex::Array<amrex::MultiFab,3> const& flux,
-                                  amrex::MultiFab const& pressure, double dt);
+                                  amrex::MultiFab const& pressure, double dt,
+                                  RegularRepair repair = RegularRepair::interface_flux);
 
 } // namespace avwis::ibm::detail
 

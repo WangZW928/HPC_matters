@@ -21,7 +21,7 @@ ImageStencil regular_stencil(amrex::IntVect const& cell, Vec const& spacing,
                              Vec const& wall_to_cell,
                              amrex::Array4<amrex::Real const> const& tags = {});
 
-// Diagnostic -imm 1 initialization, one fixed closed body, zero wall velocity.
+// Native -imm 1/2/3 initialization, one fixed closed body, zero wall velocity.
 // Velocity and integrated face flux are the pre-IBM restart fields, including
 // their solid values. Supply synchronized faces and one valid tag halo (z is
 // periodic). The velocity halo is filled internally before sampling. Output
@@ -30,12 +30,15 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
                                               amrex::MultiFab const& tags,
                                               amrex::Array<amrex::MultiFab,3>& flux,
                                               amrex::MultiFab& velocity,
-                                              SurfaceSearch const& surface);
+                                              SurfaceSearch const& surface,
+                                              bool zero_forced_flux = false);
 
 // Average the normal velocity at each face touching a forcing point.
+// In -imm 3 set that face to zero instead, including both internal sides.
 // Preserve every other face. Update inter-box and periodic copies.
 void refresh_regular_faces(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
-                           amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& velocity);
+                           amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& velocity,
+                           bool zero_forced_flux = false);
 
 // Contra2Cart: recover tag 0, retain tag 1 and either retain or zero tag 3.
 // The mask is fixed, with the same disjoint layouts as initialize_regular.

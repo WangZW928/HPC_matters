@@ -72,7 +72,9 @@ done
     ibm.load_scheme=legacy_faces ibm.momentum_scheme=legacy_cn
 ~~~
 
-`regular_projected` 表示该行是否做过投影。均匀启动的第 0 行保留实际初始散度。此模式的 `divergence` 只统计普通流体。`wall_flux_error` 仍测量固体交界网格面的最大绝对通量。原版初始化在强制层与固体间留下非零通量，这些面不参加普通流体压力投影。不要用此模式的散度判断该处是否无穿透。其他字段见[投影说明](../../tests/legacy_replay/REGULAR_PROJECTION.md)，三组差值见[移植记录](../../../_Docs/verification/IBM与FSI移植记录.md#近壁插值和启动方式对整段流场的影响)。
+`regular_projected` 表示该行是否做过投影。均匀启动的第 0 行保留实际初始散度。此模式的 `divergence` 只统计普通流体。`wall_flux_error` 仍测量固体交界网格面的最大绝对通量。原版 `-imm 1` 和 `-imm 2` 初始化在强制层与固体间留下非零通量，这些面不参加普通流体压力投影。不要用此模式的散度判断该处是否无穿透。其他字段见[投影说明](../../tests/legacy_replay/REGULAR_PROJECTION.md)，三组差值见[移植记录](../../../_Docs/verification/IBM与FSI移植记录.md#近壁插值和启动方式对整段流场的影响)。
+
+在上述 CN 命令末尾增加 `ibm.legacy_imm=2` 或 `ibm.legacy_imm=3`，可以切换到原版的出口补偿或强迫面通量清零。省略该参数时保持模式 1。模式 2 和 3 要求均匀启动、静止单体、固定标记且不逐步刷新。不同模式的检查点不能互换。模式 2 如产生与压力方程不相容的净流量，本步将被拒绝。模式 3 保留强迫点速度，清零与强迫点相邻的所有面通量。三种方法的压力和载荷有明显差别，详见[原场对照](../../../_Docs/verification/静止圆柱原版动量.md#三种界面处理的原场对照)。
 
 静止体还可显式开启 `ibm.regular_refresh=1`，每步从已接受的速度更新近壁插值。此项仅供[控制试验](../../../_Docs/verification/浸入边界载荷加密.md#在同一初场上重算强迫点)。它要求上述 CN 组合，禁止 FSI。原版静止体只在初始化时做一次插值，默认值 0 保留该行为。两种配置的检查点不能互换。
 

@@ -354,6 +354,14 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("Invalid IBM advance options");
     }
     auto const translation = options.regular_translation;
+    if (options.legacy_imm < 1 || options.legacy_imm > 3) {
+        throw std::invalid_argument("legacy_imm requires 1, 2 or 3");
+    }
+    if (options.legacy_imm != 1 && (!options.legacy_regular || !options.legacy_cn ||
+        options.projected_regular_start || options.regular_refresh || translation != RegularTranslation::Disabled)) {
+        throw std::invalid_argument("legacy_imm 2/3 requires stationary legacy_regular and legacy_cn "
+                                    "with uniform startup and no regular_refresh");
+    }
     if (options.regular_refresh && (!options.legacy_cn || !options.legacy_regular ||
         options.projected_regular_start || translation != RegularTranslation::Disabled)) {
         throw std::invalid_argument("regular_refresh requires stationary legacy_regular, legacy_cn and uniform startup");
@@ -1315,7 +1323,7 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
             refresh_regular_wall(geometry_plan,walls,true);
         } else {
             auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
-                                                    *bodies.front().surface);
+                                                    *bodies.front().surface,options.legacy_imm == 3);
             report.regular_rejected_stencils = initial.rejected;
         }
     } else if (options.legacy_cn) {
@@ -1366,15 +1374,18 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
         }
     }
 
+    auto const repair = options.legacy_imm == 3 ? RegularRepair::zero_interface :
+                        options.legacy_imm == 2 ? RegularRepair::legacy_outlet :
+                                                  RegularRepair::interface_flux;
     RegularReport budget;
     report.regular_projected = !initialize || options.projected_regular_start;
     if (report.regular_projected) {
         budget = project_regular(geometry,tags,state.flux,state.pressure,dt,
-                                 options.projection_tolerance,options.projection_max_iterations);
+                                 options.projection_tolerance,options.projection_max_iterations,repair);
         if (!initialize) MultiFab::Add(state.pressure,accepted.pressure,0,0,1,0);
         recover_regular(geometry,tags,state.flux,state.velocity,translate);
     } else {
-        budget = regular_seed_report(geometry,tags,state.flux,state.pressure,dt);
+        budget = regular_seed_report(geometry,tags,state.flux,state.pressure,dt,repair);
     }
     report.projection = budget.projection;
     for (auto const& f : budget.faces) {

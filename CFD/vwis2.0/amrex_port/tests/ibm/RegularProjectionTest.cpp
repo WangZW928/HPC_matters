@@ -152,6 +152,40 @@ void manufactured(Geometry const& geometry, MultiFab& tags, Faces& q, MultiFab& 
               r.projection.outlet_flux == 2. && r.projection.divergence <= tolerance,
               "wrong signed flux repair or outlet balance");
     }
+    // The -imm 3 branch zeroes both orientations, even for nonzero
+    // predictor data. Keep forced/forced and solid/solid internal signals.
+    for (int d = 0; d < 3; ++d) {
+        for (MFIter mfi(q[d]); mfi.isValid(); ++mfi) {
+            auto const f = q[d].array(mfi);
+            ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                Real value = 0.;
+                if (d == 0 && j == 15 && k == 1) {
+                    if (i == 16) value = .02;
+                    if (i == 32) value = .01;
+                }
+                if (d == 1 && i == 22 && k == 1) {
+                    if (j == 12) value = -1.e-12;
+                    if (j == 20) value = .01;
+                }
+                if (d == 2 && j == 15 && k == 1) {
+                    if (i == 16) value = .03;
+                    if (i == 17) value = -.04;
+                }
+                f(i,j,k) = value;
+            });
+        }
+    }
+    auto const zero = project_regular(geometry,tags,q,pressure,dt,tolerance,limit,
+                                      RegularRepair::zero_interface);
+    check(zero.selected_area == 192*h*h && zero.correction_velocity == 0. &&
+          zero.outlet_change == 0. && zero.projection.divergence == 0. &&
+          zero.faces[0].corrected_flux == 0. && zero.faces[1].corrected_flux == 0. &&
+          std::abs(zero.faces[0].raw_flux-.01) < 1.e-14 &&
+          std::abs(zero.faces[1].raw_flux+.01+1.e-12) < 1.e-14,
+          "wrong zero-interface projection");
+    check(q[0].norminf() == 0. && q[1].norminf() == 0. && pressure.norminf() == 0. &&
+          q[2].min(0) == -.04 && q[2].max(0) == .03,
+          "zero-interface projection changed the wrong faces");
 }
 
 // A small test fixture contains double arrays reordered by regular_projection.py.

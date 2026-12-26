@@ -138,7 +138,8 @@ ImageStencil regular_stencil(IntVect const& cell, Vec const& spacing,
 
 RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
                                               MultiFab const& tags, Faces& flux,
-                                              MultiFab& velocity, SurfaceSearch const& surface)
+                                              MultiFab& velocity, SurfaceSearch const& surface,
+                                              bool zero_forced_flux)
 {
     auto const area = validate(geometry,tags,flux,velocity);
     auto const& domain = geometry.Domain();
@@ -208,13 +209,13 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
             }
         });
     }
-    refresh_regular_faces(geometry,tags,flux,velocity);
+    refresh_regular_faces(geometry,tags,flux,velocity,zero_forced_flux);
     recover(tags,flux,velocity,area,false);
     return {totals[0],totals[1]};
 }
 
 void refresh_regular_faces(amrex::Geometry const& geometry, MultiFab const& tags,
-                           Faces& flux, MultiFab& velocity)
+                           Faces& flux, MultiFab& velocity, bool zero_forced_flux)
 {
     auto const area = validate(geometry,tags,flux,velocity);
     auto const& domain = geometry.Domain();
@@ -231,7 +232,7 @@ void refresh_regular_faces(amrex::Geometry const& geometry, MultiFab const& tags
                 auto left = right;
                 --left[d];
                 if (t(left) == forced_cell || t(right) == forced_cell) {
-                    q(right) = Real(.5)*area[d]*(u(left,d)+u(right,d));
+                    q(right) = zero_forced_flux ? 0. : Real(.5)*area[d]*(u(left,d)+u(right,d));
                 }
             });
         }

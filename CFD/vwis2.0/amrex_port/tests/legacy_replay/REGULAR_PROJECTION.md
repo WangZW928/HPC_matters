@@ -39,7 +39,8 @@ adds `(Qin - Qout) A / sum(Aout)` to every outlet face, following
 `BcsUtility::FormBcs(ti,1)`. Volume flux is integrated and positive along
 increasing indices. For an internal face between a regular and a forced
 cell, the outward sign `s` is +1 for a regular left cell and -1 for a
-regular right cell. `PoissonSolver::VolumeFlux` zeroes interface fluxes
+regular right cell. With `-imm 1` and `-imm 2`, `PoissonSolver::VolumeFlux`
+zeroes interface fluxes
 whose magnitude is at most `1e-10`. On the remaining interface, let
 `F = sum(s q)`. The regular-domain balance is `Qout - Qin + F`.
 
@@ -49,7 +50,13 @@ whose magnitude is at most `1e-10`. On the remaining interface, let
   outlet. With the sign above that leaves a net `2F` for this geometry.
   The manufactured check exercises both signs of F and requires the
   incompatible RHS to be rejected. The separate `balanced_outlet` experiment
-  subtracts F. It is a conservation check, not a native run.
+  subtracts F as a separate conservation check.
+* With `-imm 3` the native initializer multiplies the flux by zero when
+  either cell is forced. This includes forced/forced and forced/solid
+  pairs. Interpolation still sets the forced Cartesian velocities. At
+  projection, the other overload of `VolumeFlux` counts every
+  regular/forced interface and sets either orientation to zero. The
+  pressure correction acts on regular/regular pairs as in the other modes.
 
 On each regular-to-regular link the update is
 `q_new = q_repaired - dt h (phi_right - phi_left)` for `h = 0.125`,
@@ -112,9 +119,10 @@ low-side cell owner and counts the inlet separately. It audits compatibility
 before PCG and fixes the pressure gauge before recomputing divergence on the
 actual corrected flux. The test exercises ±F on faces shared by boxes, exact
 threshold clipping, two block sizes, a zero-area case and failure before
-output replacement. The native comparison covers `-imm 1`. Only manufactured
-data exercise the `-imm 2` incompatibility. The default driver projection still covers
-both regular and forced cells.
+output replacement. The standalone projection probe uses `-imm 1` for its
+native comparison. [The full CN audit](LEGACY_IMM.md) covers all three
+modes and an incompatible `-imm 2` input with an offset cylinder. The
+default driver projection still covers both regular and forced cells.
 
 ## Stationary driver experiment
 
@@ -164,7 +172,7 @@ Only the regular mode appends these columns to its grid-face load CSV.
 | `regular_projected` | One when a pressure projection ran, including a zero-iteration solve |
 | `regular_rejected_stencils` | Initial first-triangle rejections, zero when no interpolation runs |
 | `regular_raw_flux` | Signed IBM flux before clipping |
-| `regular_selected_area` | Interface area passing the strict flux cutoff |
+| `regular_selected_area` | Interface area passing the strict flux cutoff in modes 1 and 2, full interface area in mode 3 |
 | `regular_corrected_flux` | Signed IBM flux after repair, or the input value at unprojected startup |
 | `regular_outlet_change` | Integrated outlet correction |
 | `regular_net` | Net outward flux over regular cells before PCG or at unprojected startup |
@@ -252,7 +260,3 @@ weak loads must lie within half a digit of the native `%.6e` output.
 The absolute force limits are `5e-8`, `5e-5`, `5e-8`, `5e-8`, respectively.
 The moving-wall force history and later structural comparisons quantify
 differences and do not certify matching coupled solutions.
-
-The [joint checkpoint replay](JOINT_RESTART.md) uses instrumented native
-states, including the old inlet and the preceding physical structure
-state, to restart the fixed-tag weak cylinder on CPU, MPI and CUDA.

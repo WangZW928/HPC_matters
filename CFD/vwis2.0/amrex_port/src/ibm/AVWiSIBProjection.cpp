@@ -388,7 +388,7 @@ int outward_sign(Real left, Real right)
 }
 
 void regular_budget(MultiFab const& tags, Faces const& flux, Grid const& grid,
-                    detail::RegularReport& report, bool after)
+                    detail::RegularReport& report, bool after, detail::RegularRepair repair)
 {
     using namespace amrex;
     for (int d = 0; d < 3; ++d) {
@@ -409,7 +409,8 @@ void regular_budget(MultiFab const& tags, Faces const& flux, Grid const& grid,
                 Real const r = high && d != 2 ? l : at(mask,right);
                 Real const value = at(q,right);
                 int const sign = outward_sign(l,r);
-                bool const selected = sign && std::abs(value) > clip_threshold;
+                bool const selected = sign && (repair == detail::RegularRepair::zero_interface ||
+                                                 std::abs(value) > clip_threshold);
                 bool const invalid = (d == 0 && (low || high) && l != regular_tag) ||
                                      (d == 2 && high && l != r) ||
                                      (l == regular_tag && r == 3) || (l == 3 && r == regular_tag);
@@ -458,7 +459,7 @@ void prepare_regular(MultiFab const& tags, Faces const& flux, Grid const& grid,
         MultiFab::Copy(base[d],flux[d],0,0,1,0);
         base[d].OverrideSync(period);
     }
-    regular_budget(tags,base,grid,report,false);
+    regular_budget(tags,base,grid,report,false,repair);
     Real total = 0;
     for (auto const& f : report.faces) total += f.clipped_flux;
     report.outlet_change = report.inlet-report.outlet_before;
@@ -468,7 +469,7 @@ void prepare_regular(MultiFab const& tags, Faces const& flux, Grid const& grid,
         // Native +F doubles a nonzero imbalance in this outward convention.
         // The compatibility check below must reject it before a pressure solve.
         report.outlet_change += total;
-    } else {
+    } else if (repair != detail::RegularRepair::zero_interface) {
         throw std::runtime_error("Invalid IBM regular repair mode");
     }
     Real const outlet = report.outlet_change /
@@ -497,7 +498,8 @@ void prepare_regular(MultiFab const& tags, Faces const& flux, Grid const& grid,
                     int const sign = outward_sign(l,r);
                     if (sign) {
                         Real const value = q(i,j,k);
-                        q(i,j,k) = std::abs(value) > clip_threshold
+                        q(i,j,k) = repair != detail::RegularRepair::zero_interface &&
+                                   std::abs(value) > clip_threshold
                             ? value-sign*grid.area[d]*correction : 0;
                     }
                 }
@@ -505,7 +507,7 @@ void prepare_regular(MultiFab const& tags, Faces const& flux, Grid const& grid,
         }
         base[d].OverrideSync(period);
     }
-    regular_budget(tags,base,grid,report,true);
+    regular_budget(tags,base,grid,report,true,repair);
 }
 
 void fix_gauge(MultiFab const& tags, MultiFab& p, amrex::Long cells)
@@ -676,11 +678,12 @@ detail::RegularReport detail::project_regular(amrex::Geometry const& geometry, M
 
 detail::RegularReport detail::regular_seed_report(amrex::Geometry const& geometry,
                                                   MultiFab const& tags, Faces const& flux,
-                                                  MultiFab const& pressure, double dt)
+                                                  MultiFab const& pressure, double dt,
+                                                  RegularRepair repair)
 {
     auto const grid = validate(geometry,tags,flux,pressure,{},dt,1,1);
     RegularReport report{};
-    regular_budget(tags,flux,grid,report,false);
+    regular_budget(tags,flux,grid,report,false,repair);
     for (auto& f : report.faces) f.corrected_flux = f.raw_flux;
     WallTable const fixed({WallField{}});
     report_fluxes(tags,flux,grid,fixed,report.projection,nullptr);

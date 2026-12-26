@@ -89,6 +89,10 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_cn PROPERTIES TIMEOUT 300)
     if (avwis_numpy_import_result STREQUAL "0")
+        add_test(NAME avwis_ibm_legacy_imm
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/legacy_imm_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_legacy_imm PROPERTIES TIMEOUT 300)
         add_test(NAME avwis_ibm_regular_refresh
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_refresh_audit.py"
                 --exe $<TARGET_FILE:avwis_ibm_flow> --controls-only --work-root "${CMAKE_CURRENT_BINARY_DIR}")

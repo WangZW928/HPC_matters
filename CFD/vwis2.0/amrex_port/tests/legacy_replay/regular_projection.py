@@ -102,7 +102,7 @@ class Regular:
                 "ibm": sum(signed), "net": outlet-inlet+sum(signed)}
 
     def repair(self, predicted, mode):
-        require(mode in ("imm1", "imm2", "balanced_outlet"), "unknown repair mode")
+        require(mode in ("imm1", "imm2", "imm3", "balanced_outlet"), "unknown repair mode")
         q = [a.copy() for a in predicted]
         require(all(np.isfinite(a).all() for a in q), "nonfinite predictor")
         before = self.budget(q)
@@ -111,7 +111,7 @@ class Regular:
         masks = []
         for d, s in enumerate(self.sign):
             v = q[d][interior(d)]
-            selected = np.abs(v) > 1.e-10
+            selected = (s != 0) if mode == "imm3" else (np.abs(v) > 1.e-10)
             v[(s != 0) & ~selected] = 0.
             masks.append((s != 0) & selected)
         faces = [int(m.sum()) for m in masks]
@@ -124,6 +124,9 @@ class Regular:
                 corr = f/area
             for d, (s, mask) in enumerate(zip(self.sign, masks)):
                 q[d][interior(d)][mask] -= s[mask]*AREA*corr
+        elif mode == "imm3":
+            for d, mask in enumerate(masks):
+                q[d][interior(d)][mask] = 0.
         else:
             # PoissonSolver::AddIBMFluxtoOutlet uses +F in the original
             # imm=2 path. The separately labelled comparison uses -F.
@@ -263,12 +266,12 @@ def centered(values):
     return values-values.mean()
 
 
-def replay(pair, report):
+def replay(pair, report, *, directory=None, mode="imm1"):
     metadata = json.loads((pair/"inputs.json").read_text())
     require(metadata["native_size"] == list(SIZE) and metadata["spacing"] == H and
             metadata["dt"] == DT and metadata["seed"] == "uniform" and
             metadata["native_advances"] == 4, "requires four uniform cylinder advances")
-    directory = pair/"native"
+    directory = directory or pair/"native"
     def filename(field, ti):
         return directory/f"{field}{ti:06d}_0.dat"
     def cell(field, ti):
@@ -294,7 +297,7 @@ def replay(pair, report):
         row["span_ghost_difference"] = [a, b, c]
         phi = cell("stage-phi", ti)
         p = cell("stage-pressure", ti)[active]
-        predicted, row["repair"] = model.repair(clipped, "imm1")
+        predicted, row["repair"] = model.repair(clipped, mode)
         row["repair_error_kji"] = [maximum(x-y) for x, y in zip(predicted, repaired)]
         row["repair_error"] = face_error(predicted, repaired)
         row["native_before"] = model.budget(repaired)

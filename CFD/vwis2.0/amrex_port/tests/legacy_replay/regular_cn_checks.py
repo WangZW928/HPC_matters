@@ -65,6 +65,12 @@ def assess(history, original, native_states, amrex_states, native_dir, report):
     cn = history["cn"]["steps"]
     explicit = history["uniform"]["steps"]
     check(len(cn) == len(explicit) == ADVANCES+1, "missing driver steps")
+    assess_cn(cn, original, native_states, amrex_states, native_dir, report, explicit=explicit)
+
+
+def assess_cn(cn, original, native_states, amrex_states, native_dir, report, *, explicit=None):
+    """Use the same physical bounds for each mode. Only -imm 1 has an explicit reference."""
+    check(len(cn) == ADVANCES+1, "missing CN steps")
     table = np.loadtxt(native_dir/"Force_Coeff_SI00_0.dat", ndmin=2)
     check(table.shape == (ADVANCES, 10), "unexpected native force text")
     problems = []
@@ -84,7 +90,7 @@ def assess(history, original, native_states, amrex_states, native_dir, report):
         for key, limit in LIMITS.items():
             value = step["fields"][key]
             require(0. <= value < limit, f"n={n} {key}")
-            if n:
+            if n and explicit is not None:
                 total = accumulated[key]
                 total[0] += DT*value**2
                 total[1] += DT*explicit[n]["fields"][key]**2

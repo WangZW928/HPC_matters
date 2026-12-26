@@ -194,6 +194,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     if (options.regular_translation == RegularTranslation::NativeReplay) out << " regular-native-replay-v1";
     if (options.legacy_regular) {
         out << " legacy-regular-v1 " << (options.projected_regular_start ? "projected" : "uniform");
+        if (options.legacy_imm != 1) out << " legacy-imm-v1 " << options.legacy_imm;
     }
     out << '\n' << std::quoted(signature) << '\n';
     return out.str();

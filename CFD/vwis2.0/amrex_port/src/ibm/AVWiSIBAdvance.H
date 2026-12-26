@@ -69,6 +69,8 @@ struct AdvanceOptions {
     // Experimental static -fsi 0 control: resample the accepted velocity
     // and refresh forced faces once per CN trial, with a fixed stencil.
     bool regular_refresh = false;
+    // Native -imm value. Modes 2 and 3 require a fixed body and legacy_cn.
+    int legacy_imm = 1;
 };
 
 struct AdvanceReport {
