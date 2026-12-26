@@ -1,0 +1,35 @@
+{
+  "job": "N32-H 1940934",
+  "source": "ibm-1224/1940934/m256.csv",
+  "source_sha256": "c51fab2b632aecb3a001bef70f87ea1f6bd5eef0707993592377df693384fca9",
+  "steps": [
+    0,
+    1536
+  ],
+  "interval_end_ranges": [
+    [
+      1,
+      24
+    ],
+    [
+      1281,
+      1536
+    ]
+  ],
+  "dt": 0.00125,
+  "matplotlib": "3.11.1",
+  "numpy": "2.5.1",
+  "pixels": [
+    1944,
+    972
+  ],
+  "dpi": [
+    180.00979999999998,
+    180.00979999999998
+  ],
+  "sha256": {
+    "plot_transitions.py": "ae8ab228dd7782b262d578fdfcc72c8cff22e69bfbfa618df082796ae639b41a",
+    "raw/transitions.csv": "b194ed1fabbb39a1bfd6c5c46cde602b372fa758d640fb8800a0d07da81d4090",
+    "figures/transitions.png": "71ef017bf44501eedf00ce835cde3990ed894c6ca5df0efcd7b74f155556c34f"
+  }
+}

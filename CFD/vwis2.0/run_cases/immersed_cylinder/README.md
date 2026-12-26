@@ -43,3 +43,15 @@ cd "$work"
 cp "$out/oscillating_cylinder.csv" .
 python3 -B "$example/plot.py" --raw "$work" --out "$work/cycle.png"
 ~~~
+
+## 启动冲击与单元切换
+
+![前 24 步及第六周期横向压力载荷和投影前最大散度的相邻步绝对差。启动峰值发生在单元切换之前，第六周期的多个峰值与切换相邻。](figures/transitions.png)
+
+本图使用每周期 256 步的六周期轨迹，与上方每周期 64 步的功能算例分开。横轴为相邻差的末步编号，左右两列分别放大启动时段和最后一个完整周期。每行共用以 10 为底的对数纵轴。两端至少有一步发生单元覆盖或露出时用橙色三角形标记，其余用蓝色圆点。左图保留了第零步到第一步的变化。右图中，横向压力和投影前最大散度的跳变常出现在同一组切换附近。[五周期统计与振幅对照](../../_Docs/verification/浸入边界载荷加密.md#固液单元切换与横向压力载荷)给出统计区间及限制。
+
+[逐步数据](raw/transitions.csv)保留原始结果中作图所需的六列，含初始化和全部 1,536 步。[出图记录](raw/transitions_manifest.json)列出来源、取样范围和文件摘要。在本目录执行以下命令，输出路径需尚未使用。
+
+~~~bash
+python3 -B plot_transitions.py raw/transitions.csv /tmp/avwis-transitions.png
+~~~

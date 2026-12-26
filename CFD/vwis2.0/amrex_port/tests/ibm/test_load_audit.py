@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 
-from cylinder_audit import COLUMNS
+from cylinder_audit import AMPLITUDE, COLUMNS, NX, NY, NZ, PERIOD, polygon_mask
+from mask_threshold import first_transition
+from transition_audit import analyze, increment_stats
 from load_audit import audit, cycle_work, lift_frequency, refinement_triplet, statistics
 
 
@@ -40,6 +42,60 @@ class LoadAuditTest(unittest.TestCase):
                        for i, h in enumerate((0.25, 0.125, 0.0625))]
         for index, (h, path) in enumerate(self.levels):
             write_csv(path, 0.05/(2**index), h)
+
+    def test_threshold_straddles_a_single_turn(self):
+        threshold = first_transition()
+        solid = polygon_mask(0)[0]
+        for offset in (1e-6, 1e-7):
+            below, above = threshold-offset, threshold+offset
+            self.assertEqual(polygon_mask(below)[0], solid)
+            self.assertEqual(solid-polygon_mask(above)[0], {(14, 12), (17, 12)})
+            self.assertFalse(polygon_mask(above)[0]-solid)
+            for steps in (64, 128, 256):
+                self.assertEqual(polygon_mask(above*math.cos(math.tau/steps))[0], solid)
+
+    def test_mask_transitions(self):
+        path = self.directory / "moving.csv"
+        steps = 16
+        records = []
+        for i in range(2*steps+1):
+            angle = math.tau*i/steps
+            shift = AMPLITUDE*math.sin(angle)
+            solid, forced = polygon_mask(shift)
+            if not i:
+                previous = solid
+            row = dict.fromkeys(COLUMNS, 0)
+            row.update(step=i, time=i*PERIOD/steps, position_y=shift, position_z=0.25,
+                       velocity_y=AMPLITUDE*math.tau/PERIOD*math.cos(angle),
+                       solid=len(solid)*NZ, forced=len(forced)*NZ,
+                       fluid=(NX*NY-len(solid)-len(forced))*NZ,
+                       newly_covered=len(solid-previous)*NZ, newly_revealed=len(previous-solid)*NZ,
+                       inlet_flux=2, outlet_flux=2)
+            records.append(row)
+            previous = solid
+        records[0].update(Cl=4000, pressure_force_y=1000)
+        event = next(i for i in range(steps+1, 2*steps) if records[i]["newly_covered"])
+        records[event].update(Cl=4, pressure_force_y=1)
+
+        def write():
+            with path.open("w", newline="") as out:
+                writer = csv.DictWriter(out, fieldnames=sorted(COLUMNS))
+                writer.writeheader()
+                writer.writerows(records)
+
+        write()
+        result = analyze(path, 1)
+        self.assertEqual(result["intervals"], steps)
+        self.assertEqual(result["Cl"], dict(peak=4, near_fraction=1))
+        self.assertEqual(analyze(path, 0)["Cl"]["peak"], 4)
+        self.assertIsNone(result["viscous_force_y"]["near_fraction"])
+        self.assertEqual(increment_stats([0, 3, 7], [True, False])["near_fraction"], 9/25)
+        with self.assertRaisesRegex(ValueError, "complete cycles"):
+            analyze(path, 2)
+        records[event]["newly_covered"] = 0
+        write()
+        with self.assertRaisesRegex(ValueError, "mask change mismatch"):
+            analyze(path, 1)
 
     def test_cycle_work(self):
         times = [0, 0.5, 1, 1.5, 2]
