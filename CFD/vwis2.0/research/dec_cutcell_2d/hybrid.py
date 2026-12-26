@@ -47,12 +47,16 @@ def read_geometry(exe, n, center, shift):
                         f"dy={shift[1]}"], check=True, stdout=subprocess.DEVNULL)
         lines = path.read_text().splitlines()
     cells, faces, uses = [], {}, {}
+    full_centers = []
     ndof = sum(s.startswith('C ') for s in lines)
     for line in lines:
         kind, index, tail = line.split(maxsplit=2)
         key = int(index)
         values = np.fromstring(tail, sep=' ')
         if kind == 'C':
+            # A newly uncovered or partly filled cell is not a predictor donor.
+            if abs(values[0]*n*n-1) < 1e-12:
+                full_centers.append(((key % n + 0.5)/n, (key // n + 0.5)/n))
             sides = []
             cells.append((values[1]-values[0], sides))
             continue
@@ -82,7 +86,7 @@ def read_geometry(exe, n, center, shift):
         faces[key] = Face(normal, points, w, trace, dofs)
         sides.append((key, 1))
     check(all(count == (2 if key >= 0 else 1) for key, count in uses.items()), "unpaired face")
-    return cells, faces, ndof
+    return cells, faces, ndof, np.asarray(full_centers)
 
 
 def basis(xy):
@@ -159,9 +163,13 @@ def exact_mean(center, h, m, third, degree):
     return xy+cubic+3*h*h*(x*m[2]+y*m[4])+h**3*third
 
 
-def experiment(exe, n, center, shift, degree, dt=1.0, order=2):
+def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
+               predictor=None, potential_scale=1., reference_flux=None):
     check(order in (1, 2) and degree in (2, 3) and dt > 0, "invalid case")
-    cells, faces, ndof = read_geometry(exe, n, center, shift)
+    check(potential_scale > 0, "invalid potential scale")
+    cells, faces, ndof, donors = read_geometry(exe, n, center, shift)
+    sample = predictor(donors, shift/dt, dt) if predictor is not None else None
+    wall_error = wall_length = 0.
     count = len(cells)
     rhs = np.zeros((ndof, 3))
     volumes, target = np.zeros(count), np.zeros(count)
@@ -171,19 +179,34 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2):
     for key, f in faces.items():
         x, y = f.points.T
         grad = np.column_stack([degree*x**(degree-1)+y, degree*y**(degree-1)+x])
-        derivative = dt*(f.trace.T @ (f.weights*(grad @ f.normal)))
+        reference = (dt*potential_scale)*(f.trace.T @ (f.weights*(grad @ f.normal)))
+        if sample is not None:
+            # A single predictor supplies BOTH the wall moments and open fluxes.
+            # The manufactured gradient is only used for measuring errors.
+            velocity = sample(f.points, f.weights)
+            check(velocity.shape == f.points.shape and np.isfinite(velocity).all(), "predictor")
+            normal = velocity @ f.normal
         if key < 0:
-            neumann[key] = derivative
-            rhs[f.dofs, 0] = derivative
+            if sample is None:
+                moments = reference
+            else:
+                slip = np.dot(shift/dt, f.normal)-normal
+                moments = dt*(f.trace.T @ (f.weights*slip))
+                diff = (moments-reference)/(dt*potential_scale)
+                wall_error += np.dot(diff, diff)/f.weights.sum()
+                wall_length += f.weights.sum()
+            neumann[key] = moments
+            rhs[f.dofs, 0] = moments
         else:
             uniform[key] = f.weights.sum()*np.dot(shift, f.normal)
-            predicted[key] = uniform[key]-derivative[0]
+            predicted[key] = (uniform[key]-reference[0] if sample is None
+                              else dt*np.dot(f.weights, normal))
 
     for i, (dv, sides) in enumerate(cells):
         (matrix, volumes[i], origin, scale, m, third, defect,
          incidence, metric) = local_hodge(sides, faces, order)
         patch = max(patch, defect)
-        target[i] = dt*exact_mean(origin, scale, m, third, degree)
+        target[i] = (dt*potential_scale)*exact_mean(origin, scale, m, third, degree)
         indices = np.concatenate([[i]]+[faces[k].dofs for k, _ in sides])
         rows.append(np.repeat(indices, len(indices)))
         cols.append(np.tile(indices, len(indices)))
@@ -241,8 +264,13 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2):
                 residual += sign*(np.array([predicted[key], uniform[key], uniform[key]])+shared[key])
         balance = max(balance, abs(residual[0])*n*n, abs(residual[2])*n*n)
         control = max(control, abs(residual[1])*n*n)
+    # Additional solenoidal flux belongs only to the error measurement.
+    target_flux = uniform.copy()
+    if reference_flux is not None:
+        for key in shared:
+            target_flux[key] += dt*reference_flux(faces[key])
     for key, correction in shared.items():
-        error_q = predicted[key]+correction[0]-uniform[key]
+        error_q = predicted[key]+correction[0]-target_flux[key]
         q2 += error_q**2/(n*faces[key].weights.sum())
     # Paired two-point reference uses exactly the same integrated interior data.
     internal = list(shared)
@@ -258,8 +286,12 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2):
     diag_rhs = np.array([dv+sum(sign*predicted[k] for k, sign in sides if k >= 0)
                          for dv, sides in cells])
     diag_p[free] = splu(graph[free][:, free]).solve(diag_rhs[free])
-    diag_error = np.array([predicted[k]-uniform[k] for k in internal])-weight*(div.T @ diag_p)
+    diag_error = np.array([predicted[k]-target_flux[k] for k in internal])-weight*(div.T @ diag_p)
     diag_q = np.linalg.norm(diag_error/np.sqrt(weight))/dt
-    return dict(n=n, order=order, degree=degree, cells=count, dofs=ndof, patch=patch,
+    result = dict(n=n, order=order, degree=degree, cells=count, dofs=ndof, patch=patch,
                 gcl=gcl, uniform_change=uniform_change, linear=linear, jump=jump, balance=balance, omitted=control,
                 p_l2=pressure, q_hodge=np.sqrt(q2)/dt, diagonal_q=diag_q)
+    if sample is not None:
+        check(wall_length > 0, "no swept boundary")
+        result.update(donors=len(donors), wall_rms=np.sqrt(wall_error/wall_length))
+    return result

@@ -17,5 +17,7 @@ if(DEC_HYBRID_TESTS)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME hybrid COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/verify_hybrid.py $<TARGET_FILE:slab>)
-    set_tests_properties(hybrid PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+    add_test(NAME predictor COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/verify_predictor.py $<TARGET_FILE:slab>)
+    set_tests_properties(hybrid predictor PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
 endif()
