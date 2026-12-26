@@ -68,11 +68,12 @@ def advance(slab, initial, body, h, centered):
     return final, velocity, wall
 
 
-def round_trip(exe, n, substeps, vortex, centered):
+def round_trip(exe, n, substeps, vortex, centered, *, control=None, face_history=False):
     leg = n//8*substeps
     h, dt = 1/n, .05/leg
     check(RADIUS+.05*np.linalg.norm(SPEED)+h < .36*np.cos(np.pi/(4*n)), 'vortex near wall')
     center, previous = CENTER.copy(), SPEED.copy()
+    relative_faces = None
     momentum = np.zeros((n*n, 2))
     area = np.zeros(n*n)
     for k in range(2*leg):
@@ -93,10 +94,11 @@ def round_trip(exe, n, substeps, vortex, centered):
             grid = np.broadcast_to(translation, (n, n, 2)).copy()
             grid[i, j] = old
             rate = source(centers, translation, vortex)-convective_rate(grid, h)[i, j]
-            return trace_velocity(centers, old+step*rate, h, 2)
+            base = old if relative_faces is None else translation
+            return trace_velocity(centers, base+step*rate, h, 2)
 
         data = experiment(exe, n, center, speed*dt, 2, dt, predictor=predict,
-                          potential_scale=dt, return_transport=True)
+                          potential_scale=dt, return_transport=True, relative_faces=relative_faces)
         s = data.pop('transport')
         check(np.isfinite(list(data.values())).all() and data['balance'] < 1.e-9
               and data['jump'] < 1.e-10 and data['gcl'] < 1.e-10, 'projection')
@@ -113,6 +115,8 @@ def round_trip(exe, n, substeps, vortex, centered):
         # Carry integral momentum, adding the prescribed reversal impulse.
         initial = momentum[s.ids]+s.old[:, None]*(speed-previous)
         body = dt*s.volumes[:, None]*source(s.centroids, speed, vortex)
+        if control is not None:
+            s = control(s, speed, dt, h)
         final, velocity, wall = advance(s, initial, body, h, centered)
         relative_before = momentum.sum(axis=0)-previous*area.sum()
         relative_after = final.sum(axis=0)-speed*s.new.sum()
@@ -132,6 +136,14 @@ def round_trip(exe, n, substeps, vortex, centered):
         momentum.fill(0.)
         area[s.ids] = s.new
         momentum[s.ids] = final
+        if face_history:
+            # Subtract the translation before the reversal. Normalize by
+            # the full grid edge, so vanishing apertures cannot amplify noise.
+            relative_faces = {}
+            for edge, q in s.flux.items():
+                f = s.faces[edge]
+                normal = (q/dt-f.weights.sum()*(f.normal @ speed))/h
+                relative_faces[edge] = normal*f.normal
         previous = speed
         center += dt*speed
         yield dict(case='vortex' if vortex else 'uniform', n=n, steps=2*leg, step=k+1,
@@ -144,11 +156,12 @@ def round_trip(exe, n, substeps, vortex, centered):
     check(np.max(abs(area-start)) < 1.e-11*h*h, 'return geometry')
 
 
-def verify(exe, full, centered):
+def verify(exe, full, centered, face_history=False):
     for n in ([16, 32, 64] if full else [16]):
         for substeps in ([1, 2, 4] if full and n < 64 else [1]):
             for vortex in (False, True):
-                rows = list(round_trip(exe, n, substeps, vortex, centered))
+                rows = list(round_trip(exe, n, substeps, vortex, centered,
+                                       face_history=face_history))
                 check(sum(r['entered'] for r in rows) == sum(r['retired'] for r in rows) > 0,
                       'missing changes to wet set')
                 print(rows[-1], flush=True)
@@ -159,11 +172,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('--full', action='store_true')
+    parser.add_argument('--face-history', action='store_true',
+                        help='carry projected relative flux into the next predictor')
     parser.add_argument('--centered', action='store_true',
                         help='add an explicit correction between full cells')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    rows = list(verify(args.exe.resolve(), args.full, args.centered))
+    rows = list(verify(args.exe.resolve(), args.full, args.centered, args.face_history))
     if args.output:
         with args.output.open('x', newline='') as out:
             writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator='\n')

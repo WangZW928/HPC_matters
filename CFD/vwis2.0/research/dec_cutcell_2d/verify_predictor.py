@@ -76,6 +76,17 @@ def trace_velocity(centers, predicted, h, fit):
     return sample
 
 
+def vortex_flux(face, h):
+    # On every face meeting the compact support, the whole edge is
+    # open over the slab. The oriented flux is the streamfunction jump.
+    def stream(r):
+        return STRENGTH*RADIUS**2*envelope(r)**6/12
+
+    midpoint = np.average(face.points, axis=0, weights=face.weights)-CENTER
+    half = 0.5*h*rotate(face.normal)
+    return stream(midpoint+half)-stream(midpoint-half)
+
+
 def run(exe, n, speed, fit, vortex=False):
     h = 1/n
     dt = 0.8*h
@@ -104,20 +115,10 @@ def run(exe, n, speed, fit, vortex=False):
         predicted = initial[cells]+step*(balancing_force(centers, velocity)-rate[cells])
         return trace_velocity(centers, predicted, h, fit)
 
-    def vortex_flux(face):
-        # On every face meeting the compact support, the whole edge is
-        # open over the slab. The oriented flux is the streamfunction jump.
-        def stream(r):
-            return STRENGTH*RADIUS**2*envelope(r)**6/12
-
-        midpoint = np.average(face.points, axis=0, weights=face.weights)-CENTER
-        half = 0.5*h*rotate(face.normal)
-        return stream(midpoint+half)-stream(midpoint-half)
-
     predictor = predict_vortex if vortex else predict
     row = experiment(exe, n, CENTER, speed*dt, 3, dt,
                      predictor=predictor if fit else None, potential_scale=dt,
-                     reference_flux=vortex_flux if vortex else None)
+                     reference_flux=(lambda face: vortex_flux(face, h)) if vortex else None)
     if vortex:
         check(metrics['peak_advection'] > 0.1 and metrics['momentum_defect'] < 1e-12,
               "conservative advection")

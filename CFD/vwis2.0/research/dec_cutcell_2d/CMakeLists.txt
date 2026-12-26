@@ -32,6 +32,10 @@ if(DEC_HYBRID_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/verify_wet.py $<TARGET_FILE:slab>)
     add_test(NAME wet_centered COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/verify_wet.py $<TARGET_FILE:slab> --centered)
-    set_tests_properties(hybrid predictor transport momentum wet_momentum wet_centered
+    add_test(NAME wet_controls COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/verify_wet_controls.py $<TARGET_FILE:slab>)
+    add_test(NAME wet_history COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/verify_wet.py $<TARGET_FILE:slab> --centered --face-history)
+    set_tests_properties(hybrid predictor transport momentum wet_momentum wet_centered wet_controls wet_history
         PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
 endif()

@@ -49,6 +49,7 @@ class Transport:
     sides: list
     flux: dict
     impulse: dict
+    faces: dict
 
 
 def read_geometry(exe, n, center, shift):
@@ -201,9 +202,11 @@ def recover_velocity(end_cells, cells, faces, flux, dt):
 
 def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
                predictor=None, potential_scale=1., reference_flux=None,
-               return_velocity=False, return_correction=False, return_transport=False):
+               return_velocity=False, return_correction=False, return_transport=False,
+               relative_faces=None):
     check(order in (1, 2) and degree in (2, 3) and dt > 0, "invalid case")
     check(potential_scale > 0, "invalid potential scale")
+    check(relative_faces is None or predictor is not None, "face history needs a rate predictor")
     cells, faces, ndof, donors, end_cells, areas = read_geometry(exe, n, center, shift)
     sample = predictor(donors, shift/dt, dt) if predictor is not None else None
     wall_error = wall_length = 0.
@@ -225,6 +228,11 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
             velocity = sample(f.points, f.weights)
             check(velocity.shape == f.points.shape and np.isfinite(velocity).all(), "predictor")
             normal = velocity @ f.normal
+            # With history, the fit supplies translation plus the step's
+            # velocity change. Only shared Cartesian faces carry a prior
+            # relative flux. Its vector representation survives a sign flip.
+            if relative_faces is not None and key >= 0 and key in relative_faces:
+                normal += relative_faces[key] @ f.normal
         if key < 0:
             if sample is None:
                 moments = reference
@@ -344,7 +352,7 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
                    for k, f in faces.items()}
         ids, old, new = map(np.asarray, zip(*areas))
         result['transport'] = Transport(ids, old, new, volumes, centroids,
-                                        [s for dv, s in cells], accepted, impulse)
+                                        [s for dv, s in cells], accepted, impulse, faces)
     if return_velocity:
         result['velocity'] = recover_velocity(end_cells, cells, faces, accepted, dt)
     if return_correction:
