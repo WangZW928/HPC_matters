@@ -3,8 +3,10 @@
 
 #include "AVWiSIBAdvance.H"
 #include "AVWiSIBLoads.H"
+#include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBStructure.H"
 
+#include <optional>
 #include <string>
 
 namespace avwis::ibm {
@@ -16,10 +18,14 @@ struct CouplingOptions {
     double tolerance = 1.e-5;
     double relaxation = 0.7;
     bool aitken = false;
+    bool legacy_force_scaling = false;
 
     void validate() const
     {
         structure.validate();
+        if (legacy_force_scaling && structure.rotation_axis != -1) {
+            throw std::invalid_argument("Legacy FSI force scaling requires translation");
+        }
         if (!detail::finite_structure_vector(center) || iterations <= 0 ||
             !std::isfinite(tolerance) || tolerance <= 0 ||
             !(relaxation > 0 && relaxation <= 1.2)) {
@@ -30,6 +36,15 @@ struct CouplingOptions {
 
 struct BodyLoad {
     Vec force{}, moment{};
+    std::optional<Vec> projected_area;
+
+    Vec structure_force(bool legacy) const
+    {
+        if (legacy != projected_area.has_value()) {
+            throw std::logic_error("Inconsistent legacy FSI projected area history");
+        }
+        return legacy ? legacy_structure_force(force,*projected_area) : force;
+    }
 
     static BodyLoad total(Loads const& loads)
     {
@@ -77,7 +92,11 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
 {
     options.validate();
     if (flow.has_trial()) throw std::logic_error("FSI requires a committed fluid state");
-    auto guess = structure_trial(options.structure,history,dt,load.force,load.moment);
+    auto const trial = [&](BodyLoad const& input) {
+        return structure_trial(options.structure,history,dt,
+                               input.structure_force(options.legacy_force_scaling),input.moment);
+    };
+    auto guess = trial(load);
     StructureAitken aitken(options.relaxation,std::min(0.1,options.relaxation));
     CouplingReport result;
     try {
@@ -87,8 +106,11 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
             result.loads = integrate_loads(grid,surface,guess.displacement,guess.velocity,
                 structure_center(options,guess),flow.trial_tags(),flow.trial_velocity(),
                 flow.trial_pressure(),viscosity,shear,rotor);
-            auto const actual = BodyLoad::total(result.loads);
-            auto const raw = structure_trial(options.structure,history,dt,actual.force,actual.moment);
+            auto actual = BodyLoad::total(result.loads);
+            if (options.legacy_force_scaling) {
+                actual.projected_area = legacy_projected_area(grid,flow.trial_tags());
+            }
+            auto const raw = trial(actual);
             result.iterations = k+1;
             result.residual = structure_residual(guess,raw);
             if (options.iterations == 1 || result.residual <= options.tolerance) {

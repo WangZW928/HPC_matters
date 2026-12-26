@@ -161,12 +161,18 @@ Config read_config()
     if (fsi < 0 || fsi > 1 || rfsi < 0 || rfsi > 1 || (fsi && rfsi)) {
         throw std::invalid_argument("Choose a translating or rotating FSI body");
     }
+    int legacy = 0;
+    read_scalar(inputs,"legacy_force_scaling",legacy,false);
+    if (legacy < 0 || legacy > 1 || (legacy && !fsi)) {
+        throw std::invalid_argument("ibm.legacy_force_scaling requires 0 or 1 and can only enable scaling for translation");
+    }
     if (fsi || rfsi) {
         if (config.rotor.enabled || has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
             throw std::invalid_argument("FSI requires a moving wall without prescribed motion");
         }
         auto& model = config.coupling.emplace();
         model.center = config.moment_center;
+        model.legacy_force_scaling = legacy != 0;
         auto& structure = model.structure;
         read_scalar(inputs,"mu_s",structure.mu_s);
         read_scalar(inputs,"damp",structure.damp);
@@ -321,6 +327,7 @@ std::string signature(Config const& c)
         for (int x : s.dgf) os << ' ' << x;
         for (double x : s.applied_moment) os << ' ' << x;
         put_state(os,c.initial);
+        if (m.legacy_force_scaling) os << " legacy-force-v1";
     }
     return os.str();
 }
@@ -329,16 +336,21 @@ std::string save_history(History const& h)
 {
     std::ostringstream os;
     os.imbue(std::locale::classic());
-    os << std::setprecision(std::numeric_limits<double>::max_digits10) << "history-v1 " << h.step;
+    os << std::setprecision(std::numeric_limits<double>::max_digits10)
+       << (h.load.projected_area ? "history-v2 " : "history-v1 ") << h.step;
     put_state(os,h.structure.accepted);
     put_state(os,h.structure.previous);
     for (auto const& v : {h.structure.previous_moment,h.load.force,h.load.moment}) {
         for (double x : v) os << ' ' << x;
     }
+    if (h.load.projected_area) {
+        for (double x : *h.load.projected_area) os << ' ' << x;
+    }
     return os.str();
 }
 
-History restore_history(std::string const& text, Config const& c, Advance const& fluid)
+History restore_history(std::string const& text, Config const& c, Advance const& fluid,
+                        amrex::Geometry const& geometry)
 {
     std::istringstream in(text);
     in.imbue(std::locale::classic());
@@ -353,7 +365,11 @@ History restore_history(std::string const& text, Config const& c, Advance const&
     for (auto v : {&h.structure.previous_moment,&h.load.force,&h.load.moment}) {
         for (double& x : *v) in >> x;
     }
-    if (!in || version != "history-v1" || h.step < 0 || h.step >= c.steps ||
+    bool const legacy = c.coupling && c.coupling->legacy_force_scaling;
+    if (legacy) {
+        for (double& x : h.load.projected_area.emplace()) in >> x;
+    }
+    if (!in || version != (legacy ? "history-v2" : "history-v1") || h.step < 0 || h.step >= c.steps ||
         !h.structure.accepted.finite() || !h.structure.previous.finite() ||
         !detail::finite_structure_vector(h.structure.previous_moment) ||
         !detail::finite_structure_vector(h.load.force) || !detail::finite_structure_vector(h.load.moment)) {
@@ -361,6 +377,9 @@ History restore_history(std::string const& text, Config const& c, Advance const&
     }
     in >> std::ws;
     if (!in.eof()) throw std::runtime_error("Trailing IBM history data");
+    if (legacy && *h.load.projected_area != legacy_projected_area(geometry,fluid.tags())) {
+        throw std::runtime_error("Legacy FSI projected area disagrees with checkpoint geometry");
+    }
     if (c.coupling) {
         auto const& body = h.structure.accepted;
         auto const r = structure_rotor(*c.coupling,body);
@@ -376,7 +395,8 @@ History restore_history(std::string const& text, Config const& c, Advance const&
 
 class Csv {
 public:
-    Csv(std::string const& path, bool rotating, bool fsi) : m_file(nullptr,std::fclose), m_path(path)
+    Csv(std::string const& path, bool rotating, bool fsi, bool legacy)
+        : m_file(nullptr,std::fclose), m_path(path)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -394,12 +414,13 @@ public:
             header += ",rotor_angle,rotor_omega,torque_x,aero_power,torque_used,generator_power,tsr,Ct,Cp";
         }
         if (fsi) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
+        if (legacy) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
         write(header+"\n");
     }
 
     void append(int step, double time, Motion const& motion, CouplingReport const& report,
                 double force_scale, double inlet, double radius, ShaftStep const& shaft,
-                StructureState const* body)
+                StructureState const* body, std::optional<Vec> const& projected_area)
     {
         auto const& state = report.flow;
         auto const& loads = report.loads;
@@ -438,6 +459,7 @@ public:
                 out << ',' << report.iterations << ',' << report.residual
                     << ',' << body->angle << ',' << body->omega;
             }
+            if (projected_area) vector(*projected_area);
             out << '\n';
             row = out.str();
         }
@@ -541,11 +563,12 @@ void run()
     ShaftStep shaft{config.rotor};
     if (!config.restart.empty()) {
         auto const saved = advance.restart(config.restart,signature(config));
-        h = restore_history(saved,config,advance);
+        h = restore_history(saved,config,advance,geometry);
         first = h.step+1;
         if (config.rotor.enabled) shaft.rotor = advance.rotor();
     }
-    Csv output(config.output,config.rotor.enabled,config.coupling.has_value());
+    bool const legacy = config.coupling && config.coupling->legacy_force_scaling;
+    Csv output(config.output,config.rotor.enabled,config.coupling.has_value(),legacy);
 
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
@@ -576,6 +599,7 @@ void run()
                 motion.position,advance.tags(),advance.velocity(),advance.pressure(),
                 config.advance.viscosity,config.shear_scheme,advance.rotor());
             h.load = BodyLoad::total(report.loads);
+            if (legacy) h.load.projected_area = legacy_projected_area(geometry,advance.tags());
         }
         if (config.coupling) {
             auto const& body = h.structure.accepted;
@@ -583,7 +607,7 @@ void run()
         }
         h.step = step;
         output.append(step,time,motion,report,force_scale,inlet,radius,shaft,
-                      config.coupling ? &h.structure.accepted : nullptr);
+                      config.coupling ? &h.structure.accepted : nullptr,h.load.projected_area);
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);
         }

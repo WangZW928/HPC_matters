@@ -38,10 +38,16 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 
 `ibm.steps` 指最终绝对步号。`a.csv` 含第 0、1 步，`b.csv` 从第 2 步开始。检查点只在最后一个已接受步写出。输出文件和检查点目录须使用新路径。续算时保持物理参数、时间步、表面和求解选项相同，允许改变分块。完整检查见 [fsi_audit.py](../../tests/ibm/fsi_audit.py)。
 
-- `ibm.fsi=1` 时，`dgf` 控制 x、y、z 三轴。初始位移相对 UCD 参考面，初始速度在禁用方向须为零。弹簧项取 `red_vel` 的平方，阻尼项系数为 `2*damp*red_vel`，`mu_s` 乘以总积分力。默认力的定义与原版按投影面积归一化的平移输入有差异。
+- `ibm.fsi=1` 时，`dgf` 控制 x、y、z 三轴。初始位移相对 UCD 参考面，初始速度在禁用方向须为零。弹簧项取 `red_vel` 的平方，阻尼项系数为 `2*damp*red_vel`，`mu_s` 乘以总积分力。若需按原版的平移受力约定换算，设置 `ibm.legacy_force_scaling=1`。
 - `ibm.rfsi=1` 时，`rotdir=0/1/2` 分别选 x、y、z，`moment_center` 给出固定轴心，`initial_angle` 用弧度，`initial_omega` 为有符号角速度。`applied_moment` 给出三分量外力矩。此模式和 `rotor_omega` 转轴输入互斥。
 - `ibm.str=1` 用上次接受的载荷做一次弱耦合。`str>1` 限定同一物理步的子迭代次数，`str_tol` 限定松弛前的最大结构残差。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。耗尽次数即报错，拒绝步不写入 CSV。
 - 新增列 `fsi_iterations`、`fsi_residual`、`fsi_angle`、`fsi_omega` 分别给出本步迭代次数、结构残差、转角和角速度。第 0 行为初始化。弱耦合也记录残差，但不据此拒绝时间步。
+
+### 原版平移载荷的换算
+
+开启 `legacy_force_scaling` 后，按每个方向分别数近壁流体与普通流体的相邻面。将正负两侧的面积之和除以 2，得到 CSV 中的 `fsi_area_x`、`fsi_area_y`、`fsi_area_z`。面积超过 $10^{-6}$ 的分量用 $2F_d/A_d$ 驱动结构，其他分量保持积分力。沿周期方向贯穿的圆柱没有端面贡献，因此 z 向面积为零。受力和力矩的原始输出、升阻力系数的参考面积以及转动方程均不改变。
+
+这些面积随候选姿态重算。重启时用重建的单元标记核对已保存的面积。它们代表近壁层外侧的网格面，不能用 UCD 表面的几何投影面积替代。该选项只复现载荷换算约定。原版与当前驱动的积分位置和流体离散仍有差异。
 
 ## 三叶片转子
 
