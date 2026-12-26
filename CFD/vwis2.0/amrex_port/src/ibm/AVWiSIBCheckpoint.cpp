@@ -36,7 +36,7 @@ using amrex::Real;
 using amrex::ParallelDescriptor::IOProcessor;
 using amrex::ParallelDescriptor::IOProcessorNumber;
 
-constexpr std::array<char const*,5> names{"Velocity","Pressure","Fx","Fy","Fz"};
+constexpr std::array<char const*,6> names{"Velocity","Pressure","Fx","Fy","Fz","Friction"};
 
 void require(bool valid, std::string const& reason)
 {
@@ -191,6 +191,9 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     }
     if (options.regular_refresh) out << " regular-refresh-v1";
     if (options.regular_symmetry) out << " regular-symmetry-v1";
+    if (options.regular_les) out << " regular-les-v1";
+    if (options.regular_wall == RegularWallModel::Integral) out << " regular-integral-v1";
+    if (options.regular_wall == RegularWallModel::Power) out << " regular-power-v1";
     if (options.regular_translation == RegularTranslation::MovingWall) out << " regular-moving-wall-v1";
     if (options.regular_translation == RegularTranslation::NativeReplay) out << " regular-native-replay-v1";
     if (options.legacy_regular) {
@@ -270,12 +273,15 @@ void write_checkpoint(std::string const& path, std::string const& signature,
                       CheckpointMotion const& motion, amrex::Geometry const& geometry,
                       std::vector<Body> const& bodies, AdvanceOptions const& options,
                       MultiFab const& velocity, MultiFab const& pressure,
-                      amrex::Array<MultiFab,3> const& flux)
+                      amrex::Array<MultiFab,3> const& flux, MultiFab const* friction)
 {
     std::string const header = contract(geometry,bodies,options,signature) + encode(motion,options.legacy_cn);
     require_agreement(path);
     require_agreement(header);
-    std::array<MultiFab const*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
+    require(bool(friction) == (options.regular_wall != RegularWallModel::Disabled),
+            "inconsistent wall history");
+    std::array<MultiFab const*,6> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2],friction};
+    auto const count = friction ? names.size() : names.size()-1;
     auto const staging = fs::path(on_io_rank([&] {
         require(!path.empty() && !fs::exists(path),"invalid or existing destination " + path);
         auto pattern = path + ".staging-XXXXXX";
@@ -283,7 +289,7 @@ void write_checkpoint(std::string const& path, std::string const& signature,
         return pattern;
     }));
     try {
-        for (std::size_t i = 0; i < names.size(); ++i) {
+        for (std::size_t i = 0; i < count; ++i) {
             auto const& field = *fields[i];
             check_field(field,geometry,names[i]);
             MultiFab valid(field.boxArray(),field.DistributionMap(),field.nComp(),0);
@@ -318,15 +324,20 @@ void write_checkpoint(std::string const& path, std::string const& signature,
 CheckpointMotion read_checkpoint(std::string const& path, std::string const& signature,
                                  amrex::Geometry const& geometry, std::vector<Body> const& bodies,
                                  AdvanceOptions const& options, MultiFab& velocity,
-                                 MultiFab& pressure, amrex::Array<MultiFab,3>& flux)
+                                 MultiFab& pressure, amrex::Array<MultiFab,3>& flux,
+                                 MultiFab* friction)
 {
     auto const expected = contract(geometry,bodies,options,signature);
     require_agreement(path);
     require_agreement(expected);
+    require(bool(friction) == (options.regular_wall != RegularWallModel::Disabled),
+            "inconsistent wall history");
+    auto const count = friction ? names.size() : names.size()-1;
     fs::path const root(path);
     auto const header = on_io_rank([&] {
         require(read_text(root / "Manifest") == manifest(root),"integrity mismatch");
-        for (auto const* name : names) {
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const* name = names[i];
             require(fs::is_regular_file(root / (std::string(name) + "_H")),
                     std::string("missing payload for ") + name);
         }
@@ -336,13 +347,13 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
             "incompatible format, geometry, surface or configuration");
     auto metadata = decode(header.substr(expected.size()),bodies.size(),options.legacy_cn);
 
-    std::array<MultiFab*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
+    std::array<MultiFab*,6> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2],friction};
     auto const boxes = amrex::VisMF((root / names[0]).string()).boxArray();
     auto const& domain = geometry.Domain();
     require(boxes.ixType() == domain.ixType() && boxes.isDisjoint() &&
             boxes.numPts() == domain.numPts() && domain.contains(boxes.minimalBox()),
             "saved cells do not cover the domain");
-    for (std::size_t i = 0; i < names.size(); ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
         auto const file = (root / names[i]).string();
         auto& field = *fields[i];
         amrex::VisMF const info(file);

@@ -139,7 +139,7 @@ ImageStencil regular_stencil(IntVect const& cell, Vec const& spacing,
 RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
                                               MultiFab const& tags, Faces& flux,
                                               MultiFab& velocity, SurfaceSearch const& surface,
-                                              bool zero_forced_flux)
+                                              bool zero_forced_flux, bool retain_valid_seed)
 {
     auto const area = validate(geometry,tags,flux,velocity);
     auto const& domain = geometry.Domain();
@@ -204,6 +204,9 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
         // Valid stencils read only regular cells. Invalid ones read nothing.
         amrex::ParallelFor(count,[=] AMREX_GPU_DEVICE(amrex::Long m) noexcept {
             auto const& entry = entries[m];
+            // With -IB_wm, native startup bypasses noslip for valid
+            // triangles only. Rejected stencils still receive zero.
+            if (retain_valid_seed && entry.image.method == ImageMethod::triangle) return;
             for (int n = 0; n < 3; ++n) {
                 u(entry.cell,n) = entry.image.velocity(original,n,0);
             }

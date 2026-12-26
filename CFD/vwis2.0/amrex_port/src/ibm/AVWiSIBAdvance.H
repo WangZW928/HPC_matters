@@ -39,6 +39,7 @@ struct BodyMotion {
 // NativeReplay reproduces -fsi 1 startup only, without moving-wall feedback.
 // MovingWall resamples from the accepted field on every trial before CN.
 enum class RegularTranslation { Disabled, MovingWall, NativeReplay };
+enum class RegularWallModel { Disabled, Integral, Power };
 
 struct AdvanceOptions {
     double inlet_velocity = 1;
@@ -74,6 +75,10 @@ struct AdvanceOptions {
     // Static -imm 1 experiment. Reflect both outlet corners consistently and
     // center a transverse CN derivative if both sides are obstructed.
     bool regular_symmetry = false;
+    // Static -les 1, with optional -IB_wm 1. The wall profile uses
+    // the accepted fields and the residual sees immutable wall stresses.
+    bool regular_les = false;
+    RegularWallModel regular_wall = RegularWallModel::Disabled;
 };
 
 struct AdvanceReport {

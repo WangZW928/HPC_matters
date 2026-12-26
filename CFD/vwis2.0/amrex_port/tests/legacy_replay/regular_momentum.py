@@ -73,7 +73,7 @@ class Cylinder:
         grad = H*np.stack([np.roll(p, -1, d)-p for d in range(3)], axis=-1)
         return np.where(self.active, grad, 0.)
 
-    def rhs(self, q, u):
+    def rhs(self, q, u, *, nu=NU, eddy=None, wall=None):
         # u includes one layer of exterior values. Equivalent to Compute_du_i,
         # Compute_du_j, Compute_du_k and the second-order RHSSolver::Solve.
         balance = np.zeros_like(q)
@@ -109,7 +109,21 @@ class Cylinder:
                 vm = .5*(u[minus][..., d]+u[br][..., d])
                 grad[..., n] += np.where(blocked_p, mean[..., d]-vm,
                                          np.where(blocked_m, vp-mean[..., d], .5*(vp-vm)))
-            stress = NU*H*grad
+            stress = nu*H*grad
+            if eddy is not None:
+                extra = .5*(eddy[a]+eddy[b])
+                if d == 0:
+                    extra[0] = eddy[1,1:-1,1:-1]
+                    extra[-1] = eddy[-2,1:-1,1:-1]
+                if d == 1:
+                    extra[:,0] = eddy[1:-1,1,1:-1]
+                    extra[:,-1] = eddy[1:-1,-2,1:-1]
+                else:
+                    extra[:,(0,-1)] = 0.
+                extra[left | right] = 0.
+                stress += H*extra[...,None]*grad
+            if wall is not None:
+                stress = np.where(abs(wall[d][a]) < 1.e-9,stress,wall[d][a])
             transport = -qd[..., None]*transported
             if d == 2:
                 stress[:, :, 0] = stress[:, :, -1]

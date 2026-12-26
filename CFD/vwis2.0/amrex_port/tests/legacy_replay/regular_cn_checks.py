@@ -10,7 +10,7 @@ ABS_LOAD = 1.e-9  # physical force or moment, separately from native text precis
 KEYS = ("force", "pressure_force", "viscous_force", "moment")
 
 
-def integrate(state):
+def integrate(state, *, viscosity=.01):
     """Sum the 6-neighbor regular/forced faces using only the saved fields."""
     u, p, tags = state
     p = p-p[tags == 0].mean()
@@ -51,7 +51,7 @@ def integrate(state):
             arm[:, d] += .5*sign*H
             fp = np.zeros_like(arm)
             fp[:, d] = -sign*H**2*p[at(adj[selected])]
-            fv = sign*H**2*.01*(grad[selected, d, :]+grad[selected, :, d])
+            fv = sign*H**2*viscosity*(grad[selected, d, :]+grad[selected, :, d])
             pressure += fp.sum(axis=0)
             viscous += fv.sum(axis=0)
             moment += np.cross(arm, fp+fv).sum(axis=0)

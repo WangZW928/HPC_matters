@@ -113,6 +113,36 @@ void translation_test(Geometry const& grid, BoxArray const& boxes, DistributionM
     boundary_values(flow.velocity(),expected,replay ? 1. : wall[0]);
 }
 
+void wall_history_test(Geometry const& grid, BoxArray const& boxes, DistributionMapping const& mapping,
+                       SurfaceSearch const& surface, AdvanceOptions options, Real dt)
+{
+    options.regular_les = true;
+    options.regular_wall = RegularWallModel::Integral;
+    options.viscosity = .0001;
+    options.momentum_max_iterations = 40;
+    Advance flow(grid,boxes,mapping,surface,options);
+    flow.initialize(dt);
+    flow.advance(dt,{},{});
+    flow.trial(dt,{},{});
+    MultiFab expected(boxes,mapping,3,1);
+    MultiFab::Copy(expected,flow.trial_velocity(),0,0,3,1);
+    flow.reject_trial();
+    bool refused = false;
+    try {
+        flow.trial(1.,{},{});
+    } catch (std::runtime_error const& e) {
+        auto const message = std::string(e.what());
+        refused = message.find("legacy_cn momentum") != std::string::npos;
+    }
+    check(refused && !flow.has_trial(),"failed regular_wall trial was retained");
+    flow.advance(dt,{},{});
+    MultiFab::Subtract(expected,flow.velocity(),0,0,3,0);
+    check(expected.is_finite(0,3,0),"nonfinite regular_wall retry");
+    for (int n=0; n<3; ++n) {
+        check(expected.norminf(n,0) <= 2.e-10,"wall history changed after rejected or failed trial");
+    }
+}
+
 void test()
 {
     Real const h = .125;
@@ -133,6 +163,7 @@ void test()
     options.momentum_max_iterations = 1;
     Advance a(grid,boxes,mapping,surface,options), reference(grid,boxes,mapping,surface,options);
     constexpr Real dt = .005;
+    wall_history_test(grid,boxes,mapping,surface,options,dt);
     auto moving = options;
     moving.momentum_max_iterations = 40;
     for (auto mode : {RegularTranslation::MovingWall,RegularTranslation::NativeReplay}) {

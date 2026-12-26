@@ -47,6 +47,8 @@ private:
 void regular_eddy_viscosity(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                            amrex::MultiFab const& velocity, amrex::MultiFab& eddy);
 
+void validate_wall_history(amrex::MultiFab const& tags, amrex::MultiFab const& history, bool seed);
+
 using RegularView = amrex::Array4<amrex::Real const>;
 
 // The regular adjacent tag and nonperiodic one-sided boundary conditions

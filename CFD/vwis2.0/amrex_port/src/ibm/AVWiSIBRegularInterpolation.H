@@ -31,7 +31,8 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
                                               amrex::Array<amrex::MultiFab,3>& flux,
                                               amrex::MultiFab& velocity,
                                               SurfaceSearch const& surface,
-                                              bool zero_forced_flux = false);
+                                              bool zero_forced_flux = false,
+                                              bool retain_valid_seed = false);
 
 // Average the normal velocity at each face touching a forcing point.
 // In -imm 3 set that face to zero instead, including both internal sides.

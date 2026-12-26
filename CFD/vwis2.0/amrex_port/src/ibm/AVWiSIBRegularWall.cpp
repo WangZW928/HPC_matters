@@ -98,6 +98,24 @@ int collective(amrex::Gpu::DeviceScalar<int>& status)
 
 } // namespace
 
+void validate_wall_history(MultiFab const& tags, MultiFab const& history, bool seed)
+{
+    amrex::Gpu::DeviceScalar<int> invalid(0);
+    auto* flag = invalid.dataPtr();
+    for (MFIter mfi(tags); mfi.isValid(); ++mfi) {
+        auto const t = tags.const_array(mfi);
+        auto const h = history.const_array(mfi);
+        amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            Real const value = h(i,j,k);
+            if (!(value >= 0 && amrex::Math::isfinite(value)) ||
+                ((seed || t(i,j,k) != forced_cell) && value != 0)) {
+                amrex::Gpu::Atomic::Max(flag,1);
+            }
+        });
+    }
+    if (collective(invalid)) throw std::runtime_error("invalid regular_wall checkpoint friction history");
+}
+
 void regular_eddy_viscosity(amrex::Geometry const& geometry, MultiFab const& tags,
                            MultiFab const& velocity, MultiFab& eddy)
 {

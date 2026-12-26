@@ -1,4 +1,5 @@
 #include "AVWiSIBRegularMomentum.H"
+#include "AVWiSIBRegularWall.H"
 #include "AVWiSIBRegularInterpolation.H"
 
 #include <AMReX_GpuLaunch.H>
@@ -25,7 +26,8 @@ using FaceViews = amrex::GpuArray<Values,3>;
 // including the original I=-z priority when both sides are obstructed.
 AMREX_GPU_DEVICE AMREX_FORCE_INLINE
 Real momentum_flux(IntVect const& center, int d, int side, int n, Values const& u,
-                   Values const& tags, Values const& q, Real nu_h, bool centered_blocked) noexcept
+                   Values const& tags, Values const& q, Real nu_h, bool centered_blocked,
+                   amrex::Box const& domain, Real h, Values const& eddy, Values const& wall) noexcept
 {
     auto left = center;
     auto right = center;
@@ -44,45 +46,41 @@ Real momentum_flux(IntVect const& center, int d, int side, int n, Values const& 
             advected = ur+Real(.125)*(-next-2*ur+3*ul);
         }
     }
-    Real gradient = ur-ul;
-    if (n == d) {
-        gradient *= 2;
-    } else {
-        auto lp = left, rp = right, lm = left, rm = right;
-        ++lp[n]; ++rp[n]; --lm[n]; --rm[n];
-        bool const plus = tags(lp) != regular_cell || tags(rp) != regular_cell;
-        bool const minus = tags(lm) != regular_cell || tags(rm) != regular_cell;
-        Real const vp = Real(.5)*(u(lp,d)+u(rp,d));
-        Real const vm = Real(.5)*(u(lm,d)+u(rm,d));
-        Real const mean = Real(.5)*(u(left,d)+u(right,d));
-        // With no unobstructed side the native index priority breaks
-        // reflection symmetry. The optional centered difference uses the
-        // same two face averages without selecting a preferred direction.
-        if (centered_blocked && plus && minus) gradient += Real(.5)*(vp-vm);
-        else if (plus && (!minus || n != 2)) gradient += mean-vm;
-        else if (minus) gradient += vp-mean;
-        else gradient += Real(.5)*(vp-vm);
-    }
-    return -speed*advected+nu_h*gradient;
+    if (eddy) nu_h += h*regular_eddy_face(left,right,d,tags,eddy,domain);
+    auto const base = regular_stress(left,right,d,n,u,tags,nu_h,centered_blocked);
+    // Integrator::SolveFunction adds a full wall correction after the
+    // CN average. Multiply by two on the trial endpoint only. Reapply
+    // fallback to this candidate without modifying the raw traction.
+    if (wall) return -speed*advected+base+2*regular_wall_difference(wall(right,n),base);
+    return -speed*advected+base;
 }
 
 // Integrated transport and symmetric viscous stress, then a single halo
 // exchange to average adjacent Cartesian balances onto contravariant faces.
 void cell_rhs(amrex::Geometry const& geometry, MultiFab const& tags,
-              MultiFab const& velocity, Faces const& flux, Real nu_h, MultiFab& rhs, bool centered_blocked)
+              MultiFab const& velocity, Faces const& flux, Real nu_h, MultiFab& rhs,
+              bool centered_blocked, MultiFab const* eddy, RegularWall const* wall)
 {
+    auto const domain = geometry.Domain();
+    auto const h = geometry.CellSize(0);
     for (MFIter mfi(rhs); mfi.isValid(); ++mfi) {
         auto const u = velocity.const_array(mfi);
         auto const t = tags.const_array(mfi);
         auto const f = rhs.array(mfi);
+        auto const nut = eddy ? eddy->const_array(mfi) : Values{};
+        FaceViews w{};
+        if (wall) {
+            auto const& stress = wall->stress();
+            for (int d=0; d<3; ++d) w[d] = stress[d].const_array(mfi);
+        }
         FaceViews const q{flux[0].const_array(mfi),flux[1].const_array(mfi),flux[2].const_array(mfi)};
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i,int j,int k,int n) noexcept {
             IntVect const p(i,j,k);
             Real balance = 0;
             if (t(p) == regular_cell) {
                 for (int d = 0; d < 3; ++d) {
-                    balance += momentum_flux(p,d,1,n,u,t,q[d],nu_h,centered_blocked)
-                             - momentum_flux(p,d,-1,n,u,t,q[d],nu_h,centered_blocked);
+                    balance += momentum_flux(p,d,1,n,u,t,q[d],nu_h,centered_blocked,domain,h,nut,w[d])
+                             - momentum_flux(p,d,-1,n,u,t,q[d],nu_h,centered_blocked,domain,h,nut,w[d]);
                 }
             }
             f(p,n) = balance;
@@ -178,7 +176,7 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
                         Faces const& old_flux, MultiFab const& old_velocity, MultiFab const& old_pressure,
                         bool from_seed, AdvanceOptions const& options, Real dt,
                         MultiFab& old_rhs, MultiFab& trial_rhs, Faces& flux,
-                        MultiFab& velocity, AdvanceReport& report)
+                        MultiFab& velocity, AdvanceReport& report, RegularWall const* wall)
 {
     Real const h = geometry.CellSize(0);
     Real const nu_h = h*options.viscosity;
@@ -187,12 +185,21 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
     for (int d = 0; d < 3; ++d) {
         defect[d].define(flux[d].boxArray(),flux[d].DistributionMap(),1,0);
     }
-    cell_rhs(geometry,tags,old_velocity,old_flux,nu_h,old_rhs,centered_blocked);
+    if (bool(wall) != (options.regular_wall != RegularWallModel::Disabled)) {
+        throw std::invalid_argument("regular_wall requires a prepared wall operator");
+    }
+    MultiFab frozen;
+    if (options.regular_les && !wall) {
+        frozen.define(tags.boxArray(),tags.DistributionMap(),1,1);
+        regular_eddy_viscosity(geometry,tags,old_velocity,frozen);
+    }
+    auto const* eddy = wall ? &wall->eddy() : options.regular_les ? &frozen : nullptr;
+    cell_rhs(geometry,tags,old_velocity,old_flux,nu_h,old_rhs,centered_blocked,eddy,nullptr);
     for (int it = 1; ; ++it) {
         recover_regular(geometry,tags,flux,velocity,
                         options.regular_translation != RegularTranslation::Disabled);
         regular_cn_halos(geometry,velocity,old_velocity,options.inlet_velocity,false);
-        cell_rhs(geometry,tags,velocity,flux,nu_h,trial_rhs,centered_blocked);
+        cell_rhs(geometry,tags,velocity,flux,nu_h,trial_rhs,centered_blocked,eddy,wall);
         Real const norm = evaluate(geometry,tags,old_flux,old_pressure,old_rhs,trial_rhs,flux,dt,defect);
         if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite legacy_cn momentum residual");
         if (norm <= options.momentum_tolerance) {

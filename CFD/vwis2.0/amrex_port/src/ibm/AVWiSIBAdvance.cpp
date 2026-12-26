@@ -10,6 +10,7 @@
 #include "AVWiSIBRegularProjection.H"
 #include "AVWiSIBRegularInterpolation.H"
 #include "AVWiSIBRegularMomentum.H"
+#include "AVWiSIBRegularWall.H"
 #include "AVWiSIBWall.H"
 #include "AVWiSIBWallFunction.H"
 #include "AVWiSIBSurfaceObserver.H"
@@ -104,6 +105,7 @@ struct GeometryPlan {
     MultiFab distance;
     std::optional<detail::MappedLoadGrid> load_grid;
     std::unique_ptr<detail::SurfaceObserver> observer;
+    std::unique_ptr<detail::RegularWall> wall;
     std::unique_ptr<amrex::iMultiFab> owner;
     std::unique_ptr<amrex::iMultiFab> cuts; // Three low-face bits, only for thin searches.
     std::vector<TilePlan> tiles;
@@ -130,6 +132,7 @@ struct State {
 
     MultiFab velocity;
     MultiFab pressure;
+    MultiFab friction;
     FaceFlux flux;
     bool cn_seed = false;
 };
@@ -354,6 +357,17 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("Invalid IBM advance options");
     }
     auto const translation = options.regular_translation;
+    if (options.regular_wall != RegularWallModel::Disabled &&
+        (!options.regular_les || (options.regular_wall != RegularWallModel::Integral &&
+                                  options.regular_wall != RegularWallModel::Power))) {
+        throw std::invalid_argument("regular_wall requires regular_les=1 and integral or power");
+    }
+    if (options.regular_les && (!options.legacy_regular || !options.legacy_cn ||
+        options.legacy_imm != 1 || options.projected_regular_start || options.regular_refresh ||
+        options.regular_symmetry || translation != RegularTranslation::Disabled || options.viscosity <= 0)) {
+        throw std::invalid_argument("regular_les requires stationary legacy_regular, legacy_cn, legacy_imm=1, "
+                                    "uniform startup and positive viscosity without refresh or symmetry");
+    }
     if (options.legacy_imm < 1 || options.legacy_imm > 3) {
         throw std::invalid_argument("legacy_imm requires 1, 2 or 3");
     }
@@ -449,6 +463,10 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     accepted.define(cells,mapping,options.surface_statistics);
     candidate.define(cells,mapping,options.surface_statistics);
+    if (options.regular_wall != RegularWallModel::Disabled) {
+        accepted.friction.define(cells,mapping,1,0);
+        candidate.friction.define(cells,mapping,1,0);
+    }
     if (options.mirror_remap) {
         for (int d = 0; d < 3; ++d) mobility[d].define(candidate.flux[d].boxArray(),mapping,1,0);
     }
@@ -933,6 +951,9 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         next->observer = std::make_unique<SurfaceObserver>(bodies.front().surface->surface(),stats,
                                                           sites,observer_indices);
     }
+    if (options.regular_wall != RegularWallModel::Disabled) {
+        next->wall = std::make_unique<RegularWall>(geometry,next->tags,*bodies.front().surface);
+    }
     next->counts.thin_forced = totals[8];
     next->counts.fluid = totals[0];
     next->counts.forced = totals[1];
@@ -1328,7 +1349,9 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
             refresh_regular_wall(geometry_plan,walls,true);
         } else {
             auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
-                                                    *bodies.front().surface,options.legacy_imm == 3);
+                                                    *bodies.front().surface,options.legacy_imm == 3,
+                                                    bool(geometry_plan.wall));
+            if (geometry_plan.wall) state.friction.setVal(0);
             report.regular_rejected_stencils = initial.rejected;
         }
     } else if (options.legacy_cn) {
@@ -1339,8 +1362,14 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
         }
         // NativeReplay follows FSI::CalculatePosition, which repeats the
         // search but never calls IBMInterpolationAdvanced after startup.
+        if (geometry_plan.wall) {
+            geometry_plan.wall->calculate(tags,accepted.velocity,accepted.pressure,accepted.friction,
+                                          options.viscosity,options.regular_wall == RegularWallModel::Power,
+                                          state.friction);
+        }
         predict_regular_cn(geometry,tags,accepted.flux,accepted.velocity,accepted.pressure,
-                           accepted.cn_seed,options,dt,start,predicted,state.flux,state.velocity,report);
+                           accepted.cn_seed,options,dt,start,predicted,state.flux,state.velocity,report,
+                           geometry_plan.wall.get());
     } else {
         MultiFab::Copy(start,accepted.velocity,0,0,3,1);
         predict_momentum(geometry_plan,walls,dt);
@@ -1656,7 +1685,8 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
     auto const& state = impl_->accepted;
     detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra,state.cn_seed},
                              impl_->geometry,impl_->bodies,impl_->options,
-                             state.velocity,state.pressure,state.flux);
+                             state.velocity,state.pressure,state.flux,
+                             state.friction.isDefined() ? &state.friction : nullptr);
 }
 
 std::string Advance::restart(std::string const& path, std::string const& signature)
@@ -1671,10 +1701,14 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     auto const& grid = impl_->geometry;
     if (impl_->options.legacy_cn) state.velocity.setVal(0);
     auto metadata = detail::read_checkpoint(path,signature,grid,impl_->bodies,
-                                            impl_->options,state.velocity,state.pressure,state.flux);
+                                            impl_->options,state.velocity,state.pressure,state.flux,
+                                            state.friction.isDefined() ? &state.friction : nullptr);
     std::vector<Recovery> recovery;
     amrex::Long fallbacks = 0;
     auto trial = impl_->prepare_trial(metadata.motions,recovery,fallbacks);
+    if (state.friction.isDefined()) {
+        detail::validate_wall_history(trial.updated->tags,state.friction,metadata.cn_seed);
+    }
     if (impl_->options.regular_translation != RegularTranslation::Disabled) {
         auto const& motion = metadata.motions.front();
         if (metadata.cn_seed && (motion.displacement != Vec{} || motion.wall_velocity != Vec{})) {

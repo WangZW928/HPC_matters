@@ -5,6 +5,8 @@
 
 namespace avwis::ibm::detail {
 
+class RegularWall;
+
 // Original -second_order 1, -imm 1 on a uniform Cartesian grid. The
 // pressure gradient and old RHS are held fixed throughout Picard iteration.
 // Inputs and accepted history are immutable. The caller stages the trial
@@ -18,7 +20,8 @@ void predict_regular_cn(amrex::Geometry const& geometry, amrex::MultiFab const& 
                         bool from_seed, AdvanceOptions const& options, amrex::Real dt,
                         amrex::MultiFab& old_rhs, amrex::MultiFab& trial_rhs,
                         amrex::Array<amrex::MultiFab,3>& trial_flux,
-                        amrex::MultiFab& trial_velocity, AdvanceReport& report);
+                        amrex::MultiFab& trial_velocity, AdvanceReport& report,
+                        RegularWall const* wall = nullptr);
 
 // The old inlet ghost belongs to the previous step. The trial inlet ghost is
 // reflected from the current accepted velocity once, before the nonlinear solve.

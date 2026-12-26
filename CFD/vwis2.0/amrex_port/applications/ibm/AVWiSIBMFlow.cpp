@@ -328,6 +328,18 @@ Config read_config(std::string const& name)
     } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
         throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
     }
+    int les = 0;
+    read_scalar(global,"regular_les",les,false);
+    if (les != 0 && les != 1) throw std::invalid_argument("ibm.regular_les requires 0 or 1");
+    config.advance.regular_les = les != 0;
+    if (global.contains("regular_wall")) {
+        std::string style;
+        read_scalar(global,"regular_wall",style);
+        if (style == "integral") config.advance.regular_wall = RegularWallModel::Integral;
+        else if (style == "power") config.advance.regular_wall = RegularWallModel::Power;
+        else throw std::invalid_argument("ibm.regular_wall requires integral or power");
+    }
+    if (les && (fsi || rfsi)) throw std::invalid_argument("ibm.regular_les requires a stationary body");
     int symmetry = 0;
     read_scalar(global,"regular_symmetry",symmetry,false);
     if (symmetry != 0 && symmetry != 1) throw std::invalid_argument("ibm.regular_symmetry requires 0 or 1");
