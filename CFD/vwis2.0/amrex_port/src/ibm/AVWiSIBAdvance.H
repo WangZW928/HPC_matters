@@ -52,6 +52,10 @@ struct AdvanceOptions {
     // startup preserves the uniform seed after the first IBM interpolation.
     bool legacy_regular = false;
     bool projected_regular_start = false;
+    // Optional fixed-mask Crank-Nicolson momentum, absolute flux/time tolerance.
+    bool legacy_cn = false;
+    double momentum_tolerance = 1.e-12;
+    int momentum_max_iterations = 40;
 };
 
 struct AdvanceReport {
@@ -74,6 +78,8 @@ struct AdvanceReport {
     double regular_corrected_flux = 0;
     double regular_outlet_change = 0;
     double regular_net = 0;
+    int momentum_iterations = 0;
+    double momentum_residual = 0;
 };
 
 // Single-level Cartesian incompressible flow with independent,

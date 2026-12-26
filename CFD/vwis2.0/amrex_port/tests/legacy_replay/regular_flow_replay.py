@@ -10,6 +10,7 @@ import csv
 import json
 from pathlib import Path
 import shutil
+from regular_cn_checks import assess
 import subprocess
 
 import numpy as np
@@ -53,7 +54,7 @@ def evaluate(root, mode, fields, forces):
         check(np.isfinite(list(entry.values())).all() and entry["step"] == n and
               abs(entry["time"]-n*DT) < 2e-15 and abs(entry["inlet_flux"]-2) < 1e-12 and
               abs(entry["outlet_flux"]-2) < 1e-10, f"{mode}: invalid budget at {n}")
-        if mode != "uniform" or n:
+        if mode not in ("uniform", "cn") or n:
             check(0 <= entry["divergence"] <= 1e-10, f"{mode}: projection failure at {n}")
         u, p, tags = native_state(fields, n)
         v, q, other = amrex_fields(case, n)
@@ -63,11 +64,14 @@ def evaluate(root, mode, fields, forces):
         stats["solid_speed_linf"] = peak(v[tags == 3])
         if mode != "fluid":
             check(stats["forced_velocity_linf"] < LIMIT, f"{mode}: forced point drift")
-        if n == 0 and mode == "uniform":
+        if n == 0 and mode in ("uniform", "cn"):
             check(peak(v-u) < LIMIT and peak(q-p) < LIMIT, "uniform initial state mismatch")
         step = {"step": n, "time": n*DT, "fields": stats,
                 "budgets": {name: entry[name] for name in
                             ("inlet_flux", "outlet_flux", "divergence", "wall_flux_error")}}
+        if mode == "cn":
+            step["momentum"] = {"iterations": entry["momentum_iterations"],
+                                "residual": entry["momentum_residual"]}
         if n < ADVANCES:
             def vector(key):
                 return np.array([entry[f"{key}_{d}"] for d in "xyz"])
@@ -93,7 +97,9 @@ def execute(pair, work, mode, exe):
            "ibm.load_scheme=legacy_faces", "ibm.plot_interval=1", "ibm.plot_dir=frames",
            "ibm.checkpoint=final.chk"]
     if mode != "fluid":
-        cmd += ["ibm.projection_scheme=legacy_regular", "ibm.regular_start="+mode]
+        cmd += ["ibm.projection_scheme=legacy_regular", "ibm.regular_start="+("uniform" if mode == "cn" else mode)]
+    if mode == "cn":
+        cmd += ["ibm.momentum_scheme=legacy_cn"]
     write_json(case/"command.json", cmd)
     with (case/"run.log").open("x") as log:
         proc = subprocess.run(cmd, cwd=case, timeout=300, stdout=log, stderr=subprocess.STDOUT)
@@ -105,9 +111,13 @@ def main():
     parser.add_argument("--pair", type=Path, required=True, help="uniform native channel stage trace")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--exe", type=Path, help="serial or single-GPU avwis_ibm_flow")
+    parser.add_argument("--cn", action="store_true", help="also run legacy_cn")
+    parser.add_argument("--report", type=Path, help="separate JSON when rechecking an existing run")
     args = parser.parse_args()
     pair, work = args.pair.resolve(), args.work.resolve()
     check(pair != work and pair not in work.parents, "trace directories are read-only")
+    output = args.report.resolve() if args.report else work/"comparison.json"
+    check(pair not in output.parents and output.suffix == ".json", "write a JSON report outside the trace")
     original = json.loads((pair/"audit.json").read_text())
     check(original["status"] == "DIAGNOSTIC_ONLY" and not original["problems"],
           "invalid native trace")
@@ -119,7 +129,7 @@ def main():
               "load_units": "physical force and Cartesian moment, AMReX minus native",
               "pressure_gauge": "separate means over the same 5792 regular cells"}
     try:
-        for mode in ("fluid", "uniform", "projected"):
+        for mode in ("fluid", "uniform", "projected") + (("cn",) if args.cn else ()):
             if args.exe:
                 execute(pair, work, mode, args.exe.resolve())
             result = evaluate(work, mode, fields, forces)
@@ -129,9 +139,17 @@ def main():
                 dx = item["loads"]["force"]["delta"][0] if "loads" in item else None
                 print(mode, item["step"], row["velocity_vector_rms_delta"],
                       row["centered_pressure_rms_delta"], row["forced_velocity_linf"], dx)
-        report["status"] = "DRIVER_DIFFERENCES_MEASURED"
+        if args.cn:
+            report["cn_acceptance"] = {}
+            assess(report["cases"], forces,
+                   [native_state(fields, n) for n in range(ADVANCES)],
+                   [amrex_fields(work/"cn", n) for n in range(ADVANCES)],
+                   fields.root, report["cn_acceptance"])
+            report["status"] = report["cn_acceptance"]["status"]
+        else:
+            report["status"] = "DRIVER_DIFFERENCES_MEASURED"
     finally:
-        write_json(work/"comparison.json", report)
+        write_json(output, report)
 
 
 if __name__ == "__main__":

@@ -5,12 +5,15 @@ endif()
 
 set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBSurface.cpp
+    src/ibm/AVWiSIBSurfaceStats.cpp
+    src/ibm/AVWiSIBSurfaceOutput.cpp
     src/ibm/AVWiSIBProjection.cpp
     src/ibm/AVWiSIBMapped.cpp
     src/ibm/AVWiSIBMappedAdvance.cpp
     src/ibm/AVWiSIBMappedLoads.cpp
     src/ibm/AVWiSIBInterpolation.cpp
     src/ibm/AVWiSIBRegularInterpolation.cpp
+    src/ibm/AVWiSIBRegularMomentum.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
@@ -52,12 +55,21 @@ if (BUILD_TESTING)
     endif()
 
     avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
+    avwis_ibm_test(avwis_ibm_surface_stats tests/ibm/SurfaceStatsTest.cpp)
+    avwis_ibm_test(avwis_ibm_surface_output tests/ibm/SurfaceOutputTest.cpp
+        ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_output_audit.py"
+        --exe $<TARGET_FILE:avwis_ibm_surface_output> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_projection tests/ibm/RegularProjectionTest.cpp)
     add_test(NAME avwis_ibm_regular_flow
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_flow_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_flow PROPERTIES TIMEOUT 300)
+    avwis_ibm_test(avwis_ibm_regular_momentum tests/ibm/RegularMomentumTest.cpp)
+    add_test(NAME avwis_ibm_regular_cn
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_momentum_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_regular_cn PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_mapped tests/ibm/MappedTest.cpp)
     avwis_ibm_test(avwis_ibm_stretch tests/ibm/StretchTest.cpp)
     avwis_ibm_test(avwis_ibm_mapped_loads tests/ibm/MappedLoadsTest.cpp)
@@ -115,6 +127,11 @@ if (BUILD_TESTING)
     target_compile_features(avwis_ibm_legacy_structure PRIVATE cxx_std_17)
     target_include_directories(avwis_ibm_legacy_structure PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
     add_test(NAME avwis_ibm_legacy_structure COMMAND avwis_ibm_legacy_structure)
+    add_executable(avwis_ibm_legacy_collision tests/ibm/LegacyCollisionTest.cpp)
+    add_dependencies(avwis_ibm_checks avwis_ibm_legacy_collision)
+    target_compile_features(avwis_ibm_legacy_collision PRIVATE cxx_std_17)
+    target_include_directories(avwis_ibm_legacy_collision PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
+    add_test(NAME avwis_ibm_legacy_collision COMMAND avwis_ibm_legacy_collision)
     if (AMReX_EB AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
         avwis_ibm_test(avwis_ibm_eb_reference tests/ibm/EBReference.cpp
             "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"

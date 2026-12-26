@@ -9,6 +9,7 @@
 #include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBRegularProjection.H"
 #include "AVWiSIBRegularInterpolation.H"
+#include "AVWiSIBRegularMomentum.H"
 #include "AVWiSIBWall.H"
 #include "AVWiSIBWallFunction.H"
 
@@ -127,6 +128,7 @@ struct State {
     MultiFab velocity;
     MultiFab pressure;
     FaceFlux flux;
+    bool cn_seed = false;
 };
 
 FaceViews face_views(FaceFlux const& flux, amrex::MFIter const& mfi)
@@ -193,7 +195,8 @@ void apply_interpolation(MultiFab& destination, MultiFab const& source,
     });
 }
 
-void fill_velocity_halos(amrex::Geometry const& geometry, MultiFab& velocity, Real inlet)
+void fill_velocity_halos(amrex::Geometry const& geometry, MultiFab& velocity, Real inlet,
+                         bool retain_inlet = false)
 {
     velocity.FillBoundary(geometry.periodicity(),false);
     const auto lo = geometry.Domain().smallEnd();
@@ -203,6 +206,7 @@ void fill_velocity_halos(amrex::Geometry const& geometry, MultiFab& velocity, Re
         amrex::ParallelFor(mfi.fabbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             const bool inflow = i < lo[0];
             const bool slip = j < lo[1] || j > hi[1];
+            if (retain_inlet && i == lo[0]-1 && !slip) return;
             if (!inflow && i <= hi[0] && !slip) {
                 return;
             }
@@ -344,6 +348,11 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || !std::isfinite(options.projection_tolerance) || options.projection_tolerance <= 0
         || options.projection_max_iterations < 1) {
         throw std::invalid_argument("Invalid IBM advance options");
+    }
+    if (options.legacy_cn && (!options.legacy_regular || options.projected_regular_start ||
+        !std::isfinite(options.momentum_tolerance) || options.momentum_tolerance <= 0 ||
+        options.momentum_max_iterations < 1)) {
+        throw std::invalid_argument("legacy_cn requires legacy_regular with uniform startup and positive momentum controls");
     }
     if (options.projected_regular_start && !options.legacy_regular) {
         throw std::invalid_argument("Projected regular startup requires the legacy_regular projection");
@@ -1188,13 +1197,18 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
         // The original IBM interpolation sees uniform velocity even in the
         // solid. Contra2Cart clears solid velocity after updating forced faces.
         state.velocity.setVal(0);
-        state.velocity.setVal(options.inlet_velocity,0,1,state.velocity.nGrow());
+        state.velocity.setVal(options.inlet_velocity,0,1,options.legacy_cn ? 0 : state.velocity.nGrow());
+        // Preserve the padded restart before the first Cartesian sweep.
+        if (options.legacy_cn) MultiFab::Copy(start,state.velocity,0,0,3,1);
         for (int d = 0; d < 3; ++d) {
             state.flux[d].setVal(d == 0 ? area[d]*options.inlet_velocity : 0);
         }
         auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
                                                 *bodies.front().surface);
         report.regular_rejected_stencils = initial.rejected;
+    } else if (options.legacy_cn) {
+        predict_regular_cn(geometry,tags,accepted.flux,accepted.velocity,accepted.pressure,
+                           accepted.cn_seed,options,dt,start,predicted,state.flux,state.velocity,report);
     } else {
         MultiFab::Copy(start,accepted.velocity,0,0,3,1);
         predict_momentum(geometry_plan,walls,dt);
@@ -1336,6 +1350,10 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         reconstruct(geometry_plan,walls);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
+    if (options.legacy_cn) {
+        candidate.cn_seed = initialize;
+        regular_cn_halos(geometry,candidate.velocity,initialize ? start : accepted.velocity,inlet,initialize);
+    }
     fill_pressure_halos(geometry,candidate.pressure,options.legacy_regular);
     fill_flux_halos(geometry,candidate.flux,inlet,area,metric);
     if (candidate.velocity.contains_nan() || candidate.velocity.contains_inf()) {
@@ -1465,7 +1483,7 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
     if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
     if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before checkpointing");
     auto const& state = impl_->accepted;
-    detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra},
+    detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra,state.cn_seed},
                              impl_->geometry,impl_->bodies,impl_->options,
                              state.velocity,state.pressure,state.flux);
 }
@@ -1479,13 +1497,20 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     // on the new layout, including the history used for newly exposed cells.
     auto& state = impl_->candidate;
     auto const& grid = impl_->geometry;
+    if (impl_->options.legacy_cn) state.velocity.setVal(0);
     auto metadata = detail::read_checkpoint(path,signature,grid,impl_->bodies,
                                             impl_->options,state.velocity,state.pressure,state.flux);
     std::vector<Recovery> recovery;
     amrex::Long fallbacks = 0;
     auto trial = impl_->prepare_trial(metadata.motions,recovery,fallbacks);
     Real const inlet = impl_->options.inlet_velocity;
-    fill_velocity_halos(grid,state.velocity,inlet);
+    state.cn_seed = metadata.cn_seed;
+    if (state.cn_seed) MultiFab::Copy(impl_->start,state.velocity,0,0,3,1);
+    fill_velocity_halos(grid,state.velocity,inlet,impl_->options.legacy_cn);
+    if (impl_->options.legacy_cn) {
+        detail::regular_cn_halos(grid,state.velocity,state.cn_seed ? impl_->start : state.velocity,
+                                 inlet,state.cn_seed,true);
+    }
     fill_pressure_halos(grid,state.pressure,impl_->options.legacy_regular);
     fill_flux_halos(grid,state.flux,inlet,impl_->area);
     impl_->pending.emplace(std::move(trial));

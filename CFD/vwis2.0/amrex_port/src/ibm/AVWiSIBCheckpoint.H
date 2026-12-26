@@ -8,6 +8,7 @@ namespace avwis::ibm::detail {
 struct CheckpointMotion {
     std::vector<BodyMotion> motions;
     std::string extra;
+    bool cn_seed = false;
 };
 
 void write_checkpoint(std::string const& path, std::string const& signature,

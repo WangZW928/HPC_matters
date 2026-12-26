@@ -272,6 +272,17 @@ Config read_config(std::string const& name)
     } else if (global.contains("regular_start")) {
         throw std::invalid_argument("ibm.regular_start requires ibm.projection_scheme=legacy_regular");
     }
+    std::string momentum = "explicit";
+    read_scalar(global,"momentum_scheme",momentum,false);
+    if (momentum == "legacy_cn") {
+        config.advance.legacy_cn = true;
+        read_scalar(global,"momentum_tolerance",config.advance.momentum_tolerance,false);
+        read_scalar(global,"momentum_max_iterations",config.advance.momentum_max_iterations,false);
+    } else if (momentum != "explicit") {
+        throw std::invalid_argument("ibm.momentum_scheme requires explicit or legacy_cn");
+    } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
+        throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
+    }
     read_scalar(global,"restart",config.restart,false);
     read_scalar(global,"checkpoint",config.checkpoint,false);
     if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
@@ -481,9 +492,9 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
 class Csv {
 public:
     Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method,
-        bool regular)
+        bool regular, bool cn)
         : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
-          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular)
+          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular), m_cn(cn)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -508,6 +519,7 @@ public:
             header += ",regular_projected,regular_rejected_stencils,regular_raw_flux,regular_selected_area,"
                       "regular_corrected_flux,regular_outlet_change,regular_net";
         }
+        if (m_cn) header += ",momentum_iterations,momentum_residual";
         write(header+"\n");
     }
 
@@ -565,6 +577,7 @@ public:
                     << ',' << state.regular_selected_area << ',' << state.regular_corrected_flux
                     << ',' << state.regular_outlet_change << ',' << state.regular_net;
             }
+            if (m_cn) out << ',' << state.momentum_iterations << ',' << state.momentum_residual;
             out << '\n';
             row = out.str();
         }
@@ -601,6 +614,7 @@ private:
     bool m_thin;
     bool m_faces;
     bool m_regular;
+    bool m_cn;
 };
 
 void create_plot_directory(std::string const& path)
@@ -784,7 +798,8 @@ void run()
     for (std::size_t i = 0; i < count; ++i) {
         auto const& c = configs[i];
         outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),
-                             models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular);
+                             models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular,
+                             c.advance.legacy_cn);
     }
     double const inlet = config.advance.inlet_velocity;
     std::vector<BodyMotion> prescribed(count);

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ibm_interpolation import ACTIVE, Fields, peak
+from ibm_interpolation import ACTIVE, Fields, peak, reference_files
 from ibm_replay import ADVANCES, DT, H, check, write_json
 
 NU = .01
@@ -123,7 +123,7 @@ class Cylinder:
 def replay(fields, extra):
     model = Cylinder(fields.tags)
     q = quantities(extra.raw("stage-ibm-flux"))
-    previous_inlet = np.zeros((32, 4, 3))
+    previous_inlet = np.broadcast_to(UNIFORM, (*fields.tags.shape[1:], 3))
     rows = []
     for ti in range(ADVANCES):
         u = fields.raw("stage-velocity-local-old", ti)[..., ::-1]
@@ -132,8 +132,17 @@ def replay(fields, extra):
         clipped = quantities(fields.raw("stage-predictor-clipped", ti))
         rhs = quantities(fields.raw("stage-rhs-old", ti))
         dp = quantities(fields.raw("stage-dp-old", ti))
-        current = model.rhs(q, u)
         previous = u[ACTIVE]
+        traced = model.rhs(q, u)
+        reconstructed = pad_velocity(previous, previous_inlet)
+        simultaneous = model.rhs(q, reconstructed)
+        if ti == 0:
+            # Contra2Cart sweeps in ascending K,J,I. At the outlet the
+            # low-J slip reflection sees J=1 before that plane is copied
+            # from the interior. Reuse the supplied padded restart value.
+            seed = fields.raw("ufield")[..., ::-1]
+            reconstructed[-1, 0] = seed[-1, 1]*np.array([1., -1., 1.])
+        current = model.rhs(q, reconstructed)
         inlet = 2*UNIFORM-previous[0]
         def trial(x):
             return model.rhs(x, pad_velocity(velocity(x, fields.tags, previous), inlet))
@@ -143,10 +152,12 @@ def replay(fields, extra):
         expected = predicted.copy()
         if ti:
             expected[-1, :, :, 0] = H**2*np.maximum(velocity(predicted, fields.tags, previous)[-1, :, :, 0], 0.)
-        row = {"ti": ti, "rhs": report(current-rhs), "dp": report(model.gradient(p)-dp),
+        row = {"ti": ti, "rhs": report(current-rhs), "traced_rhs": report(traced-rhs), "dp": report(model.gradient(p)-dp),
                "snes": report(residual), "clipped": report(clipped-expected),
                "fixed_faces": peak((predicted-q)[~model.active]),
                "old_inlet": peak(u[0, 1:-1, 1:-1]-previous_inlet),
+               "simultaneous_rhs": report(simultaneous-rhs),
+               "outlet_lower_corner": peak(u[-1, 0, 1:-1]-reconstructed[-1, 0, 1:-1]),
                "inlet_seed_max": peak(u[0, 1:-1, 1:-1]),
                "old_velocity": peak(velocity(q, fields.tags, previous)-previous)}
         # Independent fixed-point solve on the same equation, seeded only
@@ -174,11 +185,30 @@ def main():
     args = p.parse_args()
     check(all(path.resolve() not in args.report.resolve().parents for path in
               (args.pair, args.instrumented)), "trace directories are read-only")
-    data = replay(Fields(args.pair), Fields(args.instrumented))
+    original, extra = Fields(args.pair), Fields(args.instrumented)
+    unchanged = reference_files(original, extra)
+    data = replay(original, extra)
     for row in data:
         print(row["ti"], *(row[key]["linf"] for key in ("rhs", "dp", "snes", "clipped")),
               row["iteration"]["snes_delta"]["linf"], row["old_inlet"], row["inlet_seed_max"])
-    write_json(args.report, {"status": "DIAGNOSTIC", "steps": data})
+    limits = {"rhs": 1.e-12, "traced_rhs": 1.e-12, "dp": 1.e-12,
+              "snes": 1.e-10, "clipped": 1.e-11}
+    failed = []
+    for row in data:
+        ti = row["ti"]
+        for field, limit in limits.items():
+            if not row[field]["linf"] <= limit:
+                failed.append(f"ti={ti} {field}")
+        for name in ("fixed_faces", "old_inlet", "old_velocity"):
+            if not row[name] <= 1.e-12:
+                failed.append(f"ti={ti} {name}")
+        iteration = row["iteration"]
+        if not (iteration["stopping_gap"] < 2.e-16 and iteration["snes_delta"]["linf"] <= 1.e-11):
+            failed.append(f"ti={ti} nonlinear predictor")
+    write_json(args.report, {"status": "FAILED" if failed else "MATCHED_NATIVE_MOMENTUM",
+                             "limits": limits, "problems": failed, "steps": data,
+                             "byte_identical_files": unchanged})
+    check(not failed, f"momentum mismatch: {failed}")
 
 
 if __name__ == "__main__":

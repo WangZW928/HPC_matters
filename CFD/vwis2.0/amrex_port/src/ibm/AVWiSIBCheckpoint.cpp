@@ -186,6 +186,9 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     // Keep the no-slip v1 and v2 contract byte-for-byte compatible.
     if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
     if (options.mirror_remap) out << " mirror-remap-v1";
+    if (options.legacy_cn) {
+        out << " legacy-cn-v1 " << options.momentum_tolerance << ' ' << options.momentum_max_iterations;
+    }
     if (options.legacy_regular) {
         out << " legacy-regular-v1 " << (options.projected_regular_start ? "projected" : "uniform");
     }
@@ -193,7 +196,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     return out.str();
 }
 
-std::string encode(CheckpointMotion const& state)
+std::string encode(CheckpointMotion const& state, bool cn)
 {
     std::ostringstream out;
     out.imbue(std::locale::classic());
@@ -205,11 +208,12 @@ std::string encode(CheckpointMotion const& state)
         for (double x : rotor.center) out << x << ' ';
         out << rotor.enabled << ' ' << rotor.axis << ' ' << rotor.angle << ' ' << rotor.omega << '\n';
     }
+    if (cn) out << state.cn_seed << '\n';
     out << std::quoted(state.extra) << '\n';
     return out.str();
 }
 
-CheckpointMotion decode(std::string const& text, std::size_t count)
+CheckpointMotion decode(std::string const& text, std::size_t count, bool cn)
 {
     std::istringstream in(text);
     in.imbue(std::locale::classic());
@@ -224,6 +228,7 @@ CheckpointMotion decode(std::string const& text, std::size_t count)
                 "invalid accepted motion");
         rotor.validate();
     }
+    if (cn) require(bool(in >> state.cn_seed),"invalid legacy_cn startup state");
     require(bool(in >> std::quoted(state.extra)),"invalid structure history");
     in >> std::ws;
     require(in.eof(),"trailing motion data");
@@ -243,6 +248,17 @@ void check_field(MultiFab const& field, amrex::Geometry const& grid, std::string
     require(synced.norm0(0) == 0,"inconsistent shared faces in " + name);
 }
 
+// The old momentum RHS reads the previous reflected inlet, which cannot
+// be reconstructed from the new valid cells. Persist just this ghost slab.
+amrex::Box inlet_slab(amrex::Geometry const& geometry)
+{
+    auto box = geometry.Domain();
+    int const inlet = box.smallEnd(0)-1;
+    box.setSmall(0,inlet);
+    box.setBig(0,inlet);
+    return box;
+}
+
 } // namespace
 
 void write_checkpoint(std::string const& path, std::string const& signature,
@@ -251,7 +267,7 @@ void write_checkpoint(std::string const& path, std::string const& signature,
                       MultiFab const& velocity, MultiFab const& pressure,
                       amrex::Array<MultiFab,3> const& flux)
 {
-    std::string const header = contract(geometry,bodies,options,signature) + encode(motion);
+    std::string const header = contract(geometry,bodies,options,signature) + encode(motion,options.legacy_cn);
     require_agreement(path);
     require_agreement(header);
     std::array<MultiFab const*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
@@ -269,6 +285,14 @@ void write_checkpoint(std::string const& path, std::string const& signature,
             MultiFab::Copy(valid,field,0,0,field.nComp(),0);
             amrex::Gpu::streamSynchronize();
             amrex::VisMF::Write(valid,(staging / names[i]).string());
+        }
+        if (options.legacy_cn) {
+            amrex::BoxArray slab(inlet_slab(geometry));
+            slab.maxSize(64);
+            MultiFab history(slab,amrex::DistributionMapping(slab),3,0);
+            history.ParallelCopy(velocity,0,0,3,1,0);
+            check_field(history,geometry,"Inlet");
+            amrex::VisMF::Write(history,(staging / "Inlet").string());
         }
         amrex::ParallelDescriptor::Barrier();
         on_io_rank([&] {
@@ -305,7 +329,7 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
     });
     require(header.compare(0,expected.size(),expected) == 0,
             "incompatible format, geometry, surface or configuration");
-    auto metadata = decode(header.substr(expected.size()),bodies.size());
+    auto metadata = decode(header.substr(expected.size()),bodies.size(),options.legacy_cn);
 
     std::array<MultiFab*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
     auto const boxes = amrex::VisMF((root / names[0]).string()).boxArray();
@@ -324,6 +348,23 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
         amrex::VisMF::Read(disk,file);
         check_field(disk,geometry,names[i]);
         field.ParallelCopy(disk,0,0,field.nComp(),0,0);
+    }
+    if (options.legacy_cn) {
+        on_io_rank([&] {
+            require(fs::is_regular_file(root / "Inlet_H"),"missing legacy_cn inlet history");
+            return std::string{};
+        });
+        auto const file = (root / "Inlet").string();
+        amrex::VisMF const info(file);
+        auto const box = inlet_slab(geometry);
+        auto const& slab = info.boxArray();
+        require(info.nComp() == 3 && info.nGrowVect() == amrex::IntVect(0) &&
+                slab.isDisjoint() && slab.minimalBox() == box && slab.numPts() == box.numPts(),
+                "invalid legacy_cn inlet history");
+        MultiFab history;
+        amrex::VisMF::Read(history,file);
+        check_field(history,geometry,"Inlet");
+        velocity.ParallelCopy(history,0,0,3,0,1,geometry.periodicity());
     }
     amrex::Gpu::streamSynchronize();
     return metadata;

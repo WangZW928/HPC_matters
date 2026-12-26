@@ -1,0 +1,28 @@
+#ifndef AVWIS_IB_REGULAR_MOMENTUM_H_
+#define AVWIS_IB_REGULAR_MOMENTUM_H_
+
+#include "AVWiSIBAdvance.H"
+
+namespace avwis::ibm::detail {
+
+// Original -second_order 1, -imm 1 on a uniform Cartesian grid. The
+// pressure gradient and old RHS are held fixed throughout Picard iteration.
+// Inputs and accepted history are immutable. All other fields are scratch.
+void predict_regular_cn(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
+                        amrex::Array<amrex::MultiFab,3> const& old_flux,
+                        amrex::MultiFab const& old_velocity, amrex::MultiFab const& old_pressure,
+                        bool from_seed, AdvanceOptions const& options, amrex::Real dt,
+                        amrex::MultiFab& old_rhs, amrex::MultiFab& trial_rhs,
+                        amrex::Array<amrex::MultiFab,3>& trial_flux,
+                        amrex::MultiFab& trial_velocity, AdvanceReport& report);
+
+// The old inlet ghost belongs to the previous step. The trial inlet ghost is
+// reflected from the current accepted velocity once, before the nonlinear solve.
+// At startup, previous is the original restart with its exterior padding.
+void regular_cn_halos(amrex::Geometry const& geometry, amrex::MultiFab& velocity,
+                      amrex::MultiFab const& previous, amrex::Real inlet,
+                      bool seed, bool restore = false);
+
+} // namespace avwis::ibm::detail
+
+#endif

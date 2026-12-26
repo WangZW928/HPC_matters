@@ -165,6 +165,8 @@ and makes no claim about the physical accuracy of either solution.
 
 ## Structure replay
 
+See the [native structure table](LEGACY_STRUCTURE.md), [time-level replay](HISTORY_REPLAY.md), [cylinder collision diagnostic](LEGACY_COLLISION.md) and [surface stresses](SURFACE_STATS.md) for separate checks of state, geometry and output.
+
 The structure test extracts five original C++ methods and the original
 `FSInfo` declaration into the work directory. A small host supplies scalar
 types, the time step and output stubs. `adaptations.patch` records a missing
@@ -261,3 +263,75 @@ and reversing the sign of the native moment. The output `comparison.json`
 retains the unprojected divergence at uniform startup, the wall interface
 flux, and the final differences in all three integrated face fluxes. These
 numbers measure the coupled effect of the different numerical schemes.
+
+### Fixed-mask Crank–Nicolson predictor
+
+The optional `ibm.momentum_scheme=legacy_cn` uses the fixed-body
+`legacy_regular` projection, `legacy_faces` load quadrature and
+`ibm.regular_start=uniform`. It supports identical Cartesian cell sizes
+in all three directions. The default `explicit` predictor is unchanged.
+The reference run uses `-second_order 1`, `-imm 1`, no wall model, a
+single fixed body and no LES.
+
+On a regular face between cells L and R, let q be integrated volume flux,
+h be the common cell width, p be the accepted cell pressure and F the cell
+balance of integrated advective fluxes and symmetric viscous stresses.
+The corrector solves the following equation on regular pairs.
+
+```text
+R(q) = (q_old - q) / dt
+     + (F_old(L) + F_old(R) + F(q,L) + F(q,R)) / (4 h)
+     - h (p(R) - p(L)) = 0
+```
+
+Each F term denotes the component normal to the target face. The old RHS
+uses the saved inlet ghost. The trial RHS uses an inlet reflection frozen
+at the start of this step. The velocity transported across faces touching
+a forcing point uses the one-sided reconstruction of `RHSSolver.C`.
+The accepted iterate keeps the old flux at those faces. After the first
+advance, `Integrator.C` updates and clips the outlet before global flux
+repair. The `Inlet` checkpoint field stores just the old reflected inlet
+slab. A startup flag preserves the first-advance outlet rule across restart.
+
+The implementation uses Picard iteration on the same discrete residual.
+`ibm.momentum_tolerance` defaults to 1e−12 in units of integrated volume
+flux per time. `ibm.momentum_max_iterations` defaults to 40 residual
+evaluations. `momentum_iterations` and `momentum_residual` in the CSV
+record the count and the global maximum absolute residual of the accepted
+predictor before outlet clipping. Both are zero for the seed. A nonfinite
+residual or exhausted iteration limit fails the trial and preserves the
+accepted state. The native PETSc SNES convergence log reports a different
+norm. Compare actual face fluxes when checking the two solvers.
+
+Run the independent equation replay and an additional end-to-end case
+using the trace pair prepared above.
+
+```bash
+python3 -B "$fixture/regular_momentum.py" --pair "$work/reference" \
+    --instrumented "$work/extra" --report "$work/momentum.json"
+python3 -B "$fixture/regular_flow_replay.py" --pair "$work/reference" \
+    --exe "${IBM_FLOW:?}" --work "$work/with-cn" --cn
+```
+
+The first command reads the saved old RHS, pressure gradient, nonlinear
+predictor, clipped predictor and corrected physical flux for each step. It
+reconstructs the old inlet history, evaluates the equation on the SNES
+solution, and independently iterates from the old accepted state. The
+second command adds a fourth driver case named `cn`. It reports actual
+field, load and budget differences. A small momentum residual and a small
+projection divergence each test just one stage.
+
+With `--cn`, the second command also applies the four-advance cylinder
+acceptance checks. Each regular-cell vector velocity RMS must be below
+1e-9, the regular-cell pressure RMS after mean removal below 1e-7, and the
+maximum divergence after each projection at most 1e-10. Each running time
+integral of squared RMS must be smaller than the corresponding uniform
+explicit result. Reconstruct total force, pressure force, viscous force
+and right-handed moment from both sets of saved fields. Compare all
+physical components and their running impulses against the printed
+reference. Carry native text rounding and floating-point summation
+separately from field-induced differences. The latter are capped at 1e-9
+per component and only added where the text half-width is below this cap.
+The report is `MATCHED_CN_CYLINDER` only when all checks pass. Inspect
+`cn_acceptance` for the budgets. Recheck a completed `--work` directory
+by omitting `--exe` and adding `--report "$work/recheck.json"`.

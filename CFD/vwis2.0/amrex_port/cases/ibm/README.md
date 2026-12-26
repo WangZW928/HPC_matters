@@ -64,6 +64,14 @@ done
 
 `legacy_regular` 限制为等间距立方单元上的单个静止闭合体，须显式选择 `legacy_faces`。不支持运动、薄体、壁函数、两个增量模式和镜像重映射。所有普通流体须连到出口，入口和出口不能受阻。更换投影或启动选项须重新计算。
 
+在均匀初场上追加原版 Crank–Nicolson 动量预测时，可用下列命令。默认动量预测仍为显式。详细的[适用范围、检查点、残差容差与逐步对照](../../../_Docs/verification/静止圆柱原版动量.md)列出了这两种动量预测的差异。
+
+~~~bash
+"$exe" "$case_dir/static_cylinder.in" ibm.steps=4 ibm.output=cn.csv \
+    ibm.projection_scheme=legacy_regular ibm.regular_start=uniform \
+    ibm.load_scheme=legacy_faces ibm.momentum_scheme=legacy_cn
+~~~
+
 `regular_projected` 表示该行是否做过投影。均匀启动的第 0 行保留实际初始散度。此模式的 `divergence` 只统计普通流体。`wall_flux_error` 仍测量固体交界网格面的最大绝对通量。原版初始化在强制层与固体间留下非零通量，这些面不参加普通流体压力投影。不要用此模式的散度判断该处是否无穿透。其他字段见[投影说明](../../tests/legacy_replay/REGULAR_PROJECTION.md)，三组差值见[移植记录](../../../_Docs/verification/IBM与FSI移植记录.md#近壁插值和启动方式对整段流场的影响)。
 
 ## 受力平移与重启
