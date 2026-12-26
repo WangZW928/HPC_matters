@@ -19,5 +19,7 @@ if(DEC_HYBRID_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/verify_hybrid.py $<TARGET_FILE:slab>)
     add_test(NAME predictor COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/verify_predictor.py $<TARGET_FILE:slab>)
-    set_tests_properties(hybrid predictor PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+    add_test(NAME transport COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/verify_transport.py $<TARGET_FILE:slab>)
+    set_tests_properties(hybrid predictor transport PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
 endif()

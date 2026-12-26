@@ -47,7 +47,7 @@ def read_geometry(exe, n, center, shift):
                         f"dy={shift[1]}"], check=True, stdout=subprocess.DEVNULL)
         lines = path.read_text().splitlines()
     cells, faces, uses = [], {}, {}
-    full_centers = []
+    full_centers, end_cells = [], {}
     ndof = sum(s.startswith('C ') for s in lines)
     for line in lines:
         kind, index, tail = line.split(maxsplit=2)
@@ -57,6 +57,8 @@ def read_geometry(exe, n, center, shift):
             # A newly uncovered or partly filled cell is not a predictor donor.
             if abs(values[0]*n*n-1) < 1e-12:
                 full_centers.append(((key % n + 0.5)/n, (key // n + 0.5)/n))
+            if abs(values[1]*n*n-1) < 1e-12:
+                end_cells[len(cells)] = (key % n, key // n)
             sides = []
             cells.append((values[1]-values[0], sides))
             continue
@@ -86,7 +88,7 @@ def read_geometry(exe, n, center, shift):
         faces[key] = Face(normal, points, w, trace, dofs)
         sides.append((key, 1))
     check(all(count == (2 if key >= 0 else 1) for key, count in uses.items()), "unpaired face")
-    return cells, faces, ndof, np.asarray(full_centers)
+    return cells, faces, ndof, np.asarray(full_centers), end_cells
 
 
 def basis(xy):
@@ -163,11 +165,33 @@ def exact_mean(center, h, m, third, degree):
     return xy+cubic+3*h*h*(x*m[2]+y*m[4])+h**3*third
 
 
+def recover_velocity(end_cells, cells, faces, flux, dt):
+    """Recover both Cartesian components from open-time averaged face fluxes."""
+    state = {}
+    for index, key in end_cells.items():
+        # Use the stored global normal and its matching global flux once.
+        # The sign of the cell incidence would flip both and cancels.
+        momentum = np.zeros(2)
+        measure = np.zeros(2)
+        counts = np.zeros(2, dtype=int)
+        for edge, _ in cells[index][1]:
+            if edge < 0:
+                continue
+            face = faces[edge]
+            momentum += face.normal * flux[edge]
+            measure += face.normal**2 * face.weights.sum()
+            counts += (abs(face.normal) > 0.5)
+        check(np.all(counts == 2) and np.all(measure > 0), "missing Cartesian flux")
+        state[key] = momentum/(dt*measure)
+    return state
+
+
 def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
-               predictor=None, potential_scale=1., reference_flux=None):
+               predictor=None, potential_scale=1., reference_flux=None,
+               return_velocity=False):
     check(order in (1, 2) and degree in (2, 3) and dt > 0, "invalid case")
     check(potential_scale > 0, "invalid potential scale")
-    cells, faces, ndof, donors = read_geometry(exe, n, center, shift)
+    cells, faces, ndof, donors, end_cells = read_geometry(exe, n, center, shift)
     sample = predictor(donors, shift/dt, dt) if predictor is not None else None
     wall_error = wall_length = 0.
     count = len(cells)
@@ -294,4 +318,7 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
     if sample is not None:
         check(wall_length > 0, "no swept boundary")
         result.update(donors=len(donors), wall_rms=np.sqrt(wall_error/wall_length))
+    if return_velocity:
+        accepted = {k: predicted[k]+v[0] for k, v in shared.items()}
+        result['velocity'] = recover_velocity(end_cells, cells, faces, accepted, dt)
     return result
