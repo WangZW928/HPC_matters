@@ -4,7 +4,8 @@ import unittest
 import numpy as np
 
 from cylinder_audit import H, NX, NY, SPAN
-from swept_projection import surface_force, weights
+from swept_projection import LEFT, VERTICAL_FLOW, net, surface_force, weights
+from swept_history import advection, vortex
 from face_budget import aperture
 from mask_threshold import first_transition
 from swept_cylinder import columns, metrics, solid_areas, swept_flux
@@ -51,6 +52,21 @@ class SweptTest(unittest.TestCase):
                 flux = swept_flux(poly, -2+j*H, -.03, .03)
                 k = NY*(NX-1)+(j-1)*NX+i
                 self.assertAlmostEqual(direct[k], flux/(.06*H), places=13)
+
+    def test_annulus_flux_and_mac_advection(self):
+        for shift in (0., -.18, .18):
+            flow = vortex(shift, .35)
+            self.assertLess(np.max(abs(net(flow))), 1.e-14)
+            self.assertLess(np.max(abs(flow[weights(columns(), shift, shift) < 1.])), 1.e-14)
+        # Rigid rotation gives -(x,y) plus the background transport.
+        j, i = np.divmod(LEFT, NX)
+        x = -2.+H*(i+.5)
+        y = -2.+H*(j+.5)
+        velocity = np.where(VERTICAL_FLOW, x, -y)
+        expected = np.where(VERTICAL_FLOW, -(y+.5*H), -(x+.5*H)-.25)
+        interior = (i > 0) & (i < NX-2) & (j > 0) & (j < NY-2)
+        np.testing.assert_allclose(advection(velocity, .25)[interior], expected[interior],
+                                   rtol=0., atol=1.e-14)
 
     def test_constant_pressure_has_no_resultant(self):
         w = weights(columns(), -.01, .02)
