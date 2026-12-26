@@ -1,10 +1,10 @@
-# 浸入圆柱的两个算例
+# 浸入圆柱与三叶片转子
 
 [程序索引](../../README.md) · [算法与验证记录](../../../_Docs/09_浸入边界法.md) · [结果解读](../../../_Docs/07_算例与计算结果.md#静止与振荡圆柱)
 
-用同一份闭合三角面分别运行[静止圆柱](static_cylinder.in)和[横向振荡圆柱](oscillating_cylinder.in)。前者检查对称性与边界通量。后者在一个周期内让固体反复覆盖和露出网格单元，检查动边界、压力投影和力矩的配合。
+[三叶片转子](#三叶片转子)可按给定转速旋转，也可由流体转矩驱动。圆柱算例用同一份闭合三角面分别运行[静止圆柱](static_cylinder.in)和[横向振荡圆柱](oscillating_cylinder.in)。前者检查对称性与边界通量。后者在一个周期内让固体反复覆盖和露出网格单元，检查动边界、压力投影和力矩的配合。
 
-## 在计算节点运行
+## 在计算节点运行圆柱
 
 先按[远程构建指南](../../../_Docs/04_编译与运行.md#在远程计算节点运行)设置 `AVWIS_SOURCE`、`AVWIS_BUILD`、`AVWIS_RUN_ROOT` 和 `AMReX_DIR`，完成 CMake 配置。选择三维、双精度 CPU、MPI 或 CUDA 构建。`AVWIS_BUILD_IBM=ON` 是默认选项。单独构建应用无需 EB 或 `BUILD_TESTING`。
 
@@ -23,7 +23,48 @@ tail -n 1 oscillating_cylinder.csv
 
 路径相对于运行目录解析。生成器、CSV 和绘图目录均拒绝覆盖已有结果。每次重跑使用新目录或更换输出名。MPI 构建可在分配的资源内给命令加 `mpirun -n 3`。CUDA 多进程要求每个本地进程绑定一张不同的可见卡。先核实调度器的设备映射，再选择进程数。
 
-## 输入和几何
+## 三叶片转子
+
+[转子算例](rotor.in)用三片封闭的矩形叶片检查旋转边界和转轴响应。每片弦长 0.36，厚度 0.16，根部距轴 0.50，最外顶点距轴 1，默认安装角 30°。来流沿 +x。初始方位角 0.07 rad，按右手定则计正。叶片共用一根刚性转轴。这里没有轮毂、机舱、塔架和结构变形。
+
+沿用上节的构建目录。三条命令依次计算给定角速度、带初速的转矩反馈、从静止锁轴到 `t=0.10` 后起转。
+
+~~~bash
+case_dir="$AVWIS_SOURCE/cases/ibm"
+exe="$AVWIS_BUILD/avwis_ibm_flow"
+out=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-rotor.XXXXXXXX")
+cd "$out"
+python3 -B "$case_dir/make_rotor.py" rotor.ucd
+"$exe" "$case_dir/rotor.in"
+"$exe" "$case_dir/rotor.in" ibm.output=feedback.csv \
+  ibm.rotor_inertia=0.2 ibm.generator_damping=0.02
+"$exe" "$case_dir/rotor.in" ibm.output=start.csv ibm.steps=36 \
+  ibm.rotor_omega=0 ibm.rotor_inertia=0.2 ibm.generator_damping=0.02 \
+  ibm.rotor_hold_steps=10
+~~~
+
+| `ibm.` 参数 | 含义 |
+| --- | --- |
+| `moment_center`、`reference_area` | 轴心和扫掠面积 $\pi R^2$。半径取顶点至轴线的最大距离。输入面积的相对误差须在 $10^{-6}$ 内 |
+| `rotor_omega`、`rotor_angle` | 指定角速度即启用旋转，零值也有效。角速度用 rad/时间单位，初始转角用 rad，默认转角为零。不可同时平移或使用 `stationary_increment` |
+| `rotor_inertia` | 省略时保持给定转速。指定正转动惯量时，流体转矩反馈给转轴。密度取 1，惯量和阻尼须与流体单位一致 |
+| `generator_damping` | 需同时指定转动惯量。非负线性阻尼，默认零。仅模拟转轴上的阻力矩 |
+| `rotor_hold_steps` | 有惯量时先按初速运行的步数，默认 1，最小 1。设为 $m$ 时，首次在第 $m+1$ 步用第 $m$ 步的流体转矩改变转速。第 0 步投影载荷不反馈 |
+
+叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
+
+转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的旧转矩和按中点转速计算的阻尼耗功。前者与本行瞬时转矩相差一个时间层。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+
+短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
+
+~~~bash
+python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_study.py" \
+  --exe "$exe" --work "$out/study"
+~~~
+
+[风力机开发计划](../../../_Docs/风力机开发计划.md)列出起转对照、尚未通过的物理验收和下一步工作。
+
+## 圆柱输入和几何
 
 [生成器](make_cylinder.py)输出 130 个顶点、256 个三角形，横截面为外接半径 0.5 的正 64 边形。两个端盖在 `z = -2` 和 `z = 2.5`，计算域只截取中间 0.5 的跨度。端盖不参与这两个算例的载荷积分。
 
@@ -39,7 +80,7 @@ tail -n 1 oscillating_cylinder.csv
 | `projection_tolerance`、`projection_max_iterations` | `1.e-10`、`1000` | 复算流体单元最大绝对散度。超限退出，失败步不写入 CSV |
 | `plot_interval`、`plot_dir` | 上例命令行给出 `16`、`cycle` | 同时指定正整数间隔与新目录。省略两者时只写 CSV |
 
-换用自己的表面时，点和单元编号应各自唯一，单元类型为 `tri`。每个连通面片应为可定向流形。表面必须在网格上分辨出固体与近壁流体。与 x、y 外边界至少隔一个单元，还须给载荷的两层法向采样和三线性插值留足流体空间。跨越整个 z 周期的物体应在周期两侧匹配，端盖在运动期间须严格留在域外。短于周期的物体可穿越周期接缝。多个连通部分共用一次平移和一个合载荷。
+换用自己的表面时，点和单元编号应各自唯一，单元类型为 `tri`。每个连通面片应为可定向流形。表面必须在网格上分辨出固体与近壁流体。与 x、y 外边界至少隔一个单元，还须给载荷的两层法向采样和三线性插值留足流体空间。跨越整个 z 周期的物体应在周期两侧匹配，端盖在运动期间须严格留在域外。短于周期的物体可穿越周期接缝。多个连通部分共用一种刚体运动，输出合载荷。
 
 ## 可选的载荷与面通量更新
 
@@ -49,7 +90,7 @@ tail -n 1 oscillating_cylinder.csv
 
 [载荷加密与长时对照](../../../_Docs/verification/浸入边界载荷加密.md)列出复测命令及适用范围。实验选项尚未通过真实圆柱载荷的空间收敛检查。
 
-## 读输出
+## 圆柱输出
 
 - `step,time` 给出初始化及每个接受步。`position_*` 是当前力矩参考点，`velocity_*` 是物体速度。振荡初始位移为零，此时横向速度最大。
 - `fluid,forced,solid` 分别计数普通流体、近壁流体和固体，三者之和为 6144。`newly_covered,newly_revealed` 是相邻步的转换次数。`fallback_stencils` 汇总镜像点和露出恢复中未使用三点模板的次数。
@@ -57,7 +98,7 @@ tail -n 1 oscillating_cylinder.csv
 - `pressure_force_*`、`viscous_force_*` 和两组 `*_moment_*` 为流体施加给物体的力和力矩。`Cd,Cl` 用总力的 x、y 分量除以 `0.5 * inlet_velocity² * reference_area`。`wetted_area` 是实际参与积分的三角面面积。
 - `cycle/plt00000` 到 `cycle/plt00064` 是五个 AMReX 单层 Plotfile，依次包含 `u,v,w,p,ib_tag,div`。始终包括初态与末态。`ib_tag=3` 为固体，可在查看流体散度时屏蔽。绘图文件不含续算历史。
 
-## 完整回归
+## 圆柱完整回归
 
 启用 `BUILD_TESTING=ON`，按构建指南编译测试目标后运行短测。以下完整检查使用 Python 3 标准库和实际可执行程序，输出独立目录。短测只跑 3 步静止和 16 步振荡，完整检查跑 12 步和 64 步。
 
