@@ -2,6 +2,7 @@ import math
 import unittest
 
 from cylinder_audit import H, SPAN
+from face_budget import aperture
 from mask_threshold import first_transition
 from swept_cylinder import columns, metrics, solid_areas, swept_flux
 
@@ -22,6 +23,14 @@ class SweptTest(unittest.TestCase):
         rectangle = [(0., 0.), (H/2, 0.), (H/2, H), (0., H)]
         self.assertAlmostEqual(swept_flux(rectangle, H, -H/4, H/4), 3*H**2/8)
         self.assertAlmostEqual(swept_flux(rectangle, -H, -H/4, H/4), H**2/2)
+
+    def test_shared_face_aperture(self):
+        # Across x=0 the vertical chord runs exactly from -.5 to .5.
+        for dy in (.01, .03):
+            self.assertAlmostEqual(aperture(15, 12, 0, 1, dy), dy/H)
+            self.assertEqual(aperture(15, 12, 0, 1, dy), aperture(16, 12, 0, -1, dy))
+        self.assertEqual(aperture(16, 16, 1, 1, 0.), 0.)
+        self.assertEqual(aperture(16, 10, 1, 1, 0.), 1.)
 
     def test_threshold_and_resolution(self):
         threshold = first_transition()
