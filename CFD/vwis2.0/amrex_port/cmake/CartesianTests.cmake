@@ -44,6 +44,12 @@ if (NOT AMReX_MPI AND NOT AMReX_CUDA)
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
         --work ${CMAKE_CURRENT_BINARY_DIR}/p5_coupled_pressure_time)
     set_tests_properties(avwis_p5_coupled_pressure_time PROPERTIES TIMEOUT 360)
+    avwis_add_python_test(avwis_m2_continuum test_m2_continuum.py)
+    avwis_add_python_test(avwis_m2_spatial m2_spatial_audit.py
+        --exe $<TARGET_FILE:avwis_contracts>
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
+        --work ${CMAKE_CURRENT_BINARY_DIR}/m2_spatial)
+    set_tests_properties(avwis_m2_spatial PROPERTIES TIMEOUT 360 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     avwis_add_python_test(avwis_mapped_pressure_wave_audit mapped_pressure_wave_audit.py
         --exe $<TARGET_FILE:avwis>
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/mapped_pressure_wave.in

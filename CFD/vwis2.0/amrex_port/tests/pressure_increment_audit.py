@@ -17,11 +17,16 @@ def require(ok, why):
         raise RuntimeError(why)
 
 
-def run(args, name, dt, steps, instantaneous=False, startup_control=False):
+def run(args, name, dt, steps, instantaneous=False, startup_control=False, *,
+        dump_faces=False, replay=None):
     path = args.work / (name+'.json')
     command = ([args.mpi_exec, '-n', str(args.ranks)] if args.mpi_exec else []) + [
         str(args.exe), str(args.input), f'avwis.dt={dt:.17g}', f'avwis.run_steps={steps}',
         f'avwis.metadata_file={path}']
+    if dump_faces:
+        command.append('avwis.dump_initial_faces=1')
+    if replay is not None:
+        command.append(f'avwis.replay_initial_faces={replay}')
     if startup_control:
         command.append('avwis.pressure_increment_startup_control=1')
     if instantaneous:
@@ -45,6 +50,64 @@ def run(args, name, dt, steps, instantaneous=False, startup_control=False):
     return json.loads(path.read_text())
 
 
+def compare_pressures(incremental, instantaneous):
+    require(instantaneous['pressure_contract'] == 'instantaneous_pressure'
+            and instantaneous['dt'] == incremental['dt']
+            and instantaneous['n_cell'] == incremental['n_cell']
+            and instantaneous['ranks'] == incremental['ranks']
+            and instantaneous['steps'] == incremental['steps'] == 4, 'cross-contract configuration')
+    require(len(incremental['series']) == incremental['steps'] and
+            incremental['status'] == 'PASS', 'missing accepted pressure steps')
+    errors = []
+    for n, step in enumerate(incremental['series']):
+        p = np.asarray(instantaneous['fields'][f'step{n}_P'])
+        phi = np.asarray(instantaneous['fields'][f'step{n}_Phi'])
+        require(np.array_equal(p, phi), 'unchanged exact instantaneous P=Phi')
+        other = np.asarray(step['P'])
+        require(p.shape == other.shape == (int(np.prod(incremental['n_cell'])),),
+                'pressure field shape')
+        delta = p - other
+        require(np.isfinite(delta).all(), 'nonfinite cross-contract comparison')
+        errors.append(float(np.sqrt(np.mean(delta*delta))))
+    return errors
+
+
+def startup_defect(source, instantaneous):
+    """Predict the first pressure difference from the two initial net fluxes."""
+    from coupled_pressure_reference import divergence, laplacian, shape
+
+    require(tuple(source['n_cell']) == shape, 'M2 affine FFT grid')
+    raw = np.asarray(source['initial_net_flux']).reshape(shape, order='F')
+    faces = []
+    for d in range(3):
+        extent = list(shape)
+        extent[d] += 1
+        values = instantaneous['fields'][f'initial_Ucont_{d}']
+        face = np.asarray(values).reshape(extent, order='F')
+        require(np.array_equal(face.take(0, axis=d), face.take(-1, axis=d)),
+                'periodic startup face')
+        faces.append(face.take(range(shape[d]), axis=d))
+    source_difference = raw-divergence(faces)
+    spectrum = np.fft.fftn(source_difference)/(source['dt']*laplacian)
+    spectrum[0, 0, 0] = 0.
+    prediction = np.fft.ifftn(spectrum).real.ravel(order='F')
+    observed = np.asarray(source['series'][0]['P'])-instantaneous['fields']['step0_P']
+    residual = float(np.sqrt(np.mean((observed-prediction)**2)))
+    require(residual < 1.e-12, 'unexplained first pressure difference')
+    return dict(predicted_rms=float(np.sqrt(np.mean(prediction**2))), residual_rms=residual)
+
+
+def same_faces(args, source):
+    fixture = args.work/'initial_faces.txt'
+    keys = [f'initial_Ucont_{d}' for d in range(3)]
+    fixture.write_text(''.join(f'{value:.17g}\n' for key in keys for value in source[key]))
+    replay = run(args, 'instantaneous-replay', source['dt'], source['steps'], True, replay=fixture)
+    require(replay['replayed_faces'], 'missing face replay')
+    for key in keys+['initial_Ucat']:
+        require(replay['fields'][key] == source[key], f'replay changed {key}')
+    return compare_pressures(source, replay)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--exe', type=Path, required=True)
@@ -55,7 +118,8 @@ def main():
     args = parser.parse_args()
     args.exe = args.exe.resolve(); args.input = args.input.resolve(); args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
-    series = [run(args, f'dt{factor}', .0005/factor, 4*factor) for factor in (1, 2, 4)]
+    series = [run(args, f'dt{factor}', .0005/factor, 4*factor, dump_faces=(factor == 1))
+              for factor in (1, 2, 4)]
     final_p, final_phi = [], []
     for v in series:
         require(v['status'] == 'PASS' and v['schema'] == 'avwis-pressure-increment-v1', 'schema/status')
@@ -82,25 +146,36 @@ def main():
     require(1.5 <= p_ratio <= 2.5 and all(1.5 <= r <= 2.5 for r in phi_ratios),
             'fixed-T discrete P refinement and O(dt) last increment')
     old = run(args, 'instantaneous', .0005, 4, True)
-    require(old['pressure_contract'] == 'instantaneous_pressure', 'old opt-in pressure contract')
-    comparisons = []
-    for n in range(4):
-        p = np.asarray(old['fields'][f'step{n}_P'])
-        phi = np.asarray(old['fields'][f'step{n}_Phi'])
-        require(np.array_equal(p, phi), 'unchanged exact instantaneous P=Phi')
-        error = rms(p-np.asarray(series[0]['series'][n]['P']))
-        require(error <= 1e-10, 'incremental cumulative multiplier agrees with instantaneous multiplier')
-        comparisons.append(error)
-    report = {'status': 'PASS', 'final_time': .002,
+    require(not old['replayed_faces'], 'expected independent startup')
+    # The instantaneous fixture refines its startup flux a second time.
+    # Preserve the unequal-startup result, including any historical failure.
+    raw = compare_pressures(series[0], old)
+    defect = startup_defect(series[0], old)
+    controlled = run(args, 'budget', .0005, 4, startup_control=True)
+    startup = controlled['startup_projection']
+    require(startup['control'] and startup['accepted_rhs_linf'] <= 1.e-8
+            and startup['original_rhs_linf'] == series[0]['startup_projection']['original_rhs_linf'],
+            'independent startup budget')
+    comparisons = compare_pressures(controlled, old)
+    matched = same_faces(args, series[0])
+    limit = 1.e-10
+    # Only the first RHS contains the unequal projection defects divided
+    # by dt. Keep the original limit on every later unmodified comparison.
+    passed = max(comparisons+matched+raw[1:]) <= limit
+    report = {'status': 'PASS' if passed else 'FAIL', 'final_time': .002,
               'discrete_pressure_time_gate': 'PASS', 'pressure_difference_rms': p_differences,
               'pressure_refinement_ratio': p_ratio, 'final_P_rms': [rms(x) for x in final_p],
               'final_Phi_rms': phi_norms, 'Phi_refinement_ratios': phi_ratios,
-              'instantaneous_comparison_rms': comparisons,
+              'instantaneous_comparison_rms': raw, 'startup_prediction': defect,
+              'unequal_startup_gate': 'PASS' if max(raw) <= limit else 'BLOCKED',
+              'pressure_rms_limit': limit,
+              'budget_controlled_rms': comparisons, 'same_faces_rms': matched,
               'physical_pressure_convergence': 'NOT_TESTED',
               'historical_pressure_backend_gate': 'BLOCKED',
               'model': 'face multiplier; explicit Euler old-P predictor, alpha=1'}
     (args.work/'audit.json').write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report, indent=2))
+    require(passed, 'independent budget or identical face multiplier mismatch')
 
 
 if __name__ == '__main__':

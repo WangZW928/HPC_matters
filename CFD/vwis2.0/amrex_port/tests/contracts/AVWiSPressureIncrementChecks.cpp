@@ -121,6 +121,16 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
            <<",\"n_cell\":["<<domain.length(0)<<','<<domain.length(1)<<','<<domain.length(2)
            <<"],\"Ucat_layout\":\"component-major, x fastest\",\"initial_Ucat\":";
     dump(out,m_ucat,domain);
+    // Only the small cross-contract test needs canonical face snapshots.
+    // The velocity reconstruction alone cannot recover these fluxes.
+    bool dump_faces = false;
+    amrex::ParmParse(avwis_input_namespace()).query("dump_initial_faces",dump_faces);
+    if (dump_faces) {
+        for (int d=0; d<3; ++d) {
+            if (amrex::ParallelDescriptor::IOProcessor()) out<<",\"initial_Ucont_"<<d<<"\":";
+            dump(out,m_ucont[d],amrex::convert(domain,m_ucont[d].ixType()));
+        }
+    }
     if (shear) {
         amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> const faces{
             &m_ucont[0], &m_ucont[1], &m_ucont[2]};
