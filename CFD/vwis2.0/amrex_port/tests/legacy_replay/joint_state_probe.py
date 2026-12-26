@@ -75,7 +75,7 @@ PATCHES = {
 }
 
 
-def build(source, work, jobs):
+def build(source, work, jobs, patches=PATCHES):
     """Use the ordinary compatibility builder in a private source layout."""
     source = source.resolve()
     stage = work/"source/vwis2.0"
@@ -89,19 +89,19 @@ def build(source, work, jobs):
     diff, hashes = [], {}
     for item in source.iterdir():
         name = item.name
-        if name not in PATCHES:
+        if name not in patches:
             if item.is_file():
                 (stage/name).symlink_to(item)
             continue
         new = old = item.read_text()
         hashes[name] = digest(item)
-        for before, after in PATCHES[name]:
+        for before, after in patches[name]:
             check(new.count(before) == 1, "changed observer site "+name+" "+before)
             new = new.replace(before, after)
         (stage/name).write_text(new)
         diff.extend(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                          "original/"+name, "observed/"+name))
-    check(hashes.keys() == PATCHES.keys(), "native source not found")
+    check(hashes.keys() == patches.keys(), "native source not found")
     (work/"observer.patch").write_text("".join(diff))
     write_json(work/"observer.json", dict(original=hashes, observer=digest(Path(__file__)),
                                          compatibility=digest(here/"ReplayCompat.H")))
@@ -136,7 +136,7 @@ def run(exe, weak, directory, extra):
     verify(weak, directory, extra, save=True)
 
 
-def verify(weak, directory, extra, save=False):
+def verified_inputs_and_solves(weak, directory, extra):
     inputs = json.loads((weak/"inputs.json").read_text())["files"]
     for name, expected in inputs.items():
         if extra and name == "control.dat":
@@ -166,6 +166,11 @@ def verify(weak, directory, extra, save=False):
         check(step == ADVANCES and not bump_channel.verify_native_solver(row),
               "extension solve did not converge")
         report["extension"] = row
+    return report
+
+
+def verify(weak, directory, extra, save=False):
+    report = verified_inputs_and_solves(weak, directory, extra)
     hashes = {}
     for ti in range(ADVANCES):
         for field in ("u", "v", "p", "nv"):

@@ -81,9 +81,10 @@ void run()
     require(start != std::string::npos,"missing driver contract");
     std::istringstream text(expected.substr(start+1));
     std::string signature;
+    bool const replay = expected.find("regular-native-replay-v1")!=std::string::npos;
+    bool const moving = expected.find("regular-moving-wall-v1")!=std::string::npos;
     require(bool(text >> std::quoted(signature)) && signature.find("legacy-faces-v1 fsi ")!=std::string::npos
-            && expected.find("regular-native-replay-v1")!=std::string::npos,
-            "expected the native-replay FSI contract");
+            && replay != moving, "expected a unique regular translation mode");
 
     amrex::Box const domain({0,0,0},{47,31,3});
     amrex::Box const inlet({-1,0,0},{-1,31,3});
@@ -97,7 +98,7 @@ void run()
     AdvanceOptions options;
     options.legacy_regular = true;
     options.legacy_cn = true;
-    options.regular_translation = RegularTranslation::NativeReplay;
+    options.regular_translation = moving ? RegularTranslation::MovingWall : RegularTranslation::NativeReplay;
 
     std::ifstream input("joint.bin",std::ios::binary);
     double const step = number(input);
@@ -165,6 +166,17 @@ void run()
     report.close();
     require(!report.fail(),"readback report failed");
     require(force_error <= 1.e-10 && moment_error <= 1.e-10,"restored grid-face load mismatch");
+    if (moving) {
+        // Negative fixture. Write a valid file manifest and complete flow
+        // vectors but omit the prior displacement, speed, angle and omega.
+        std::ostringstream partial;
+        partial << std::setprecision(17) << "history-v2 " << int(step);
+        for (int i=0; i<28; ++i) {
+            if (i<8 || i>=16) partial << ' ' << history[i];
+        }
+        metadata.extra = partial.str();
+        detail::write_checkpoint("missing-prior",signature,metadata,grid,bodies,options,velocity,pressure,flux);
+    }
 }
 } // namespace
 

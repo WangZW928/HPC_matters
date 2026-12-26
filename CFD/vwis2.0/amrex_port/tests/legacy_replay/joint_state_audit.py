@@ -181,7 +181,7 @@ def read_loads(base, extra):
     return raw @ TO_NATIVE, areas[:, [2, 1, 0]], scaled @ TO_NATIVE, -(moment @ TO_NATIVE)
 
 
-def convert(weak, base, extra, tags, steps, work):
+def convert(weak, base, extra, tags, steps, work, *, controlled_wall=False):
     work.mkdir()
     raw, levels = read_states(base, steps)
     states = levels[:, 0].reshape(5, 3, 2).transpose(0, 2, 1) @ TO_NATIVE
@@ -209,7 +209,11 @@ def convert(weak, base, extra, tags, steps, work):
                 projected_area=areas[n].tolist(), structure_input=inputs[n].tolist(),
                 moment=about_body[n].tolist(), moment_at_reference=at_reference[n].tolist(),
                 load_source="five" if n == ADVANCES else "four", cn_seed=False)
-            item["native_previous_state_error"] = peak(levels[n, 2]-levels[n-1, 0])
+            # The original loop omits the structure history shift. In the
+            # controlled wall run the probe follows that shift, so S_realm1
+            # is the preceding accepted state and S_real is current.
+            previous_slot = 3 if controlled_wall else 2
+            item["native_previous_state_error"] = peak(levels[n, previous_slot]-levels[n-1, 0])
             out = work/f"fields-{n}.npz"
             np.savez(out, **data)
             with np.load(out, allow_pickle=False) as disk:
@@ -223,6 +227,10 @@ def convert(weak, base, extra, tags, steps, work):
                   state_layout="rows are displacement and velocity, columns are x, y, z",
                   field_layout="float64 z,y,x,component (vector fields) or z,y,x (scalar fields)",
                   limitation="Supplementary trajectory data only. No AMReX checkpoint or continuation test.")
+    if controlled_wall:
+        report["control"] = "wall"
+        check(all(r["native_previous_state_error"] == 0 for r in records[1:]),
+              "stale wall control history")
     write_json(work/"states.json", report)
     check(max(r["inlet_history_error"] for r in records[1:]) <= 2.e-13, "inlet history mismatch")
     print(report["status"], [(r["advance"], r.get("native_previous_state_error")) for r in records])

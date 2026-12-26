@@ -100,7 +100,7 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 
 `ibm.regular_translation=native_replay` 仅供[原版弱耦合对照](../../tests/legacy_replay/REGULAR_PROJECTION.md#translating-cylinder-with-a-fixed-mask)，要求 `ibm.str=1`。初始化以后只更新几何搜索，流体不再接收新的壁速。程序给出警告，CSV 中 `regular_native_replay=1`。两种模式均逐步更新结构历史，检查点不能互换。
 
-从 VWiS 的弱耦合圆柱接续计算时，先按[联合导入说明](../../tests/legacy_replay/JOINT_RESTART.md)核对原版文件并补采缺失的结构和载荷历史。已验证的范围限于上述单圆柱的 `native_replay` 弱耦合。普通 PETSc 输入和 `DATA_FSI` 表不能直接传给 `ibm.restart`。
+从 VWiS 的弱耦合圆柱接续计算时，先按[联合导入说明](../../tests/legacy_replay/JOINT_RESTART.md)核对原版文件并补采缺失的结构和载荷历史。原版观测组对应 `native_replay`。对[补上结构历史和壁速反馈的对照组](../../../_Docs/verification/受力圆柱原版时序.md#原生第-2-步导入)，可用 `moving_wall` 从第 2 步接续。两者均限单圆柱、固定标签和弱耦合。普通 PETSc 输入和 `DATA_FSI` 表不能直接传给 `ibm.restart`。
 
 ## 受力平移与重启
 

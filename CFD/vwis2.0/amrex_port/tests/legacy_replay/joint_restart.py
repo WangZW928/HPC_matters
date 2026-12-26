@@ -160,6 +160,8 @@ def checkpoint(writer, stage, source, record, signature, n):
             check(np.array_equal(field(chk, key), expected), "restored "+key+" differs")
         errors = np.loadtxt(scratch/"readback.dat")
         check(errors.shape == (2,) and peak(errors) <= 1.e-10, "invalid force reconstruction")
+        if record.get("control") == "wall":
+            (scratch/"missing-prior").rename(stage/f"missing-prior-{n}")
         chk.rename(stage/f"step-{n}")
         return dict(step=n, force_error=float(errors[0]), moment_error=float(errors[1]))
 
@@ -191,7 +193,7 @@ def compare_native(chk, source, record, row, target):
     return result
 
 
-def verify_update(record, rows, start):
+def verify_update(record, rows, start, *, replay=True):
     initial = record["records"][start]["accepted_history"]
     history = [initial["prior"], initial["current"]]
     force = initial["structure_input"][0]
@@ -201,7 +203,7 @@ def verify_update(record, rows, start):
         dx = (3*x-4*last[0][0]+old[0][0])/(2*DT)-v
         dv = (3*v-4*last[1][0]+old[1][0])/(2*DT)+.4*v+4*x-.01*force
         check(max(abs(dx), abs(dv)) < 2.e-11, "weak step did not use the imported histories")
-        check(row["fsi_iterations"] == row["regular_native_replay"] == 1 and
+        check(row["fsi_iterations"] == 1 and row["regular_native_replay"] == int(replay) and
               row["divergence"] <= 1.e-10 and row["momentum_residual"] <= 1.e-12 and
               row["newly_covered"] == row["newly_revealed"] == 0, "wrong mode or fluid convergence")
         force = 2*(row["pressure_force_x"]+row["viscous_force_x"])/row["fsi_area_x"]

@@ -230,3 +230,11 @@ RMS, centered pressure RMS and force errors were at most 7.17e-12,
 the two physical history levels on acceptance while this native run
 leaves them stale. The signed differences quantify this change with the frozen forced
 layer. Moving-wall feedback requires a separate test.
+
+## Restart with wall velocity feedback
+
+[The three translation controls](../../../_Docs/verification/受力圆柱原版时序.md) separate
+the original time loop from the history update and the wall refresh.
+Use `moving_fsi_reference.py --writer` with the observed `wall` control
+to resume at step 2 with wall feedback. The original files alone do
+not contain both required structure states.
