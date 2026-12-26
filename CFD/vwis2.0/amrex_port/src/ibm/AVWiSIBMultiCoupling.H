@@ -53,7 +53,8 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
                                         std::vector<CouplingOptions> const& options,
                                         std::vector<BodyMotion> const& prescribed, double dt,
                                         std::vector<StructureHistory>& history,
-                                        std::vector<BodyLoad>& load)
+                                        std::vector<BodyLoad>& load,
+                                        LoadScheme method = LoadScheme::Triangles)
 {
     if (flow.has_trial()) throw std::logic_error("FSI requires a committed fluid state");
     auto const count = flow.body_motions().size();
@@ -96,7 +97,7 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
                               structure_rotor(options[i],guess[i])};
             }
             result.flow = flow.trial_bodies(dt,motions);
-            result.loads = flow.trial_body_loads(centers,shear);
+            result.loads = flow.trial_body_loads(centers,shear,method);
             auto const areas = need_areas ? flow.trial_body_projected_areas() : std::vector<Vec>{};
             result.iterations = k+1;
             result.residual = 0;

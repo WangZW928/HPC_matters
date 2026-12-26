@@ -20,6 +20,7 @@ struct AdvanceImpl;
 struct Body {
     std::string id;
     SurfaceSearch const* surface = nullptr;
+    bool thin = false; // Enable VWiS four-segment supplemental forcing.
 };
 
 struct BodyMotion {
@@ -38,6 +39,9 @@ struct AdvanceOptions {
     // Experimental: carry flux only across faces that remain fluid on both sides.
     // Newly opened faces still use the current predictor trace.
     bool persistent_increment = false;
+    // Apply the VWiS wall profile after no-slip initialization.
+    bool wallfunction = false;
+    double roughness_size = 0; // Physical length, with zero for a smooth wall.
 };
 
 struct AdvanceReport {
@@ -48,11 +52,17 @@ struct AdvanceReport {
     amrex::Long newly_revealed = 0;
     amrex::Long newly_covered = 0;
     amrex::Long fallback_stencils = 0;
+    // Global over all bodies. A cut is a flux face between two fluid
+    // centers whose connecting segment crosses a thin solid.
+    amrex::Long thin_faces = 0;
+    amrex::Long thin_forced = 0; // Additional forced cells beyond solid neighbors.
 };
 
-// Single-level Cartesian incompressible flow with independent, closed,
-// non-contacting no-slip bodies. Each solid and its one-cell forcing
-// layer must be resolved and disjoint from every other body's layers.
+// Single-level Cartesian incompressible flow with independent,
+// non-contacting no-slip bodies. An open, planar sheet is accepted
+// only in thin mode, with a distinct fluid side at each grid center.
+// Resolve each body with solid centers or thin cut faces. Keep the
+// forcing layers disjoint and all fluid connected to the outlet.
 // The surface search must outlive this object. It is queried in reference
 // coordinates. Displacement is absolute and changes by at most one cell
 // spacing per axis per step. Maintain at least one cell spacing to the x/y
@@ -119,10 +129,14 @@ public:
 
     // Collective. Each moment center is specified in the reference frame.
     // Add only the corresponding translation, keeping rotor centers fixed.
+    // Both schemes return integrated forces and right-handed world moments.
+    // LegacyFaces uses grid stresses and ignores triangle shear sampling.
     std::vector<Loads> body_loads(std::vector<Vec> const& reference_centers,
-                                  ShearScheme scheme = ShearScheme::LinearFit) const;
+                                  ShearScheme scheme = ShearScheme::LinearFit,
+                                  LoadScheme loads = LoadScheme::Triangles) const;
     std::vector<Loads> trial_body_loads(std::vector<Vec> const& reference_centers,
-                                        ShearScheme scheme = ShearScheme::LinearFit) const;
+                                        ShearScheme scheme = ShearScheme::LinearFit,
+                                        LoadScheme loads = LoadScheme::Triangles) const;
 
     // Collective projected areas of the Cartesian forcing layer for
     // legacy translation coefficients. Computed only when requested.

@@ -23,8 +23,10 @@ target_link_libraries(avwis_ibm_flow PRIVATE avwis_ibm)
 avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
 
 if (BUILD_TESTING)
+    add_custom_target(avwis_ibm_checks DEPENDS avwis_ibm_flow)
     function(avwis_ibm_test target source)
         add_executable(${target} ${source})
+        add_dependencies(avwis_ibm_checks ${target})
         target_link_libraries(${target} PRIVATE avwis_ibm)
         avwis_enable_cuda(${target} DEVICE_LINK ${source})
         if (ARGC GREATER 2)
@@ -36,6 +38,7 @@ if (BUILD_TESTING)
 
     if (NOT AMReX_CUDA AND NOT AMReX_MPI)
         add_executable(avwis_ibm_threshold_probe tests/ibm/ThresholdProbe.cpp)
+        add_dependencies(avwis_ibm_checks avwis_ibm_threshold_probe)
         target_link_libraries(avwis_ibm_threshold_probe PRIVATE avwis_ibm)
         add_test(NAME avwis_ibm_pressure_split
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/threshold_probe.py"
@@ -47,11 +50,25 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
+    add_test(NAME avwis_ibm_wall_function
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/wall_function_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)
+    set_tests_properties(avwis_ibm_wall_function PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
+    add_test(NAME avwis_ibm_face_cli
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/face_cli_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_face_cli PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_multibody tests/ibm/MultiBodyTest.cpp)
     avwis_ibm_test(avwis_ibm_seam tests/ibm/SeamTest.cpp)
+    avwis_ibm_test(avwis_ibm_thin tests/ibm/ThinTest.cpp)
+    avwis_ibm_test(avwis_ibm_sheet tests/ibm/SheetTest.cpp)
+    add_test(NAME avwis_ibm_thin_flow
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/thin_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_thin_flow PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_multicoupling tests/ibm/MultiCouplingTest.cpp)
     add_test(NAME avwis_ibm_tandem
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/tandem_audit.py"
@@ -68,6 +85,7 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_fsi PROPERTIES TIMEOUT 600)
     add_executable(avwis_ibm_structure tests/ibm/StructureTest.cpp)
+    add_dependencies(avwis_ibm_checks avwis_ibm_structure)
     target_compile_features(avwis_ibm_structure PRIVATE cxx_std_17)
     target_include_directories(avwis_ibm_structure PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
     add_test(NAME avwis_ibm_structure COMMAND avwis_ibm_structure)

@@ -140,7 +140,7 @@ FaceValues face_values(Faces const& faces, amrex::MFIter const& mfi)
 // on the outlet sees a zero trace a half-cell away from the last center.
 void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
                    detail::WallTable const& walls, amrex::Periodicity const& period,
-                   Faces& base, Faces& conductance)
+                   Faces& base, Faces& conductance, amrex::iMultiFab const* cuts)
 {
     for (int d = 0; d < 3; ++d) {
         auto const& input = flux[d];
@@ -151,6 +151,7 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
         for (amrex::MFIter mfi(q,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const mask = tags.const_array(mfi);
             auto const wall = walls.view(mfi);
+            auto const blocked = detail::cut_view(cuts,mfi);
             auto const source = input.const_array(mfi);
             auto const face = q.array(mfi);
             auto const coefficient = weight.array(mfi);
@@ -164,7 +165,8 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
                     face(i,j,k) = d == 0 ? source(i,j,k) : 0;
                     coefficient(i,j,k) = d == 0 && high ? 2*grid.conductance[d] : 0;
                 } else {
-                    bool const solid = at(mask,left) == 3 || at(mask,right) == 3;
+                    bool const solid = at(mask,left) == 3 || at(mask,right) == 3
+                                    || detail::cut_face(blocked,right,d);
                     auto const& side = at(mask,left) == 3 ? left : right;
                     face(i,j,k) = solid ? grid.area[d]*wall.solid(side).at(i,j,k,d) : source(i,j,k);
                     coefficient(i,j,k) = solid ? 0 : grid.conductance[d];
@@ -272,7 +274,8 @@ double set_residual(MultiFab const& tags, Faces const& flux, Grid const& grid, M
 }
 
 void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid,
-                   detail::WallTable const& walls, ProjectionReport& report)
+                   detail::WallTable const& walls, ProjectionReport& report,
+                   amrex::iMultiFab const* cuts)
 {
     using namespace amrex;
     ReduceOps<ReduceOpSum,ReduceOpSum,ReduceOpMax> reduce;
@@ -282,6 +285,7 @@ void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid,
         for (MFIter mfi(flux[d],TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const mask = tags.const_array(mfi);
             auto const wall = walls.view(mfi);
+            auto const blocked = detail::cut_view(cuts,mfi);
             auto const q = flux[d].const_array(mfi);
             reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
                 Index const right{i,j,k};
@@ -293,7 +297,8 @@ void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid,
                 if (d != 2 && left[d] == grid.high[d]) {
                     return {0,d == 0 ? q(i,j,k) : 0,0};
                 }
-                bool const interface = (at(mask,left) == 3) != (at(mask,right) == 3);
+                bool const interface = ((at(mask,left) == 3) != (at(mask,right) == 3))
+                                    || detail::cut_face(blocked,right,d);
                 auto const& side = at(mask,left) == 3 ? left : right;
                 double const error = interface
                     ? std::abs(q(i,j,k)-grid.area[d]*wall.solid(side).at(i,j,k,d)) : 0;
@@ -326,7 +331,8 @@ ProjectionReport project(amrex::Geometry const& geometry, MultiFab const& tags,
 
 ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFab const& tags,
                                         Faces& flux, MultiFab& pressure, WallTable const& walls,
-                                        double dt, double tolerance, int max_iterations)
+                                        double dt, double tolerance, int max_iterations,
+                                        amrex::iMultiFab const* cuts)
 {
     auto const grid = validate(geometry,tags,flux,pressure,walls,dt,tolerance,max_iterations);
     auto const& cells = tags.boxArray();
@@ -334,7 +340,7 @@ ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFa
     auto const period = geometry.periodicity();
 
     Faces base, conductance, corrected;
-    prepare_faces(tags,flux,grid,walls,period,base,conductance);
+    prepare_faces(tags,flux,grid,walls,period,base,conductance,cuts);
     MultiFab p(cells,distribution,1,1);
     MultiFab residual(cells,distribution,1,0);
     p.setVal(0);
@@ -406,7 +412,7 @@ ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFa
         accepted = &corrected;
     }
 
-    report_fluxes(tags,*accepted,grid,walls,report);
+    report_fluxes(tags,*accepted,grid,walls,report,cuts);
     MultiFab::Copy(pressure,p,0,0,1,0);
     pressure.FillBoundary(period);
     for (int d = 0; d < 3; ++d) {

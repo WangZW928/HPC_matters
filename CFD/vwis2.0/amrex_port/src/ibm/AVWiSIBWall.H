@@ -75,6 +75,20 @@ struct WallView {
     }
 };
 
+// The d-th bit of a right cell identifies the face (right-e_d, right).
+// Both centers can be fluid even though the segment intersects a thin body.
+template<class Index>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool cut_face(amrex::Array4<int const> const& cuts, Index const& right, int d) noexcept
+{
+    return cuts && (cuts(right[0],right[1],right[2]) & (1 << d));
+}
+
+inline amrex::Array4<int const> cut_view(amrex::iMultiFab const* cuts, amrex::MFIter const& mfi)
+{
+    return cuts ? cuts->const_array(mfi) : amrex::Array4<int const>{};
+}
+
 struct WallTable {
     explicit WallTable(std::vector<WallField> const& fields,
                        amrex::iMultiFab const* owners = nullptr)
@@ -103,7 +117,7 @@ struct WallTable {
 ProjectionReport project_bodies(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                                 amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& pressure,
                                 WallTable const& walls, double dt, double tolerance,
-                                int max_iterations);
+                                int max_iterations, amrex::iMultiFab const* cuts = nullptr);
 
 } // namespace avwis::ibm::detail
 #endif

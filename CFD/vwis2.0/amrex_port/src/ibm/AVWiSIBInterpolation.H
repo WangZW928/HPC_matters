@@ -22,6 +22,19 @@ struct ImageStencil {
     amrex::GpuArray<amrex::Real,3> weights{};
     amrex::Real wall_ratio = 0;
     ImageMethod method = ImageMethod::wall_value;
+    amrex::Real sb = 0, sc = 0;
+
+    // Only a stencil with a donor can be sampled.
+    AMREX_GPU_HOST_DEVICE
+    amrex::Real sample(amrex::Array4<amrex::Real const> const& source,
+                       int component) const noexcept
+    {
+        amrex::Real value = 0;
+        for (int n = 0; n < 3; ++n) {
+            value += weights[n] * source(donors[n],component);
+        }
+        return value;
+    }
 
     AMREX_GPU_HOST_DEVICE
     amrex::Real velocity(amrex::Array4<amrex::Real const> const& source, int component,
@@ -30,11 +43,7 @@ struct ImageStencil {
         if (method == ImageMethod::wall_value) {
             return wall;
         }
-        amrex::Real sample = 0;
-        for (int n = 0; n < 3; ++n) {
-            sample += weights[n] * source(donors[n],component);
-        }
-        return wall + wall_ratio * (sample - wall);
+        return wall + wall_ratio * (sample(source,component) - wall);
     }
 };
 

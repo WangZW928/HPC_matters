@@ -144,6 +144,27 @@ Stencil locate_stencil(amrex::Geometry const& geometry, Vec const& q, amrex::Int
     return stencil;
 }
 
+// A sample's normal offset controls interpolation on a nonperiodic
+// grid. Also check the nearest periodic image of every nonzero donor.
+void check_sheet_side(amrex::Geometry const& grid, Stencil const& stencil,
+                      Vec const& point, Vec const& outward)
+{
+    for (int n = 0; n < 8; ++n) {
+        Vec offset;
+        double weight = 1;
+        for (int d = 0; d < 3; ++d) {
+            int const high = (n>>d)&1;
+            int const index = stencil.lower[d]+high-grid.Domain().smallEnd(d);
+            offset[d] = grid.ProbLo(d)+(index+0.5)*grid.CellSize(d)-point[d];
+            weight *= high ? stencil.fraction[d] : 1-stencil.fraction[d];
+        }
+        offset[2] = std::remainder(offset[2],grid.ProbLength(2));
+        if (weight && dot(offset,outward) <= 0) {
+            throw std::runtime_error("IBM load sample crosses a periodic sheet image");
+        }
+    }
+}
+
 std::vector<Vec> clip_z(std::vector<Vec> const& polygon, double plane, bool keep_above)
 {
     std::vector<Vec> result;
@@ -172,15 +193,18 @@ void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& searc
                      Vec const& displacement, Vec const& wall_velocity,
                      Vec const& moment_center, amrex::MultiFab const& tags,
                      amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                     double viscosity)
+                     double viscosity, bool two_sided)
 {
     if (geometry.Coord() != 0 || !geometry.Domain().ok() || !geometry.isPeriodic(2)
         || geometry.isPeriodic(0) || geometry.isPeriodic(1)) {
         throw std::invalid_argument("IBM loads require Cartesian geometry periodic only in Z");
     }
-    if (!search.closed() || !finite(displacement) || !finite(wall_velocity)
+    if (!(two_sided ? search.planar_sheet() : search.closed())) {
+        throw std::invalid_argument("Invalid surface for single-sided or two-sided IBM loads");
+    }
+    if (!finite(displacement) || !finite(wall_velocity)
         || !finite(moment_center) || !std::isfinite(viscosity) || viscosity < 0) {
-        throw std::invalid_argument("IBM loads require a closed surface and valid wall state");
+        throw std::invalid_argument("IBM loads require a valid wall state");
     }
     if (tags.nComp() != 1 || pressure.nComp() != 1 || velocity.nComp() != 3
         || !tags.ixType().cellCentered() || tags.boxArray() != velocity.boxArray()
@@ -199,7 +223,7 @@ void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& searc
 SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                         Vec const& displacement, Vec const& moment_center,
                         amrex::MultiFab const& tags, ShearScheme shear_scheme,
-                        Vec const& wall_velocity, Rotor const& rotor)
+                        Vec const& wall_velocity, Rotor const& rotor, bool two_sided)
 {
     detail::Pose const pose(displacement,rotor);
     std::vector<Vec> points = surface.points;
@@ -286,13 +310,18 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                                    + triangle[(vertex + 2) % 3][axis]) / 6;
                 }
                 auto const arm = subtract(point, moment_center);
-                for (int sample = 0; sample < 2; ++sample) {
-                    Vec location;
+                // Each side has its own pressure trace and tangential
+                // derivative. Reversing the sheet winding swaps these pairs.
+                for (int request = 0; request < (two_sided ? 4 : 2); ++request) {
+                    int const sample = request%2;
+                    Vec location, outward;
                     for (int axis = 0; axis < 3; ++axis) {
-                        location[axis] = point[axis] + distance[sample] * normal[axis];
+                        outward[axis] = request < 2 ? normal[axis] : -normal[axis];
+                        location[axis] = point[axis] + distance[sample]*outward[axis];
                     }
                     amrex::IntVect owner;
                     auto const stencil = locate_stencil(geometry, location, owner);
+                    if (two_sided) check_sheet_side(geometry,stencil,point,outward);
                     boxes.intersections(amrex::Box(owner, owner), owners);
                     if (owners.size() != 1) {
                         throw std::runtime_error("IBM load sample requires one valid owning box");
@@ -313,7 +342,7 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                             rigid[a] -= rotor.omega * (location[b]-rotor.center[b]);
                             rigid[b] += rotor.omega * (location[a]-rotor.center[a]);
                         }
-                        requests.contributions.push_back({normal, arm, rigid, sample == 0 ? sample_area : 0,
+                        requests.contributions.push_back({outward, arm, rigid, sample == 0 ? sample_area : 0,
                                                           sample_area * pressure_weight[sample],
                                                           derivative_weight});
                     }
@@ -356,7 +385,7 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor)
+                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided)
 {
     SamplePlan plan;
     std::string error;
@@ -366,12 +395,12 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
             throw std::invalid_argument("IBM rotor loads require zero translation");
         }
         validate_inputs(geometry, search, displacement, wall_velocity, moment_center,
-                        tags, velocity, pressure, viscosity);
+                        tags, velocity, pressure, viscosity,two_sided);
         if (shear_scheme != ShearScheme::LinearFit && shear_scheme != ShearScheme::Quadratic) {
             throw std::invalid_argument("Unknown IBM shear reconstruction");
         }
         plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags,
-                            shear_scheme, wall_velocity, rotor);
+                            shear_scheme, wall_velocity, rotor,two_sided);
     } catch (std::exception const& failure) {
         error = failure.what();
     }

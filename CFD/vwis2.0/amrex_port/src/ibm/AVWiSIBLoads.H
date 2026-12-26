@@ -10,6 +10,7 @@ class MultiFab;
 
 namespace avwis::ibm {
 
+enum class LoadScheme { Triangles, LegacyFaces };
 enum class ShearScheme { LinearFit, Quadratic };
 
 struct Loads {
@@ -21,7 +22,9 @@ struct Loads {
 };
 
 /**
- * Integrate pressure and wall-normal shear on the moving closed surface.
+ * Integrate pressure and wall-normal shear on a moving closed surface.
+ * With two_sided=true, require a single-plane open sheet. Integrate
+ * both faces with opposite normals and return the sum of their areas.
  * Remove rigid rotation at each sample so co-rotation has zero shear.
  * The moment center and surface quadrature remain in world coordinates.
  * A body whose Z extent is at least one period spans the Z slab and is clipped
@@ -41,7 +44,7 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
                       double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit,
-                      Rotor const& rotor = {});
+                      Rotor const& rotor = {}, bool two_sided = false);
 
 } // namespace avwis::ibm
 

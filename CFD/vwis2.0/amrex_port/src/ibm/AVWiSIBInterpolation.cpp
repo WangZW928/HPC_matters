@@ -81,7 +81,7 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                 if (all_fluid) {
                     nearest_intercept = distance;
                     result = {donors,weights,static_cast<amrex::Real>(sb/(sb + distance)),
-                              ImageMethod::triangle};
+                              ImageMethod::triangle,sb,sb+distance};
                     break;
                 }
             }
@@ -115,7 +115,7 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                     best_outward = outward;
                     result = {{donor,donor,donor},{1,0,0},
                               static_cast<amrex::Real>(sb/(sb + outward)),
-                              ImageMethod::nearest_fluid};
+                              ImageMethod::nearest_fluid,sb,sb+outward};
                 }
             }
         }

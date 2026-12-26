@@ -3,7 +3,9 @@
 #include "AVWiSIBCheckpoint.H"
 #include "AVWiSIBInterpolation.H"
 #include "AVWiSIBLegacyForce.H"
+#include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBWall.H"
+#include "AVWiSIBWallFunction.H"
 
 #include <AMReX_Arena.H>
 #include <AMReX_BaseFab.H>
@@ -11,6 +13,7 @@
 #include <AMReX_GpuAtomic.H>
 #include <AMReX_GpuContainers.H>
 #include <AMReX_GpuLaunch.H>
+#include <AMReX_GpuMemory.H>
 #include <AMReX_ParallelDescriptor.H>
 
 #include <algorithm>
@@ -39,6 +42,8 @@ using FaceViews = amrex::GpuArray<amrex::Array4<Real const>,3>;
 constexpr int no_owner = -1;
 constexpr int unavailable_cell = -2;
 
+struct CenterOnSheet {};
+
 struct Bounds {
     Vec lower, upper;
 };
@@ -55,6 +60,12 @@ struct Interpolation {
     ImageStencil stencil;
     Real arm_a, arm_b;
     int body;
+    Vector normal;
+};
+
+struct WallLaw {
+    Real nu, roughness;
+    int* invalid;
 };
 
 struct TilePlan {
@@ -79,9 +90,97 @@ struct GeometryPlan {
 
     MultiFab tags;
     std::unique_ptr<amrex::iMultiFab> owner;
+    std::unique_ptr<amrex::iMultiFab> cuts; // Three low-face bits, only for thin searches.
     std::vector<TilePlan> tiles;
     AdvanceReport counts;
 };
+
+// Cutting a fluid-fluid link can enclose a pressure component. Label
+// connected components once per local box and propagate outlet reachability
+// across box faces. Communication rounds then scale with boxes, not cells.
+// This validation runs only when a changed geometry contains cut faces.
+void require_outlet(amrex::Geometry const& grid, GeometryPlan const& plan)
+{
+    struct Link { IntVect cell, neighbor; int component; };
+    auto const& domain = grid.Domain();
+    amrex::Gpu::synchronize();
+    amrex::Gpu::LaunchSafeGuard host(false);
+    amrex::iMultiFab markers(plan.tags.boxArray(),plan.tags.DistributionMap(),1,1,
+                             amrex::MFInfo().SetArena(amrex::The_Pinned_Arena()));
+    std::vector<std::vector<Link>> links(markers.local_size());
+    std::vector<int> reached{1}; // Component zero is reserved for solid cells.
+    std::vector<IntVect> queue;
+    amrex::BaseFab<int> local_cuts;
+    for (amrex::MFIter mfi(markers); mfi.isValid(); ++mfi) {
+        auto const valid = mfi.validbox();
+        auto const label = markers.array(mfi);
+        auto& boundary = links[mfi.LocalIndex()];
+        auto const& tags = plan.tiles[mfi.LocalIndex()].host_tags;
+        auto const mask = tags.isAllocated() ? tags.const_array() : amrex::Array4<int const>{};
+        amrex::Array4<int const> cut;
+        if (mask) {
+            local_cuts.resize(mfi.fabbox(),1,amrex::The_Pinned_Arena());
+            amrex::Gpu::dtoh_memcpy(local_cuts.dataPtr(),(*plan.cuts)[mfi].dataPtr(),
+                                    std::size_t(mfi.fabbox().numPts())*sizeof(int));
+            cut = local_cuts.const_array();
+        }
+        for (amrex::BoxIterator bit(valid); bit.ok(); ++bit) {
+            label(bit()) = mask && mask(bit()) == solid_cell ? 0 : -1;
+        }
+        for (amrex::BoxIterator bit(valid); bit.ok(); ++bit) {
+            if (label(bit()) != -1) continue;
+            int const component = int(reached.size());
+            reached.push_back(0);
+            queue.clear();
+            queue.push_back(bit());
+            label(bit()) = component;
+            for (std::size_t n = 0; n < queue.size(); ++n) {
+                auto const p = queue[n];
+                if (p[0] == domain.bigEnd(0)) reached[component] = 1;
+                for (int d = 0; d < 3; ++d) {
+                    for (int side : {-1,1}) {
+                        auto other = p;
+                        other[d] += side;
+                        if (d != 2 && !domain.contains(other)) continue;
+                        if (detail::cut_face(cut,side < 0 ? p : other,d)) continue;
+                        if (!valid.contains(other)) {
+                            boundary.push_back({p,other,component});
+                        } else if (label(other) == -1) {
+                            label(other) = component;
+                            queue.push_back(other);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while (true) {
+        for (amrex::MFIter mfi(markers); mfi.isValid(); ++mfi) {
+            auto const flag = markers.array(mfi);
+            for (auto const& edge : links[mfi.LocalIndex()]) {
+                flag(edge.cell) = reached[edge.component];
+            }
+        }
+        markers.FillBoundary(grid.periodicity(),true);
+        int progress[2]{};
+        for (amrex::MFIter mfi(markers); mfi.isValid(); ++mfi) {
+            auto const flag = markers.const_array(mfi);
+            for (auto const& edge : links[mfi.LocalIndex()]) {
+                if (!reached[edge.component] && flag(edge.neighbor) == 1) {
+                    reached[edge.component] = 1;
+                    progress[0] = 1;
+                }
+            }
+        }
+        progress[1] = std::find(reached.begin(),reached.end(),0) != reached.end();
+        amrex::ParallelDescriptor::ReduceIntMax(progress,2);
+        if (!progress[1]) return;
+        if (!progress[0]) {
+            throw std::invalid_argument("Thin IBM geometry isolates a fluid region from the pressure outlet");
+        }
+    }
+}
 
 struct Trial {
     // Null if the trial uses the accepted pose and its immutable stencils.
@@ -136,7 +235,8 @@ int neighboring_body(IntVect const& p, amrex::Array4<int const> const& solid)
 }
 
 void apply_interpolation(MultiFab& destination, MultiFab const& source,
-                         amrex::MFIter const& mfi, Recovery const& stencils, detail::WallView walls)
+                         amrex::MFIter const& mfi, Recovery const& stencils, detail::WallView walls,
+                         WallLaw law)
 {
     if (stencils.empty()) {
         return;
@@ -147,6 +247,21 @@ void apply_interpolation(MultiFab& destination, MultiFab const& source,
     amrex::ParallelFor(amrex::Long(stencils.size()),[=] AMREX_GPU_DEVICE(amrex::Long s) noexcept {
         auto const& entry = entries[s];
         auto const& wall = walls.by_id(entry.body);
+        if (law.invalid && entry.stencil.method != ImageMethod::wall_value) {
+            Vector ua, uc;
+            for (int n = 0; n < 3; ++n) {
+                ua[n] = wall.trace(n,entry.arm_a,entry.arm_b);
+                uc[n] = entry.stencil.sample(input,n);
+            }
+            auto const profile = wall_function_s(law.nu,law.roughness,entry.stencil.sc,
+                                                 entry.stencil.sb,ua,uc,entry.normal);
+            if (!profile.valid) {
+                amrex::Gpu::Atomic::Exch(law.invalid,1);
+                return;
+            }
+            for (int n = 0; n < 3; ++n) output(entry.cell,n) = profile.velocity[n];
+            return;
+        }
         for (int n = 0; n < 3; ++n) {
             output(entry.cell,n) = entry.stencil.velocity(input,n,wall.trace(n,entry.arm_a,entry.arm_b));
         }
@@ -233,6 +348,10 @@ struct detail::AdvanceImpl {
     bool active_box(amrex::Box const& box, Placement const& body) const;
     void classify_tile(TilePlan& tile, amrex::Box const& valid,
                        std::vector<Placement const*> const& active) const;
+    bool crosses_link(IntVect const& p, IntVect const& q, Placement const& body) const;
+    amrex::Long mark_thin(TilePlan& tile, amrex::Box const& valid,
+                          std::vector<Placement const*> const& active,
+                          amrex::Array4<int> const& cuts) const;
     Interpolation image(IntVect const& cell, Placement const& body,
                         amrex::Array4<int const> const& donors) const;
     std::unique_ptr<GeometryPlan> make_geometry(Motions const& motions,
@@ -240,7 +359,7 @@ struct detail::AdvanceImpl {
                                                std::vector<Recovery>& recovery,
                                                amrex::Long& recovery_fallbacks) const;
     void prepare_velocity(GeometryPlan const& geometry_plan, std::vector<Recovery> const& recovery,
-                          WallTable const& walls);
+                          WallTable const& walls, WallLaw law);
     void predict_momentum(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls);
@@ -252,9 +371,9 @@ struct detail::AdvanceImpl {
     Trial prepare_trial(Motions const& motions, std::vector<Recovery>& recovery,
                         amrex::Long& recovery_fallbacks) const;
     AdvanceReport step(bool initialize, double dt, Motions motions);
-    std::vector<Loads> loads(Motions const& motions, MultiFab const& tags,
+    std::vector<Loads> loads(Motions const& motions, GeometryPlan const& geometry_plan,
                              State const& state, std::vector<Vec> const& reference_centers,
-                             ShearScheme scheme) const;
+                             ShearScheme scheme, LoadScheme method) const;
 
     amrex::Geometry geometry;
     std::vector<Body> bodies;
@@ -295,13 +414,23 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.stationary_increment && options.persistent_increment) {
         throw std::invalid_argument("IBM increment modes are mutually exclusive");
     }
-    if (bodies.empty() || bodies.size() > (std::numeric_limits<int>::max()-8)/3) {
+    if (!std::isfinite(options.roughness_size) || options.roughness_size < 0 ||
+        (!options.wallfunction && options.roughness_size != 0)) {
+        throw std::invalid_argument("IBM roughness_size must be finite, nonnegative and zero without wallfunction");
+    }
+    if (options.wallfunction && options.viscosity <= 0) {
+        throw std::invalid_argument("IBM wallfunction requires positive viscosity");
+    }
+    if (bodies.empty() || bodies.size() > (std::numeric_limits<int>::max()-10)/3) {
         throw std::invalid_argument("Invalid IBM body count");
     }
     std::set<std::string> ids;
     for (auto const& body : bodies) {
-        if (body.id.empty() || !ids.insert(body.id).second || !body.surface || !body.surface->closed()) {
-            throw std::invalid_argument("IBM bodies need unique nonempty IDs and closed surfaces");
+        if (body.id.empty() || !ids.insert(body.id).second || !body.surface) {
+            throw std::invalid_argument("IBM bodies need unique nonempty IDs and valid surfaces");
+        }
+        if (!body.surface->closed() && !(body.thin && body.surface->planar_sheet())) {
+            throw std::invalid_argument("An open IBM body requires thin mode and a planar surface");
         }
         auto& box = bounds.emplace_back();
         box.lower.fill(std::numeric_limits<double>::infinity());
@@ -397,7 +526,18 @@ void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
                 in_bounds = in_bounds && point[d] >= body->bounds.lower[d]
                                       && point[d] <= body->bounds.upper[d];
             }
-            if (!in_bounds || !bodies[body->id].surface->inside(point)) continue;
+            if (!in_bounds) continue;
+            auto const& surface = *bodies[body->id].surface;
+            if (surface.planar_sheet()) {
+                // Endpoints do not define a unique fluid side. A center on
+                // the actual panel cannot supply either pressure trace.
+                double const h = *std::max_element(spacing.begin(),spacing.end());
+                if (surface.nearest(point).distance <= 64*std::numeric_limits<double>::epsilon()*h) {
+                    throw CenterOnSheet{};
+                }
+                continue;
+            }
+            if (!surface.inside(point)) continue;
             if (owner(p) >= 0) throw std::invalid_argument("Overlapping IBM solids");
             owner(p) = body->id;
         }
@@ -420,6 +560,82 @@ void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
     }
 }
 
+// Segments have nonnegative offsets of at most one in each direction.
+// Never connect wrapped endpoints by a long chord through the domain.
+bool detail::AdvanceImpl::crosses_link(IntVect const& p, IntVect const& q, Placement const& body) const
+{
+    auto const& surface = *bodies[body.id].surface;
+    auto a = reference_point(p,body);
+    auto b = reference_point(q,body);
+    if (q[2] == p[2]) return surface.crosses(a,b);
+    if (body.pose.rotating && body.pose.axis != 2) {
+        // A transverse swept disk leaves at least one cell at the seam.
+        int const nz = geometry.Domain().length(2);
+        if ((q[2]-geometry.Domain().smallEnd(2))%nz == 0) return false;
+        return surface.crosses(a,b);
+    }
+    if (b[2] > a[2]) return surface.crosses(a,b);
+
+    double const period = geometry.ProbLength(2);
+    if (body.bounds.upper[2]-body.bounds.lower[2] < period) {
+        // The cut between two nearest images can be anywhere in the slab.
+        auto start = a, end = b;
+        start[2] -= period;
+        end[2] += period;
+        return surface.crosses(a,end) || surface.crosses(start,b);
+    }
+    // A spanning extrusion may have its caps just outside the slab.
+    // Split at the physical periodic plane so neither cap is sampled.
+    Vec hi = {0.5*(a[0]+b[0]),0.5*(a[1]+b[1]),geometry.ProbHi(2)-body.pose.shift[2]};
+    Vec lo = {hi[0],hi[1],geometry.ProbLo(2)-body.pose.shift[2]};
+    return surface.crosses(a,hi) || surface.crosses(lo,b);
+}
+
+amrex::Long detail::AdvanceImpl::mark_thin(TilePlan& tile, amrex::Box const& valid,
+                                           std::vector<Placement const*> const& active,
+                                           amrex::Array4<int> const& cuts) const
+{
+    auto const tag = tile.host_tags.array();
+    auto const& region = tile.host_tags.box();
+    auto anchors = region;
+    for (int d = 0; d < 3; ++d) anchors.growLo(d,1);
+    amrex::Long added = 0;
+    for (auto const* body : active) {
+        if (!bodies[body->id].thin) continue;
+        for (amrex::BoxIterator bit(anchors); bit.ok(); ++bit) {
+            auto const p = bit();
+            // A corner already in the solid forces all seven neighbors.
+            // Only fluid-fluid crossings require new flux constraints.
+            bool hit = false;
+            for (int d = 0; d < 4; ++d) {
+                if (d == 3 && hit) break;
+                auto const q = p+(d < 3 ? IntVect::TheDimensionVector(d) : IntVect(1));
+                if (!crosses_link(p,q,*body)) continue;
+                hit = true;
+                if (d < 3 && valid.contains(q) &&
+                    tag(p) != solid_cell && tag(q) != solid_cell) {
+                    cuts(q) |= (1 << d);
+                }
+            }
+            if (!hit) continue;
+            // PointCellThin supplements all eight corners of a dual cell.
+            for (int n = 0; n < 8; ++n) {
+                auto const q = p+IntVect(n&1,(n>>1)&1,(n>>2)&1);
+                if (!region.contains(q) || tag(q) == unavailable_cell) continue;
+                if (tag(q,1) >= 0 && tag(q,1) != body->id) {
+                    throw std::invalid_argument("Shared IBM thin forcing layer");
+                }
+                if (tag(q) == regular_cell) {
+                    tag(q) = forced_cell;
+                    tag(q,1) = body->id;
+                    if (valid.contains(q)) ++added;
+                }
+            }
+        }
+    }
+    return added;
+}
+
 Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& body,
                                          amrex::Array4<int const> const& donors) const
 {
@@ -427,12 +643,38 @@ Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& b
     const auto point = reference_point(cell,body);
     const auto wall = bodies[body.id].surface->nearest(point);
     const Vec offset{point[0] - wall.point[0],point[1] - wall.point[1],point[2] - wall.point[2]};
-    if (!pose.rotating) {
-        return {cell,make_image_stencil(cell,spacing,offset,wall.normal,donors),0,0,body.id};
-    }
+    auto const normal = pose.rotating ? pose.vector(wall.normal) : wall.normal;
+    auto const arm = pose.rotating ? pose.vector(offset) : offset;
+    auto const stencil = [&] {
+        if (!bodies[body.id].surface->planar_sheet()) {
+            return make_image_stencil(cell,spacing,arm,normal,donors);
+        }
+        // Keep image donors in the open half-space of the forced cell.
+        // At a panel edge the closest-point ray need not be normal.
+        constexpr int width = 2*image_radius+1;
+        std::array<int,width*width*width> scratch;
+        auto const lo = cell-IntVect(image_radius);
+        auto const hi = cell+IntVect(image_radius);
+        amrex::Array4<int> same_side(scratch.data(),amrex::Dim3{lo[0],lo[1],lo[2]},
+                                      amrex::Dim3{hi[0]+1,hi[1]+1,hi[2]+1},1);
+        double const side = arm[0]*normal[0]+arm[1]*normal[1]+arm[2]*normal[2];
+        auto const neighborhood = amrex::Box(lo,hi);
+        for (amrex::BoxIterator bit(neighborhood); bit.ok(); ++bit) {
+            auto const p = bit();
+            double distance = side;
+            for (int d = 0; d < 3; ++d) distance += (p[d]-cell[d])*spacing[d]*normal[d];
+            same_side(p) = side*distance > 0 ? donors(p) : unavailable_cell;
+        }
+        return make_image_stencil(cell,spacing,arm,normal,same_side);
+    }();
+    bool const reverse = bodies[body.id].surface->planar_sheet() &&
+                         arm[0]*normal[0]+arm[1]*normal[1]+arm[2]*normal[2] < 0;
+    Vector const world_normal{reverse ? -normal[0] : normal[0],reverse ? -normal[1] : normal[1],
+                              reverse ? -normal[2] : normal[2]};
+    if (!pose.rotating) return {cell,stencil,0,0,body.id,world_normal};
     auto const hit = pose.world(wall.point);
-    return {cell,make_image_stencil(cell,spacing,pose.vector(offset),pose.vector(wall.normal),donors),
-            Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b]),body.id};
+    return {cell,stencil,
+            Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b]),body.id,world_normal};
 }
 
 std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
@@ -448,9 +690,15 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     auto next = std::make_unique<GeometryPlan>(candidate.velocity.boxArray(),
                                                candidate.velocity.DistributionMap(),bodies.size() > 1);
     next->tags.setVal(0);
+    if (std::any_of(bodies.begin(),bodies.end(),[](Body const& b) { return b.thin; })) {
+        next->cuts = std::make_unique<amrex::iMultiFab>(next->tags.boxArray(),
+                                                       next->tags.DistributionMap(),1,1);
+        next->cuts->setVal(0);
+    }
     recovery.resize(next->tiles.size());
-    // Aggregate counts, failure flag, and two counts (solid, forced) per body.
-    std::vector<amrex::Long> totals(8+2*bodies.size());
+    // Aggregate counts, failure flag, added forcing cells, then three
+    // counts per body (solid cells, forced cells, thin faces).
+    std::vector<amrex::Long> totals(10+3*bodies.size());
     std::vector<Placement const*> active;
     for (amrex::MFIter mfi(next->tags); mfi.isValid(); ++mfi) {
         const int local = mfi.LocalIndex();
@@ -467,8 +715,20 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             continue;
         }
 
+        amrex::BaseFab<int> cuts;
         try {
             classify_tile(tile,valid,active);
+            if (next->cuts) {
+                cuts.resize(mfi.fabbox(),1,amrex::The_Pinned_Arena());
+                auto const mask = cuts.array();
+                for (amrex::BoxIterator bit(mfi.fabbox()); bit.ok(); ++bit) mask(bit()) = 0;
+                totals[8] += mark_thin(tile,valid,active,mask);
+                amrex::Gpu::htod_memcpy((*next->cuts)[mfi].dataPtr(),cuts.dataPtr(),
+                                        std::size_t(cuts.size())*sizeof(int));
+            }
+        } catch (CenterOnSheet const&) {
+            ++totals.back();
+            continue;
         } catch (std::invalid_argument const&) {
             // This box may be the only rank that sees the conflict. All ranks
             // must finish the same reduction before proceeding to the solve.
@@ -501,7 +761,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             const auto p = bit();
             if (tags(p) == solid_cell) {
                 ++totals[2];
-                ++totals[8+2*tags(p,1)];
+                ++totals[9+3*tags(p,1)];
                 if (plan && (!had_tags || old_tags(p) != solid_cell)) {
                     ++totals[4];
                 }
@@ -512,7 +772,13 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             }
             if (tags(p) == forced_cell) {
                 ++totals[1];
-                ++totals[9+2*tags(p,1)];
+                ++totals[10+3*tags(p,1)];
+                if (next->cuts) {
+                    int const mask = cuts.const_array()(p);
+                    for (int d = 0; d < 3; ++d) {
+                        totals[11+3*tags(p,1)] += (mask >> d)&1;
+                    }
+                }
                 forced.push_back(image(p,placements[tags(p,1)],tags));
                 totals[5] += forced.back().stencil.method != ImageMethod::triangle;
             } else {
@@ -545,17 +811,28 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         }
     }
     amrex::ParallelDescriptor::ReduceLongSum(totals.data(),int(totals.size()));
+    if (totals.back()) {
+        throw std::invalid_argument("Open thin IBM surface coincides with a cell center");
+    }
     if (totals[7]) {
         throw std::invalid_argument("IBM bodies overlap or have insufficient clearance for separate forcing layers");
     }
     for (std::size_t id = 0; id < bodies.size(); ++id) {
-        if (!totals[8+2*id] || !totals[9+2*id]) {
+        next->counts.thin_faces += totals[11+3*id];
+        if ((!totals[9+3*id] && !totals[11+3*id]) || !totals[10+3*id]) {
+            if (bodies[id].thin) {
+                throw std::invalid_argument("Unresolved thin IBM body " + bodies[id].id +
+                                            " requires a solid center or a transverse grid-face crossing");
+            }
             throw std::invalid_argument("IBM body " + bodies[id].id +
                                         " has no resolved solid or forcing layer at this grid spacing");
         }
     }
     next->tags.FillBoundary(geometry.periodicity(),false);
     if (next->owner) next->owner->FillBoundary(geometry.periodicity(),false);
+    if (next->cuts) next->cuts->FillBoundary(geometry.periodicity(),false);
+    if (next->counts.thin_faces) require_outlet(geometry,*next);
+    next->counts.thin_forced = totals[8];
     next->counts.fluid = totals[0];
     next->counts.forced = totals[1];
     next->counts.solid = totals[2];
@@ -567,7 +844,8 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
 }
 
 void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
-                                     std::vector<Recovery> const& recovery, WallTable const& walls)
+                                     std::vector<Recovery> const& recovery, WallTable const& walls,
+                                     WallLaw law)
 {
     const Real inlet = options.inlet_velocity;
     if (plan) {
@@ -586,7 +864,9 @@ void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
             }
         });
         if (plan && !recovery.empty()) {
-            apply_interpolation(start,accepted.velocity,mfi,recovery[mfi.LocalIndex()],wall);
+            // Recovery stencils were built from the new pose and the previous
+            // owner; their samples exclude both old and newly covered solids.
+            apply_interpolation(start,accepted.velocity,mfi,recovery[mfi.LocalIndex()],wall,law);
         }
     }
     fill_velocity_halos(geometry,start,inlet);
@@ -603,6 +883,8 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
         const auto wall = walls.view(mfi);
         const auto tags = geometry_plan.tags.const_array(mfi);
         const auto old_tags = plan->tags.const_array(mfi);
+        const auto cuts = cut_view(geometry_plan.cuts.get(),mfi);
+        const auto old_cuts = cut_view(plan->cuts.get(),mfi);
         const auto old_flux = face_views(accepted.flux,mfi);
         const auto u = start.const_array(mfi);
         const auto next = predicted.array(mfi);
@@ -620,19 +902,23 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
                     auto other = p;
                     other[d] += side;
                     const auto face = side > 0 ? other : p;
-                    const bool wall_face = tags(other) == solid_cell;
-                    const Real neighbor = u(other,n);
+                    bool const cut = cut_face(cuts,face,d);
+                    Real neighbor = u(other,n);
                     Real momentum_flux;
-                    if (wall_face) {
-                        auto const& field = wall.solid(other);
-                        momentum_flux = field.at(face[0],face[1],face[2],d)
-                                      * field.at(face[0],face[1],face[2],n,d);
+                    if (cut || tags(other) == solid_cell) {
+                        // A cut belongs to its forced right cell. Do not
+                        // diffuse momentum from the opposite fluid side.
+                        auto const& field = wall.solid(cut ? face : other);
+                        Real const trace = field.at(face[0],face[1],face[2],n,d);
+                        momentum_flux = field.at(face[0],face[1],face[2],d)*trace;
+                        if (cut) neighbor = 2*trace-center;
                     } else if (d == 0 && side < 0 && i == x_low) {
                         momentum_flux = n == 0 ? inlet*inlet : Real(0);
                     } else {
                         // Reuse the accepted normal flux on surviving fluid faces.
                         // A newly opened face has no accepted fluid advector.
-                        const bool opened = old_tags(p) == solid_cell || old_tags(other) == solid_cell;
+                        const bool opened = old_tags(p) == solid_cell || old_tags(other) == solid_cell
+                                         || cut_face(old_cuts,face,d);
                         const Real speed = opened ? Real(0.5)*(u(p,d) + u(other,d))
                                                   : old_flux[d](face)/face_area[d];
                         momentum_flux = speed * (speed*side >= 0 ? center : neighbor);
@@ -664,6 +950,8 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
             const auto wall = walls.view(mfi);
             const auto tags = geometry_plan.tags.const_array(mfi);
             const auto old_tags = plan ? plan->tags.const_array(mfi) : tags;
+            auto const cuts = cut_view(geometry_plan.cuts.get(),mfi);
+            auto const old_cuts = plan ? cut_view(plan->cuts.get(),mfi) : cuts;
             const auto u = candidate.velocity.const_array(mfi);
             const auto before = start.const_array(mfi);
             const auto old_flux = accepted.flux[d].const_array(mfi);
@@ -686,10 +974,11 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                     integrated = 0;
                 } else if (tags(left) == solid_cell && tags(right) == solid_cell) {
                     integrated = 0;
-                } else if (tags(left) == solid_cell || tags(right) == solid_cell) {
+                } else if (tags(left) == solid_cell || tags(right) == solid_cell
+                           || cut_face(cuts,right,d)) {
                     auto const& side = tags(left) == solid_cell ? left : right;
                     integrated = face_area*wall.solid(side).at(i,j,k,d);
-                } else if (advance_existing
+                } else if (advance_existing && !cut_face(old_cuts,right,d)
                            && old_tags(left) != solid_cell && old_tags(right) != solid_cell
                            && (increment_forced ||
                                (tags(left) == regular_cell && tags(right) == regular_cell
@@ -839,7 +1128,11 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     }
     WallTable const walls(fields,geometry_plan.owner.get());
     const Real inlet = options.inlet_velocity;
-    prepare_velocity(geometry_plan,recovery,walls);
+    // Report all invalid image/roughness pairs together, once per trial.
+    std::optional<amrex::Gpu::DeviceScalar<int>> invalid;
+    if (!initialize && options.wallfunction) invalid.emplace(0);
+    WallLaw const law{options.viscosity,options.roughness_size,invalid ? invalid->dataPtr() : nullptr};
+    prepare_velocity(geometry_plan,recovery,walls,law);
     if (initialize) {
         MultiFab::Copy(predicted,start,0,0,3,0);
     } else {
@@ -849,7 +1142,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
     for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
         apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
-                            walls.view(mfi));
+                            walls.view(mfi),law);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     if (!initialize && (options.stationary_increment || options.persistent_increment)) {
@@ -862,15 +1155,23 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         predicted.FillBoundary(geometry.periodicity(),false);
         for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {
             apply_interpolation(start,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
-                                walls.view(mfi));
+                                walls.view(mfi),law);
         }
         fill_velocity_halos(geometry,start,inlet);
+    }
+    if (invalid) {
+        int any_invalid = invalid->dataValue();
+        amrex::ParallelDescriptor::ReduceIntMax(any_invalid);
+        if (any_invalid) {
+            throw std::runtime_error("Invalid IBM wall profile or roughness_size outside the logarithmic range");
+        }
     }
     provisional_flux(geometry_plan,walls,dt);
 
     candidate.pressure.setVal(0);
     report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
-                                       walls,dt,options.projection_tolerance,options.projection_max_iterations);
+                                       walls,dt,options.projection_tolerance,
+                                       options.projection_max_iterations,geometry_plan.cuts.get());
     reconstruct(geometry_plan,walls);
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     fill_pressure_halos(geometry,candidate.pressure);
@@ -1053,9 +1354,9 @@ Motions const& Advance::trial_body_motions() const
     return impl_->pending->motions;
 }
 
-std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, MultiFab const& tags,
+std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPlan const& geometry_plan,
                                               State const& state, std::vector<Vec> const& reference_centers,
-                                              ShearScheme scheme) const
+                                              ShearScheme scheme, LoadScheme method) const
 {
     if (reference_centers.size() != bodies.size()) {
         throw std::invalid_argument("IBM loads require one reference moment center per body");
@@ -1067,9 +1368,18 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, MultiFab c
         auto center = reference_centers[id];
         for (int d = 0; d < 3; ++d) center[d] += motion.displacement[d];
         try {
-            results.push_back(integrate_loads(geometry,*bodies[id].surface,motion.displacement,
-                                               motion.wall_velocity,center,tags,state.velocity,state.pressure,
-                                               options.viscosity,scheme,motion.rotor));
+            if (method == LoadScheme::LegacyFaces) {
+                if (bodies[id].thin) {
+                    throw std::invalid_argument("legacy_faces requires a resolved solid interior");
+                }
+                auto const face = legacy_face_loads(geometry,center,geometry_plan.tags,state.velocity,
+                    state.pressure,options.viscosity,geometry_plan.owner.get(),static_cast<int>(id));
+                results.push_back(face.cartesian);
+            } else {
+                results.push_back(integrate_loads(geometry,*bodies[id].surface,motion.displacement,
+                    motion.wall_velocity,center,geometry_plan.tags,state.velocity,state.pressure,
+                    options.viscosity,scheme,motion.rotor,bodies[id].surface->planar_sheet()));
+            }
         } catch (std::runtime_error const& error) {
             throw std::runtime_error("IBM body " + bodies[id].id + " loads: " + error.what());
         }
@@ -1077,15 +1387,20 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, MultiFab c
     return results;
 }
 
-std::vector<Loads> Advance::body_loads(std::vector<Vec> const& reference_centers, ShearScheme scheme) const
+std::vector<Loads> Advance::body_loads(std::vector<Vec> const& reference_centers,
+                                       ShearScheme scheme, LoadScheme method) const
 {
-    return impl_->loads(body_motions(),tags(),impl_->accepted,reference_centers,scheme);
+    impl_->require_initialized();
+    return impl_->loads(body_motions(),*impl_->plan,impl_->accepted,reference_centers,scheme,method);
 }
 
 std::vector<Loads> Advance::trial_body_loads(std::vector<Vec> const& reference_centers,
-                                             ShearScheme scheme) const
+                                             ShearScheme scheme, LoadScheme method) const
 {
-    return impl_->loads(trial_body_motions(),trial_tags(),impl_->candidate,reference_centers,scheme);
+    impl_->require_trial();
+    auto const& updated = impl_->pending->updated;
+    return impl_->loads(trial_body_motions(),updated ? *updated : *impl_->plan,impl_->candidate,
+                        reference_centers,scheme,method);
 }
 
 std::vector<Vec> detail::AdvanceImpl::projected_areas(GeometryPlan const& geometry_plan) const

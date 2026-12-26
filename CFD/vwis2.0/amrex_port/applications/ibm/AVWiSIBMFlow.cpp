@@ -37,10 +37,12 @@ using namespace avwis::ibm;
 struct Config {
     std::string surface, output, plot_dir, id;
     Vec offset{};
+    bool thin = false;
     Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
     std::array<int,3> n_cell;
     AdvanceOptions advance;
     ShearScheme shear_scheme = ShearScheme::LinearFit;
+    LoadScheme load_scheme = LoadScheme::Triangles;
     int max_grid_size = 16;
     int plot_interval = 0;
     int steps;
@@ -99,6 +101,10 @@ Config read_config(std::string const& name)
     config.id = name.empty() ? "body" : name;
     if (inputs.contains("offset")) config.offset = read_vector<double>(inputs,"offset");
     read_scalar(inputs,"surface",config.surface);
+    int thin = 0;
+    read_scalar(inputs,"thin",thin,false);
+    if (thin != 0 && thin != 1) throw std::invalid_argument("IBM thin must be 0 or 1");
+    config.thin = thin != 0;
     read_scalar(inputs,"output",config.output);
     config.prob_lo = read_vector<double>(global,"prob_lo");
     config.prob_hi = read_vector<double>(global,"prob_hi");
@@ -113,6 +119,13 @@ Config read_config(std::string const& name)
     read_scalar(global,"steps",config.steps);
     read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
     read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
+    int wallfunction = 0;
+    read_scalar(global,"wallfunction",wallfunction,false);
+    if (wallfunction != 0 && wallfunction != 1) {
+        throw std::invalid_argument("ibm.wallfunction requires 0 or 1");
+    }
+    config.advance.wallfunction = wallfunction != 0;
+    read_scalar(global,"roughness_size",config.advance.roughness_size,false);
     if (config.advance.stationary_increment && config.advance.persistent_increment) {
         throw std::runtime_error("IBM increment modes are mutually exclusive");
     }
@@ -121,6 +134,19 @@ Config read_config(std::string const& name)
     }
     read_scalar(global,"dt",config.dt);
     read_scalar(inputs,"reference_area",config.reference_area);
+    std::string load_scheme = "triangles";
+    read_scalar(global,"load_scheme",load_scheme,false);
+    if (load_scheme == "legacy_faces") {
+        config.load_scheme = LoadScheme::LegacyFaces;
+        if (config.thin) {
+            throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
+        }
+        if (global.contains("shear_scheme")) {
+            throw std::invalid_argument("ibm.shear_scheme is only valid for triangle loads");
+        }
+    } else if (load_scheme != "triangles") {
+        throw std::invalid_argument("ibm.load_scheme requires triangles or legacy_faces");
+    }
     std::string shear = "linear_fit";
     read_scalar(global,"shear_scheme",shear,false);
     if (shear == "quadratic") {
@@ -252,7 +278,10 @@ SurfaceSearch load_surface(Config const& config)
             for (int d = 0; d < 3; ++d) point[d] += config.offset[d];
         }
         search.emplace(std::move(mesh));
-        if (!search->closed()) throw std::runtime_error("IBM body surface must be closed");
+        if (!search->closed() && !config.thin) throw std::runtime_error("IBM body surface must be closed");
+        if (!search->closed() && !search->planar_sheet()) {
+            throw std::runtime_error("An open thin IBM body must be planar");
+        }
         if (config.rotor.enabled) {
             double const radius = config.rotor.radius(search->surface());
             double const area = std::acos(-1.0)*radius*radius;
@@ -326,6 +355,7 @@ std::string signature(Config const& c)
        << ' ' << c.rotor.omega << ' ' << c.inertia << ' ' << c.damping << ' ' << c.rotor_hold_steps;
     for (double x : c.moment_center) os << ' ' << x;
     for (double x : c.motion_amplitude) os << ' ' << x;
+    if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
     if (c.coupling) {
         auto const& m = *c.coupling;
         auto const& s = m.structure;
@@ -402,8 +432,9 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
 
 class Csv {
 public:
-    Csv(std::string const& path, bool rotating, bool fsi, bool legacy)
-        : m_file(nullptr,std::fclose), m_path(path)
+    Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method)
+        : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
+          m_faces(method == LoadScheme::LegacyFaces)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -422,6 +453,8 @@ public:
         }
         if (fsi) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
         if (legacy) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
+        if (thin) header += ",thin_faces,thin_forced";
+        if (m_faces) header += ",native_raw_moment_x,native_raw_moment_y,native_raw_moment_z";
         write(header+"\n");
     }
 
@@ -467,6 +500,12 @@ public:
                     << ',' << body->angle << ',' << body->omega;
             }
             if (projected_area) vector(*projected_area);
+            if (m_thin) out << ',' << state.thin_faces << ',' << state.thin_forced;
+            if (m_faces) {
+                for (int d = 0; d < 3; ++d) {
+                    out << ',' << -(loads.pressure_moment[d]+loads.viscous_moment[d]);
+                }
+            }
             out << '\n';
             row = out.str();
         }
@@ -500,6 +539,8 @@ private:
 
     std::unique_ptr<std::FILE,decltype(&std::fclose)> m_file;
     std::string m_path;
+    bool m_thin;
+    bool m_faces;
 };
 
 void create_plot_directory(std::string const& path)
@@ -617,7 +658,7 @@ void run()
     }
     for (auto const& c : configs) {
         searches.emplace_back(load_surface(c));
-        bodies.push_back({c.id,&searches.back()});
+        bodies.push_back({c.id,&searches.back(),c.thin});
         models.push_back(c.coupling.value_or(controls));
         models.back().center = c.moment_center;
         need_areas = need_areas || models.back().legacy_force_scaling;
@@ -670,7 +711,8 @@ void run()
     outputs.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto const& c = configs[i];
-        outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),models[i].legacy_force_scaling);
+        outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),
+                             models[i].legacy_force_scaling,c.thin,c.load_scheme);
     }
     double const inlet = config.advance.inlet_velocity;
     std::vector<BodyMotion> prescribed(count);
@@ -694,14 +736,15 @@ void run()
         MultiCouplingReport report;
         if (step == 0) {
             report.flow = advance.initialize_bodies(config.dt,prescribed);
-            report.loads = advance.body_loads(centers,config.shear_scheme);
+            report.loads = advance.body_loads(centers,config.shear_scheme,config.load_scheme);
             auto const area = need_areas ? advance.body_projected_areas() : std::vector<Vec>{};
             for (std::size_t i = 0; i < count; ++i) {
                 loads[i] = BodyLoad::total(report.loads[i]);
                 if (models[i].legacy_force_scaling) loads[i].projected_area = area[i];
             }
         } else {
-            report = couple_bodies(advance,config.shear_scheme,models,prescribed,config.dt,history,loads);
+            report = couple_bodies(advance,config.shear_scheme,models,prescribed,config.dt,history,
+                                   loads,config.load_scheme);
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto const& c = configs[i];

@@ -110,7 +110,7 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
             result.flow = flow.trial(dt,guess.displacement,guess.velocity,rotor);
             result.loads = integrate_loads(grid,surface,guess.displacement,guess.velocity,
                 structure_center(options,guess),flow.trial_tags(),flow.trial_velocity(),
-                flow.trial_pressure(),viscosity,shear,rotor);
+                flow.trial_pressure(),viscosity,shear,rotor,surface.planar_sheet());
             auto actual = BodyLoad::total(result.loads);
             if (options.legacy_force_scaling) {
                 actual.projected_area = legacy_projected_area(grid,flow.trial_tags());

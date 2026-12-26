@@ -35,6 +35,8 @@ public:
     /** Coordinates and face indices are preserved. Face winding is made consistent. */
     Surface const& surface() const { return m_surface; }
     bool closed() const { return m_closed; }
+    // Open and contained in a single plane, regardless of winding.
+    bool planar_sheet() const { return m_planar_sheet; }
 
     /**
      * Find the nearest point in either direction. Barycentric coordinates refer
@@ -42,6 +44,11 @@ public:
      * volume enclosed by its shell, or follows the winding for open components.
      */
     Hit nearest(Vec const& q) const;
+
+    // True for a transverse triangle intersection strictly between the
+    // endpoints. Triangle edges and vertices count, coplanar segments do not.
+    // Unlike an inside/outside parity test this detects two crossings too.
+    bool crosses(Vec const& a, Vec const& b) const;
 
     /**
      * Use odd parity for closed shells, including points on their boundaries.
@@ -70,9 +77,11 @@ private:
     void find_nearest(std::size_t node, Vec const& q, Hit& hit,
                       long double& distance_squared) const;
     bool ray_parity(std::size_t node, Vec const& q) const;
+    bool segment_crosses(std::size_t node, Vec const& a, Vec const& b) const;
 
     Surface m_surface;
     bool m_closed = true;
+    bool m_planar_sheet = false;
     std::vector<Vec> m_normals;
     std::vector<int> m_face_order;
     std::vector<Node> m_nodes;

@@ -158,11 +158,13 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
 {
     // Keep the original singleton byte layout. Version two identifies
     // each mesh instance in order, even when two bodies share a search.
-    bool const singleton = bodies.size() == 1 && bodies.front().id == "body";
+    bool const thin = std::any_of(bodies.begin(),bodies.end(),[](Body const& body) { return body.thin; });
+    bool const singleton = !thin && bodies.size() == 1 && bodies.front().id == "body";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<double>::max_digits10)
-        << (singleton ? "avwis-ibm-checkpoint-v1 " : "avwis-ibm-checkpoint-v2 ")
+        << (thin ? "avwis-ibm-checkpoint-v3 " :
+            (singleton ? "avwis-ibm-checkpoint-v1 " : "avwis-ibm-checkpoint-v2 "))
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real) << '\n';
     if (!singleton) out << bodies.size() << '\n';
     for (auto const& body : bodies) {
@@ -171,6 +173,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
         for (auto const& p : surface.points) mesh.append(p.data(),p.size()*sizeof(double));
         for (auto const& f : surface.faces) mesh.append(f.data(),f.size()*sizeof(int));
         if (!singleton) out << std::quoted(body.id) << ' ';
+        if (thin) out << body.thin << ' ';
         out << surface.points.size() << ' ' << surface.faces.size() << ' ' << mesh.value << '\n';
     }
     for (int d = 0; d < 3; ++d) {
@@ -179,8 +182,10 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     }
     out << options.inlet_velocity << ' ' << options.viscosity << ' '
         << options.projection_tolerance << ' ' << options.projection_max_iterations << ' '
-        << options.stationary_increment << ' ' << options.persistent_increment << '\n'
-        << std::quoted(signature) << '\n';
+        << options.stationary_increment << ' ' << options.persistent_increment;
+    // Keep the no-slip v1 and v2 contract byte-for-byte compatible.
+    if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
+    out << '\n' << std::quoted(signature) << '\n';
     return out.str();
 }
 

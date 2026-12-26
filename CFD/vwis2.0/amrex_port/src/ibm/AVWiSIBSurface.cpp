@@ -382,6 +382,27 @@ bool ray_crosses(Surface const& surface, Triangle const& triangle, Vec const& q)
         && projected_edge_sign(surface, q, triangle[2], triangle[0]) == sign;
 }
 
+// The original ISLineTriangleIntp uses strict opposite-side endpoints.
+// Test inclusion in projection along the segment by oriented volumes,
+// avoiding divisions and a rounded intersection point at shared edges.
+bool transverse_intersection(Surface const& mesh, Triangle const& triangle,
+                             Vec const& start, Vec const& end)
+{
+    auto const& a = mesh.points[triangle[0]];
+    auto const& b = mesh.points[triangle[1]];
+    auto const& c = mesh.points[triangle[2]];
+    auto const normal = cross(difference(b,a),difference(c,a));
+    long double const from = dot(normal,difference(start,a));
+    long double const to = dot(normal,difference(end,a));
+    if (!((from < 0 && to > 0) || (from > 0 && to < 0))) return false;
+    auto const direction = difference(end,start);
+    auto const u = difference(a,start), v = difference(b,start), w = difference(c,start);
+    auto const ab = dot(direction,cross(u,v));
+    auto const bc = dot(direction,cross(v,w));
+    auto const ca = dot(direction,cross(w,u));
+    return (ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0);
+}
+
 Vec narrow(WideVec const& point)
 {
     return {static_cast<double>(point[0]), static_cast<double>(point[1]),
@@ -423,6 +444,16 @@ SurfaceSearch::SurfaceSearch(Surface surface)
     m_face_order.resize(m_surface.faces.size());
     std::iota(m_face_order.begin(), m_face_order.end(), 0);
     build_tree(0, m_face_order.size(), face_boxes);
+    if (!m_closed) {
+        auto const& box = m_nodes.front().box;
+        auto const extent = difference(box.upper,box.lower);
+        auto const scale = *std::max_element(extent.begin(),extent.end());
+        long double const tolerance = 64*std::numeric_limits<double>::epsilon()*scale;
+        Vec const& origin = m_surface.points[m_surface.faces.front()[0]];
+        auto const normal = difference(m_normals.front(),Vec{});
+        m_planar_sheet = std::all_of(m_surface.points.begin(),m_surface.points.end(),
+            [&](Vec const& p) { return std::abs(dot(normal,difference(p,origin))) <= tolerance; });
+    }
 }
 
 long double SurfaceSearch::Box::distance_squared(Vec const& q) const
@@ -544,6 +575,28 @@ bool SurfaceSearch::ray_parity(std::size_t index, Vec const& q) const
         odd = odd != ray_crosses(m_surface, m_surface.faces[m_face_order[i]], q);
     }
     return odd;
+}
+
+bool SurfaceSearch::segment_crosses(std::size_t index, Vec const& a, Vec const& b) const
+{
+    Node const& node = m_nodes[index];
+    for (int d = 0; d < 3; ++d) {
+        if (std::max(a[d],b[d]) < node.box.lower[d] ||
+            std::min(a[d],b[d]) > node.box.upper[d]) return false;
+    }
+    if (node.left != 0) {
+        return segment_crosses(node.left,a,b) || segment_crosses(node.right,a,b);
+    }
+    for (auto i = node.begin; i < node.end; ++i) {
+        if (transverse_intersection(m_surface,m_surface.faces[m_face_order[i]],a,b)) return true;
+    }
+    return false;
+}
+
+bool SurfaceSearch::crosses(Vec const& a, Vec const& b) const
+{
+    if (!finite(a) || !finite(b)) throw std::invalid_argument("IBM segment endpoints must be finite");
+    return segment_crosses(0,a,b);
 }
 
 bool SurfaceSearch::inside(Vec const& q) const
