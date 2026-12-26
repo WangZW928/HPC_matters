@@ -12,6 +12,8 @@
 
 namespace avwis::ibm {
 
+namespace detail { struct SurfaceObserver; }
+
 // One locally owned forcing point, with fixed donor order and surface face.
 // The contravariant vectors need not be normalized or mutually orthogonal.
 struct SurfaceSite {
@@ -69,6 +71,7 @@ public:
     void reject_trial() noexcept;
     bool has_trial() const noexcept;
     amrex::Long history_steps() const noexcept;
+    SurfaceFrame const& accepted_frame() const;
 
     // Collective. Write the accepted global face means once, after all
     // trials for this step have ended. Caller supplies a new file path and
@@ -76,6 +79,9 @@ public:
     void write_accepted(std::string const& path, amrex::Long step, double time, SurfaceFormat format);
 
 private:
+    friend struct detail::SurfaceObserver;
+    SurfaceFrame const& trial_device(SurfaceDonors const* instantaneous, SurfaceDonors const* history,
+                                     bool initialization, bool replay_native);
     struct State;
     std::unique_ptr<State> state;
 };

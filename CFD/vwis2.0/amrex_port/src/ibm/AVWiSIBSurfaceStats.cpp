@@ -65,7 +65,8 @@ double shear(Site const& point, WallVector const& velocity,
 }
 
 AMREX_GPU_HOST_DEVICE
-Record evaluate(Site const& point, SurfaceDonors const& donors, SurfaceStatsOptions const& options,
+Record evaluate(Site const& point, SurfaceDonors const& donors, SurfaceDonors const& accepted,
+                SurfaceStatsOptions const& options,
                 History const& old, History& next, Long steps) noexcept
 {
     double pressure = 0;
@@ -73,10 +74,10 @@ Record evaluate(Site const& point, SurfaceDonors const& donors, SurfaceStatsOpti
     bool valid = true;
     for (int j = 0; j < 3; ++j) {
         auto const w = point.input.weights[j];
-        auto const& u = donors[j].velocity;
+        auto const& u = accepted[j].velocity;
         pressure += w*donors[j].pressure;
         for (int d = 0; d < 3; ++d) {
-            velocity[d] += w*u[d];
+            velocity[d] += w*donors[j].velocity[d];
             // Interpolate the donor moments before subtracting the mean
             // products. Squaring an interpolated instantaneous sample would
             // introduce cross products between different donor cells.
@@ -105,6 +106,16 @@ Record evaluate(Site const& point, SurfaceDonors const& donors, SurfaceStatsOpti
         result[5] = project_stress(diagonal,off,basis[0],basis[2]);
     }
     return result;
+}
+
+// NVCC requires a non-private host function to enclose a device lambda.
+void evaluate_sites(Long size, Site const* sites, SurfaceDonors const* input,
+                    SurfaceDonors const* history, SurfaceStatsOptions options, Long steps,
+                    History const* old, History* next, Record* output)
+{
+    amrex::ParallelFor(size,[=] AMREX_GPU_DEVICE(Long i) noexcept {
+        output[i] = evaluate(sites[i],input[i],history[i],options,old[i],next[i],steps);
+    });
 }
 
 bool valid_site(SurfaceSite const& site, int nfaces)
@@ -143,7 +154,8 @@ struct SurfaceStatistics::State {
     Long steps = 0;
     Surface mesh;
     std::optional<SurfaceFrame> frame, pending;
-    Long written = -1, last_step = -1;
+    Long frames = 0, written = -1, last_step = -1;
+    bool initial = false;
     double last_time = -std::numeric_limits<double>::infinity();
 };
 
@@ -191,7 +203,6 @@ SurfaceStatistics::SurfaceStatistics(Surface const& mesh, std::vector<SurfaceSit
     s.sites.resize(host.size());
     s.accepted.resize(host.size(),History{});
     s.candidate.resize(host.size());
-    s.input.resize(host.size());
     s.samples.resize(host.size());
     amrex::Gpu::copy(amrex::Gpu::hostToDevice,host.begin(),host.end(),s.sites.begin());
 }
@@ -206,18 +217,26 @@ SurfaceFrame const& SurfaceStatistics::trial(std::vector<SurfaceDonors> const& v
     parallel::ReduceIntMax(invalid);
     if (invalid) throw std::invalid_argument("IBM statistics require a sample for each local site");
 
+    s.input.resize(values.size());
     amrex::Gpu::copy(amrex::Gpu::hostToDevice,values.begin(),values.end(),s.input.begin());
-    auto const* sites = s.sites.data();
-    auto const* input = s.input.data();
-    auto const* old = s.accepted.data();
-    auto* next = s.candidate.data();
-    auto* output = s.samples.data();
-    auto const options = s.options;
+    return trial_device(s.input.data(),s.input.data(),false,replay_native);
+}
+
+SurfaceFrame const& SurfaceStatistics::trial_device(SurfaceDonors const* input,
+                                                    SurfaceDonors const* history,
+                                                    bool initialization, bool replay_native)
+{
+    auto& s = *state;
+    s.pending.reset();
+    if (s.frames == std::numeric_limits<Long>::max()) throw std::overflow_error("IBM frame overflow");
+    s.initial = initialization;
+    int invalid = 0;
+    auto options = s.options;
+    if (initialization) options.wallfunction = false;
     auto const steps = s.steps;
-    amrex::ParallelFor(Long(values.size()),[=] AMREX_GPU_DEVICE(Long i) noexcept {
-        output[i] = evaluate(sites[i],input[i],options,old[i],next[i],steps);
-    });
-    std::vector<Record> host(values.size());
+    evaluate_sites(Long(s.face.size()),s.sites.data(),input,history,options,steps,
+                   s.accepted.data(),s.candidate.data(),s.samples.data());
+    std::vector<Record> host(s.face.size());
     amrex::Gpu::copy(amrex::Gpu::deviceToHost,s.samples.begin(),s.samples.end(),host.begin());
 
     SurfaceFrame frame;
@@ -262,28 +281,37 @@ SurfaceFrame const& SurfaceStatistics::trial(std::vector<SurfaceDonors> const& v
 void SurfaceStatistics::accept_trial()
 {
     if (!state->pending) throw std::logic_error("IBM statistics have no pending trial");
-    state->accepted.swap(state->candidate);
+    if (!state->initial) {
+        state->accepted.swap(state->candidate);
+        ++state->steps;
+    }
     state->frame = std::move(state->pending);
     state->pending.reset();
-    ++state->steps;
+    ++state->frames;
 }
 
 void SurfaceStatistics::reject_trial() noexcept { state->pending.reset(); }
 bool SurfaceStatistics::has_trial() const noexcept { return state->pending.has_value(); }
 Long SurfaceStatistics::history_steps() const noexcept { return state->steps; }
 
+SurfaceFrame const& SurfaceStatistics::accepted_frame() const
+{
+    if (!state->frame) throw std::logic_error("IBM statistics have no accepted frame");
+    return *state->frame;
+}
+
 void SurfaceStatistics::write_accepted(std::string const& path, amrex::Long step, double time,
                                        SurfaceFormat format)
 {
     auto& s = *state;
     if (s.pending || !s.frame) throw std::logic_error("IBM surface output requires an accepted step");
-    if (s.written == s.steps) throw std::logic_error("IBM surface step already written");
+    if (s.written == s.frames) throw std::logic_error("IBM surface step already written");
     if (path.empty() || step <= s.last_step || !std::isfinite(time) || time <= s.last_time ||
         (format != SurfaceFormat::csv && format != SurfaceFormat::tecplot)) {
         throw std::invalid_argument("Invalid IBM surface output path, step, time or format");
     }
     detail::write_surface_frame(path,step,time,format,s.mesh,*s.frame);
-    s.written = s.steps;
+    s.written = s.frames;
     s.last_step = step;
     s.last_time = time;
 }

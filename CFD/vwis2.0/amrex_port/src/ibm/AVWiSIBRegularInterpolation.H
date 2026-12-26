@@ -14,10 +14,12 @@ struct RegularInterpolationReport {
 };
 
 // Original InterceptionPoint / ICP, rotated from (I,J,K)=(-z,y,x).
-// One-cell halo, centered Cartesian coordinates. All three tags are tested,
-// including vertices with zero weight. No second triangle on rejection.
+// With a one-cell tag halo, reject triangles containing any nonregular
+// donor (even with zero weight). Omit tags only for -fsi 1, where the
+// original initializer reads every donor from a separate velocity snapshot.
 ImageStencil regular_stencil(amrex::IntVect const& cell, Vec const& spacing,
-                             Vec const& wall_to_cell, amrex::Array4<amrex::Real const> const& tags);
+                             Vec const& wall_to_cell,
+                             amrex::Array4<amrex::Real const> const& tags = {});
 
 // Diagnostic -imm 1 initialization, one fixed closed body, zero wall velocity.
 // Velocity and integrated face flux are the pre-IBM restart fields, including
@@ -30,10 +32,16 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
                                               amrex::MultiFab& velocity,
                                               SurfaceSearch const& surface);
 
-// Contra2Cart: recover tag 0, retain the incoming tag 1 velocity, zero tag 3.
+// Average the normal velocity at each face touching a forcing point.
+// Preserve every other face. Update inter-box and periodic copies.
+void refresh_regular_faces(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
+                           amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& velocity);
+
+// Contra2Cart: recover tag 0, retain tag 1 and either retain or zero tag 3.
 // The mask is fixed, with the same disjoint layouts as initialize_regular.
 void recover_regular(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
-                     amrex::Array<amrex::MultiFab,3> const& flux, amrex::MultiFab& velocity);
+                     amrex::Array<amrex::MultiFab,3> const& flux, amrex::MultiFab& velocity,
+                     bool retain_solid = false);
 
 } // namespace avwis::ibm::detail
 

@@ -180,13 +180,12 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
     Real const nu_h = h*options.viscosity;
     Faces defect;
     for (int d = 0; d < 3; ++d) {
-        MultiFab::Copy(flux[d],old_flux[d],0,0,1,0);
         defect[d].define(flux[d].boxArray(),flux[d].DistributionMap(),1,0);
     }
-    MultiFab::Copy(velocity,old_velocity,0,0,3,0);
     cell_rhs(geometry,tags,old_velocity,old_flux,nu_h,old_rhs);
     for (int it = 1; ; ++it) {
-        recover_regular(geometry,tags,flux,velocity);
+        recover_regular(geometry,tags,flux,velocity,
+                        options.regular_translation != RegularTranslation::Disabled);
         regular_cn_halos(geometry,velocity,old_velocity,options.inlet_velocity,false);
         cell_rhs(geometry,tags,velocity,flux,nu_h,trial_rhs);
         Real const norm = evaluate(geometry,tags,old_flux,old_pressure,old_rhs,trial_rhs,flux,dt,defect);

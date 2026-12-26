@@ -62,7 +62,7 @@ for mode in uniform projected; do
 done
 ~~~
 
-`legacy_regular` 限制为等间距立方单元上的单个静止闭合体，须显式选择 `legacy_faces`。不支持运动、薄体、壁函数、两个增量模式和镜像重映射。所有普通流体须连到出口，入口和出口不能受阻。更换投影或启动选项须重新计算。
+`legacy_regular` 使用等间距立方单元和单个闭合体，须显式选择 `legacy_faces`。除下节的受力平移外，只支持静止体。薄体、转动、壁函数、两个增量模式和镜像重映射均不支持。所有普通流体须连到出口，入口和出口不能受阻。更换投影或启动选项须重新计算。
 
 在均匀初场上追加原版 Crank–Nicolson 动量预测时，可用下列命令。默认动量预测仍为显式。详细的[适用范围、检查点、残差容差与逐步对照](../../../_Docs/verification/静止圆柱原版动量.md)列出了这两种动量预测的差异。
 
@@ -73,6 +73,26 @@ done
 ~~~
 
 `regular_projected` 表示该行是否做过投影。均匀启动的第 0 行保留实际初始散度。此模式的 `divergence` 只统计普通流体。`wall_flux_error` 仍测量固体交界网格面的最大绝对通量。原版初始化在强制层与固体间留下非零通量，这些面不参加普通流体压力投影。不要用此模式的散度判断该处是否无穿透。其他字段见[投影说明](../../tests/legacy_replay/REGULAR_PROJECTION.md)，三组差值见[移植记录](../../../_Docs/verification/IBM与FSI移植记录.md#近壁插值和启动方式对整段流场的影响)。
+
+## 单元标记不变时的受力平移
+
+以下算例沿来流方向运动。它从零位移和零速度的均匀初场开始，使用原版压力区域和动量方程。在计算节点创建新目录并沿用上文的 `case_dir` 和 `exe`。
+
+~~~bash
+work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-moving.XXXXXXXX")
+cd "$work" || exit 1
+python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
+"$exe" "$case_dir/static_cylinder.in" ibm.steps=4 ibm.output=moving.csv \
+    ibm.fsi=1 "ibm.dgf=1 0 0" ibm.red_vel=2 ibm.damp=0.1 ibm.mu_s=0.01 \
+    ibm.str=24 ibm.str_tol=1e-9 ibm.relaxation=0.7 ibm.aitken=1 \
+    ibm.load_scheme=legacy_faces ibm.legacy_force_scaling=1 \
+    ibm.projection_scheme=legacy_regular ibm.momentum_scheme=legacy_cn \
+    ibm.regular_translation=moving_wall
+~~~
+
+`moving_wall` 每次试算都按候选位置和壁速重建近壁速度及面通量。弱耦合设 `ibm.str=1`。若任意单元在普通流体、强制层或实体之间改变类别，程序会拒绝试步。可用位移范围取决于网格和表面的相对位置。大幅运动或跨单元时，使用下节的默认投影路径。
+
+`ibm.regular_translation=native_replay` 仅供[原版弱耦合对照](../../tests/legacy_replay/REGULAR_PROJECTION.md#translating-cylinder-with-a-fixed-mask)，要求 `ibm.str=1`。初始化以后只更新几何搜索，流体不再接收新的壁速。程序给出警告，CSV 中 `regular_native_replay=1`。两种模式均逐步更新结构历史，检查点不能互换。
 
 ## 受力平移与重启
 
@@ -214,6 +234,27 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/thin_audit.py" \
 - `projection_iterations,initial_divergence,divergence` 记录迭代数和投影前后的最大流体散度。`wall_flux_error` 是流固交界网格面上相对壁速的最大绝对体积通量误差。`inlet_flux,outlet_flux` 同取正 x 方向。
 - `pressure_force_*`、`viscous_force_*` 和两组 `*_moment_*` 为流体施加给物体的力和力矩。`Cd,Cl` 用总力的 x、y 分量除以 `0.5 * inlet_velocity² * reference_area`。`wetted_area` 是实际参与积分的三角面面积。
 - `cycle/plt00000` 到 `cycle/plt00064` 是五个 AMReX 单层 Plotfile，依次包含 `u,v,w,p,ib_tag,div`。始终包括初态与末态。`ib_tag=3` 为固体，可在查看流体散度时屏蔽。绘图文件不含续算历史。
+
+## 静止体面元统计
+
+`avwis_ibm_flow` 默认关闭面元统计。对均匀网格上的单个静止闭合体，可以另外给出新目录 `ibm.surface_dir` 和正整数 `ibm.surface_interval`。下面的例子沿用长方体网格输入，将拉伸量置零。初态和末态始终输出，每个时间层对每个三角形只写一条记录。
+
+~~~bash
+case_dir="$AVWIS_SOURCE/cases/ibm"
+out=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-stats.XXXXXXXX")
+"$AVWIS_BUILD/avwis_ibm_flow" "$case_dir/stretched_box.in" \
+  "ibm.surface=$case_dir/stretched_box.ucd" ibm.y_stretch=0 ibm.steps=3 \
+  "ibm.output=$out/flow.csv" "ibm.surface_dir=$out/faces" \
+  ibm.surface_interval=1 ibm.surface_format=csv
+~~~
+
+输出文件从 `faces/surface000000_0.csv` 到 `faces/surface000003_0.csv`。默认格式为 CSV，改用 `ibm.surface_format=tecplot` 可写出 FEBLOCK 格式的 `.dat`。目录所在文件系统应支持硬链接。
+
+- `area` 为完整三角形的几何面积，`count` 为全局有效强制点数。`count=0` 表示缺测。剪切为零但有样本时，压力仍有效。
+- `p` 取当步投影后用于载荷积分的压力场。相对速度和瞬时剪切使用投影前的预测速度。面元均值和合载荷的采样位置不同。
+- 平均剪切和雷诺应力取此前已接受的正时间层，由面通量重构的速度逐步累计。输出间隔只控制写文件，不影响累计。第 0 至 3 步的 `history_steps` 依次为 0、0、1、2。
+
+此功能要求正黏度、`fluid` 投影和 `triangles` 载荷，允许壁函数。暂不支持多体、运动、FSI、薄体、拉伸网格、`mirror_remap` 和检查点续算。详见[取样时刻和原版对照条件](../../tests/legacy_replay/SURFACE_STATS.md)。
 
 ## 圆柱完整回归
 

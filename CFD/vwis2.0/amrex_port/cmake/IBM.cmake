@@ -7,6 +7,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBSurface.cpp
     src/ibm/AVWiSIBSurfaceStats.cpp
     src/ibm/AVWiSIBSurfaceOutput.cpp
+    src/ibm/AVWiSIBSurfaceObserver.cpp
     src/ibm/AVWiSIBProjection.cpp
     src/ibm/AVWiSIBMapped.cpp
     src/ibm/AVWiSIBMappedAdvance.cpp
@@ -59,6 +60,11 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_surface_output tests/ibm/SurfaceOutputTest.cpp
         ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_output_audit.py"
         --exe $<TARGET_FILE:avwis_ibm_surface_output> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    avwis_ibm_test(avwis_ibm_surface_history tests/ibm/SurfaceHistoryTest.cpp)
+    add_test(NAME avwis_ibm_surface_flow
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_flow_audit.py"
+        --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_surface_flow PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_projection tests/ibm/RegularProjectionTest.cpp)
     add_test(NAME avwis_ibm_regular_flow
@@ -70,6 +76,10 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_momentum_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_cn PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_ibm_regular_fsi
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_fsi_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_regular_fsi PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_mapped tests/ibm/MappedTest.cpp)
     avwis_ibm_test(avwis_ibm_stretch tests/ibm/StretchTest.cpp)
     avwis_ibm_test(avwis_ibm_mapped_loads tests/ibm/MappedLoadsTest.cpp)

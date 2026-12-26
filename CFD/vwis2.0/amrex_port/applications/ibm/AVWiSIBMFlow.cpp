@@ -3,6 +3,7 @@
 #include "AVWiSIBLoads.H"
 #include "AVWiSIBShaft.H"
 #include "AVWiSIBSurface.H"
+#include "AVWiSIBSurfaceStats.H"
 #include "AVWiSMetricData.H"
 
 #include <AMReX.H>
@@ -57,6 +58,9 @@ struct Config {
     std::optional<CouplingOptions> coupling;
     StructureState initial{};
     std::string restart, checkpoint;
+    std::string surface_dir;
+    int surface_interval = 0;
+    SurfaceFormat surface_format = SurfaceFormat::csv;
 };
 
 template <typename T>
@@ -93,6 +97,33 @@ bool has_motion(Vec const& amplitude)
 double angular_frequency(Config const& config)
 {
     return has_motion(config.motion_amplitude) ? 2*std::acos(-1.0)/config.motion_period : 0;
+}
+
+void read_surface_output(Config& config, amrex::ParmParse const& global)
+{
+    if (!global.contains("surface_dir") && !global.contains("surface_interval") &&
+        !global.contains("surface_format")) return;
+    read_scalar(global,"surface_dir",config.surface_dir);
+    read_scalar(global,"surface_interval",config.surface_interval);
+    std::string format = "csv";
+    read_scalar(global,"surface_format",format,false);
+    if (format == "tecplot") config.surface_format = SurfaceFormat::tecplot;
+    else if (format != "csv") throw std::invalid_argument("ibm.surface_format requires csv or tecplot");
+    if (config.surface_interval <= 0 || config.surface_dir.empty() ||
+        config.surface_dir == config.plot_dir || config.surface_dir == config.output) {
+        throw std::invalid_argument("IBM surface output requires a positive interval and a separate directory");
+    }
+    if (global.contains("bodies") || config.thin || config.rotor.enabled || config.coupling ||
+        has_motion(config.motion_amplitude) || config.y_stretch != 0 || config.advance.legacy_regular ||
+        config.advance.legacy_cn || config.advance.mirror_remap || config.advance.viscosity <= 0 ||
+        config.load_scheme != LoadScheme::Triangles) {
+        throw std::invalid_argument("IBM surface statistics require one stationary closed body, positive "
+            "viscosity, uniform fluid projection and triangle loads without mirror remap");
+    }
+    if (!config.restart.empty() || !config.checkpoint.empty()) {
+        throw std::invalid_argument("IBM surface statistics do not support checkpoint/restart");
+    }
+    config.advance.surface_statistics = true;
 }
 
 Config read_config(std::string const& name)
@@ -256,9 +287,8 @@ Config read_config(std::string const& name)
         if (config.load_scheme != LoadScheme::LegacyFaces) {
             throw std::invalid_argument("legacy_regular requires explicit ibm.load_scheme=legacy_faces");
         }
-        if (global.contains("bodies") || config.coupling || config.rotor.enabled ||
-            has_motion(config.motion_amplitude)) {
-            throw std::invalid_argument("legacy_regular requires one fixed body without FSI or a rotor");
+        if (global.contains("bodies") || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude)) {
+            throw std::invalid_argument("legacy_regular requires one fixed body or a single translating FSI body");
         }
         config.advance.legacy_regular = true;
         std::string seed = "uniform";
@@ -282,6 +312,28 @@ Config read_config(std::string const& name)
         throw std::invalid_argument("ibm.momentum_scheme requires explicit or legacy_cn");
     } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
         throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
+    }
+    if (config.advance.legacy_regular && fsi) {
+        if (!config.advance.legacy_cn || config.advance.projected_regular_start) {
+            throw std::invalid_argument("regular translation requires legacy_cn and uniform startup");
+        }
+        if (has_motion(config.initial.displacement) || has_motion(config.initial.velocity)) {
+            throw std::invalid_argument("regular translation requires zero initial displacement and velocity");
+        }
+        std::string mode;
+        read_scalar(global,"regular_translation",mode,false);
+        if (mode == "moving_wall") {
+            config.advance.regular_translation = RegularTranslation::MovingWall;
+        } else if (mode == "native_replay") {
+            if (config.coupling->iterations != 1) {
+                throw std::invalid_argument("native_replay is diagnostic only and requires ibm.str=1");
+            }
+            config.advance.regular_translation = RegularTranslation::NativeReplay;
+        } else {
+            throw std::invalid_argument("choose ibm.regular_translation=moving_wall or native_replay");
+        }
+    } else if (global.contains("regular_translation")) {
+        throw std::invalid_argument("ibm.regular_translation requires legacy_regular and ibm.fsi=1");
     }
     read_scalar(global,"restart",config.restart,false);
     read_scalar(global,"checkpoint",config.checkpoint,false);
@@ -324,6 +376,7 @@ Config read_config(std::string const& name)
             throw std::runtime_error("Invalid IBM Cartesian bounds, cell counts, center or sinusoidal motion");
         }
     }
+    read_surface_output(config,global);
     return config;
 }
 
@@ -492,9 +545,10 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
 class Csv {
 public:
     Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method,
-        bool regular, bool cn)
+        bool regular, bool cn, RegularTranslation translation)
         : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
-          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular), m_cn(cn)
+          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular), m_cn(cn),
+          m_translation(translation)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -520,6 +574,7 @@ public:
                       "regular_corrected_flux,regular_outlet_change,regular_net";
         }
         if (m_cn) header += ",momentum_iterations,momentum_residual";
+        if (m_translation != RegularTranslation::Disabled) header += ",regular_native_replay";
         write(header+"\n");
     }
 
@@ -578,6 +633,9 @@ public:
                     << ',' << state.regular_outlet_change << ',' << state.regular_net;
             }
             if (m_cn) out << ',' << state.momentum_iterations << ',' << state.momentum_residual;
+            if (m_translation != RegularTranslation::Disabled) {
+                out << ',' << (m_translation == RegularTranslation::NativeReplay);
+            }
             out << '\n';
             row = out.str();
         }
@@ -615,9 +673,10 @@ private:
     bool m_faces;
     bool m_regular;
     bool m_cn;
+    RegularTranslation m_translation;
 };
 
-void create_plot_directory(std::string const& path)
+void create_output_directory(std::string const& path, std::string const& kind)
 {
     int created = 0;
     if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -625,7 +684,16 @@ void create_plot_directory(std::string const& path)
         created = std::filesystem::create_directory(path,error);
     }
     amrex::ParallelDescriptor::Bcast(&created,1,amrex::ParallelDescriptor::IOProcessorNumber());
-    if (!created) throw std::runtime_error("Cannot create new IBM plot directory "+path);
+    if (!created) throw std::runtime_error("Cannot create new IBM "+kind+" directory "+path);
+}
+
+void write_surface_output(Advance& advance, Config const& config, int step, double time)
+{
+    if (!config.surface_interval || (step%config.surface_interval && step != config.steps)) return;
+    std::ostringstream name;
+    name << config.surface_dir << "/surface" << std::setfill('0') << std::setw(6) << step
+         << (config.surface_format == SurfaceFormat::csv ? "_0.csv" : "_0.dat");
+    advance.write_surface(name.str(),step,time,config.surface_format);
 }
 
 void write_plot(Config const& config, amrex::Geometry const& geometry, Advance const& state,
@@ -710,6 +778,10 @@ void run()
 {
     auto const configs = read_bodies();
     auto const& config = configs.front();
+    if (config.advance.regular_translation == RegularTranslation::NativeReplay) {
+        amrex::Print() << "WARNING: native_replay is diagnostic only. No moving-wall feedback "
+                          "after startup. Use moving_wall for coupled motion.\n";
+    }
     auto const count = configs.size();
     std::vector<SurfaceSearch> searches;
     searches.reserve(count);
@@ -764,9 +836,10 @@ void run()
         flow.emplace(geometry,boxes,distribution,bodies,config.advance);
     }
     auto& advance = *flow;
+    if (config.surface_interval) create_output_directory(config.surface_dir,"surface");
     std::optional<amrex::MultiFab> plot;
     if (config.plot_interval > 0) {
-        create_plot_directory(config.plot_dir);
+        create_output_directory(config.plot_dir,"plot");
         plot.emplace(boxes,distribution,6,0);
     }
     int first = 0;
@@ -799,7 +872,7 @@ void run()
         auto const& c = configs[i];
         outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),
                              models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular,
-                             c.advance.legacy_cn);
+                             c.advance.legacy_cn,c.advance.regular_translation);
     }
     double const inlet = config.advance.inlet_velocity;
     std::vector<BodyMotion> prescribed(count);
@@ -844,6 +917,7 @@ void run()
             outputs[i].append(step,time,motion,one,scale,inlet,radius,shafts[i],
                               c.coupling ? &history[i].accepted : nullptr,loads[i].projected_area);
         }
+        write_surface_output(advance,config,step,time);
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);
         }

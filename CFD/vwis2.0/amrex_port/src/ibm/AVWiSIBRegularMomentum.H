@@ -7,7 +7,9 @@ namespace avwis::ibm::detail {
 
 // Original -second_order 1, -imm 1 on a uniform Cartesian grid. The
 // pressure gradient and old RHS are held fixed throughout Picard iteration.
-// Inputs and accepted history are immutable. All other fields are scratch.
+// Inputs and accepted history are immutable. The caller stages the trial
+// velocity and flux, including any updated wall samples. Only regular-cell
+// values change during the iteration. Both RHS fields are scratch.
 void predict_regular_cn(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                         amrex::Array<amrex::MultiFab,3> const& old_flux,
                         amrex::MultiFab const& old_velocity, amrex::MultiFab const& old_pressure,

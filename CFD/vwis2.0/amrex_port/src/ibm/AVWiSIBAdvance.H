@@ -14,6 +14,9 @@ class MetricData;
 
 namespace avwis::ibm {
 
+struct SurfaceFrame;
+enum class SurfaceFormat;
+
 namespace detail {
 struct AdvanceImpl;
 }
@@ -32,6 +35,11 @@ struct BodyMotion {
     Rotor rotor{};
 };
 
+// Both translation options require a single closed body and fixed cell tags.
+// NativeReplay reproduces -fsi 1 startup only, without moving-wall feedback.
+// MovingWall resamples from the accepted field on every trial before CN.
+enum class RegularTranslation { Disabled, MovingWall, NativeReplay };
+
 struct AdvanceOptions {
     double inlet_velocity = 1;
     double viscosity = 0.01;
@@ -48,7 +56,7 @@ struct AdvanceOptions {
     // Experimental single-body scheme. Carry relative face flux through
     // a contracting layer and project with the implicit mirror diagonal.
     bool mirror_remap = false;
-    // Fixed single-body VWiS projection on tag 0. The default regular
+    // Fixed-mask VWiS projection on tag 0. The default regular
     // startup preserves the uniform seed after the first IBM interpolation.
     bool legacy_regular = false;
     bool projected_regular_start = false;
@@ -56,6 +64,8 @@ struct AdvanceOptions {
     bool legacy_cn = false;
     double momentum_tolerance = 1.e-12;
     int momentum_max_iterations = 40;
+    RegularTranslation regular_translation = RegularTranslation::Disabled;
+    bool surface_statistics = false; // Fixed single-body, uniform fluid projection only.
 };
 
 struct AdvanceReport {
@@ -114,7 +124,8 @@ public:
     Advance(Advance const&) = delete;
     Advance& operator=(Advance const&) = delete;
 
-    // Initialize uniform inflow. The fixed-mask option can defer the first projection.
+    // Initialize uniform inflow. Regular translation starts with zero
+    // displacement and wall speed and defers the first projection.
     AdvanceReport initialize(double dt, Vec const& displacement = {0,0,0},
                              Vec const& wall_velocity = {0,0,0}, Rotor const& rotor = {});
     // A failed projection leaves all public state at the last accepted step.
@@ -138,6 +149,11 @@ public:
     void accept_trial();
     void reject_trial() noexcept;
 
+    // Optional stationary surface observations. Step zero is a snapshot
+    // and does not contribute to the positive-time velocity history.
+    SurfaceFrame const& surface_frame() const;
+    void write_surface(std::string const& path, amrex::Long step, double time, SurfaceFormat format);
+
     // Collective on a shared filesystem. Checkpoint requires a new directory
     // and no pending trial. Restart replaces initialize on a fresh object.
     // The caller includes dt and structure controls in signature, and encodes
@@ -152,7 +168,9 @@ public:
     // Physical halos use prescribed inflow, extrapolated outflow velocity and
     // slip at y. The default pressure halo is odd about the zero-pressure
     // outlet. With legacy_regular, the outlet pressure has zero normal
-    // gradient and forced velocities retain the initial IBM interpolation.
+    // gradient. Except in MovingWall mode, forced velocities retain the
+    // initial IBM interpolation. Both translation modes use the uniform
+    // solid seed at startup. NativeReplay retains it throughout the run.
     amrex::MultiFab const& tags() const;
     amrex::MultiFab const& velocity() const;
     amrex::MultiFab const& pressure() const;

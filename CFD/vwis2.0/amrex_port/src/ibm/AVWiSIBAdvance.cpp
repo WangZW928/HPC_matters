@@ -12,6 +12,7 @@
 #include "AVWiSIBRegularMomentum.H"
 #include "AVWiSIBWall.H"
 #include "AVWiSIBWallFunction.H"
+#include "AVWiSIBSurfaceObserver.H"
 
 #include <AMReX_Arena.H>
 #include <AMReX_BaseFab.H>
@@ -102,6 +103,7 @@ struct GeometryPlan {
     MultiFab tags;
     MultiFab distance;
     std::optional<detail::MappedLoadGrid> load_grid;
+    std::unique_ptr<detail::SurfaceObserver> observer;
     std::unique_ptr<amrex::iMultiFab> owner;
     std::unique_ptr<amrex::iMultiFab> cuts; // Three low-face bits, only for thin searches.
     std::vector<TilePlan> tiles;
@@ -116,10 +118,11 @@ struct Trial {
 };
 
 struct State {
-    void define(amrex::BoxArray const& cells, amrex::DistributionMapping const& mapping)
+    void define(amrex::BoxArray const& cells, amrex::DistributionMapping const& mapping,
+                bool observe)
     {
         velocity.define(cells,mapping,3,image_radius);
-        pressure.define(cells,mapping,1,1);
+        pressure.define(cells,mapping,1,observe ? image_radius : 1);
         for (int d = 0; d < 3; ++d) {
             flux[d].define(amrex::convert(cells,IntVect::TheDimensionVector(d)),mapping,1,1);
         }
@@ -285,7 +288,7 @@ struct detail::AdvanceImpl {
                           std::vector<Placement const*> const& active,
                           amrex::Array4<int> const& cuts) const;
     Interpolation image(IntVect const& cell, Placement const& body,
-                        amrex::Array4<int const> const& donors) const;
+                        amrex::Array4<int const> const& donors, int* triangle = nullptr) const;
     std::unique_ptr<GeometryPlan> make_mapped_geometry() const;
     std::unique_ptr<GeometryPlan> make_geometry(Motions const& motions,
                                                std::vector<double> const& radii,
@@ -303,6 +306,7 @@ struct detail::AdvanceImpl {
     double validate_motion(std::size_t id, BodyMotion const& motion) const;
     Trial prepare_trial(Motions const& motions, std::vector<Recovery>& recovery,
                         amrex::Long& recovery_fallbacks) const;
+    void refresh_translation(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize);
     void step_regular(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize,
                       Real dt, AdvanceReport& report);
     AdvanceReport step(bool initialize, double dt, Motions motions);
@@ -348,6 +352,12 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || !std::isfinite(options.projection_tolerance) || options.projection_tolerance <= 0
         || options.projection_max_iterations < 1) {
         throw std::invalid_argument("Invalid IBM advance options");
+    }
+    auto const translation = options.regular_translation;
+    if (translation != RegularTranslation::Disabled &&
+        (!options.legacy_cn || !options.legacy_regular || options.projected_regular_start ||
+         (translation != RegularTranslation::MovingWall && translation != RegularTranslation::NativeReplay))) {
+        throw std::invalid_argument("regular translation requires legacy_regular, legacy_cn and uniform startup");
     }
     if (options.legacy_cn && (!options.legacy_regular || options.projected_regular_start ||
         !std::isfinite(options.momentum_tolerance) || options.momentum_tolerance <= 0 ||
@@ -415,8 +425,13 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
             throw std::invalid_argument("IBM grid spacing produces nonrepresentable metrics");
         }
     }
-    accepted.define(cells,mapping);
-    candidate.define(cells,mapping);
+    if (options.surface_statistics && (bodies.size() != 1 || bodies.front().thin ||
+        options.legacy_regular || options.mirror_remap || options.viscosity <= 0)) {
+        throw std::invalid_argument("Surface statistics require one closed stationary body, fluid projection "
+                                    "and positive viscosity without mirror remap");
+    }
+    accepted.define(cells,mapping,options.surface_statistics);
+    candidate.define(cells,mapping,options.surface_statistics);
     if (options.mirror_remap) {
         for (int d = 0; d < 3; ++d) mobility[d].define(candidate.flux[d].boxArray(),mapping,1,0);
     }
@@ -601,11 +616,12 @@ amrex::Long detail::AdvanceImpl::mark_thin(TilePlan& tile, amrex::Box const& val
 }
 
 Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& body,
-                                         amrex::Array4<int const> const& donors) const
+                                         amrex::Array4<int const> const& donors, int* triangle) const
 {
     const auto& pose = body.pose;
     const auto point = reference_point(cell,body);
     const auto wall = bodies[body.id].surface->nearest(point);
+    if (triangle) *triangle = wall.face;
     const Vec offset{point[0] - wall.point[0],point[1] - wall.point[1],point[2] - wall.point[2]};
     auto const normal = pose.rotating ? pose.vector(wall.normal) : wall.normal;
     auto const arm = pose.rotating ? pose.vector(offset) : offset;
@@ -694,8 +710,14 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     recovery.resize(next->tiles.size());
     // Aggregate counts, failure flag, added forcing cells, then three
     // counts per body (solid cells, forced cells, thin faces).
-    std::vector<amrex::Long> totals(10+3*bodies.size());
+    // Also reduce any change in the complete regular/forced/solid mask,
+    // failed translation stencil and coincidence with a thin sheet.
+    bool const translate = options.regular_translation != RegularTranslation::Disabled;
+    std::size_t const changed = 9+3*bodies.size(), missing = changed+1;
+    std::vector<amrex::Long> totals(missing+2);
     std::vector<Placement const*> active;
+    std::vector<SurfaceSite> sites;
+    std::vector<DonorIndices> observer_indices;
     for (amrex::MFIter mfi(next->tags); mfi.isValid(); ++mfi) {
         const int local = mfi.LocalIndex();
         auto& tile = next->tiles[local];
@@ -755,6 +777,9 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         std::vector<IntVect> revealed;
         for (amrex::BoxIterator bit(valid); bit.ok(); ++bit) {
             const auto p = bit();
+            if (translate && plan && tags(p) != (had_tags ? old_tags(p) : regular_cell)) {
+                ++totals[changed];
+            }
             if (tags(p) == solid_cell) {
                 ++totals[2];
                 ++totals[9+3*tags(p,1)];
@@ -775,8 +800,35 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
                         totals[11+3*tags(p,1)] += (mask >> d)&1;
                     }
                 }
-                if (options.legacy_regular) continue; // use the native stencil at initialization only
-                forced.push_back(image(p,placements[tags(p,1)],tags));
+                if (translate) {
+                    // IBMSearchAdvanced refreshes the geometry on translation.
+                    // For -fsi 1 the first intercepted triangle is retained
+                    // even if a donor is itself forced. It must be sampled
+                    // out of place, never from another in-flight update.
+                    auto const x = reference_point(p,placements.front());
+                    auto const hit = bodies.front().surface->nearest(x);
+                    Vec const arm{x[0]-hit.point[0],x[1]-hit.point[1],x[2]-hit.point[2]};
+                    auto const s = regular_stencil(p,spacing,arm);
+                    if (s.method != ImageMethod::triangle || !(s.sc > s.sb) || !std::isfinite(s.sc) ||
+                        p[0] == geometry.Domain().smallEnd(0) || p[0] == geometry.Domain().bigEnd(0) ||
+                        p[1] == geometry.Domain().smallEnd(1) || p[1] == geometry.Domain().bigEnd(1)) {
+                        ++totals[missing];
+                    } else {
+                        forced.push_back({p,s,0,0,0,{},s.sb});
+                    }
+                    continue;
+                }
+                if (options.legacy_regular) continue; // fixed-body initialization owns its stencils
+                int triangle = -1;
+                forced.push_back(image(p,placements[tags(p,1)],tags,
+                                       options.surface_statistics ? &triangle : nullptr));
+                if (options.surface_statistics) {
+                    auto const& stencil = forced.back().stencil;
+                    if (stencil.method != ImageMethod::wall_value) {
+                        sites.push_back({triangle,stencil.sb,stencil.sc,stencil.weights});
+                        observer_indices.push_back({local,stencil.donors});
+                    }
+                }
                 totals[5] += forced.back().stencil.method != ImageMethod::triangle;
             } else {
                 ++totals[0];
@@ -793,7 +845,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             });
         }
 
-        if (!revealed.empty()) {
+        if (!translate && !revealed.empty()) {
             totals[3] += amrex::Long(revealed.size());
             // A recovered value cannot read either a former solid or a donor
             // that has just been covered. The accepted velocity is read-only.
@@ -817,6 +869,12 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         }
     }
     amrex::ParallelDescriptor::ReduceLongSum(totals.data(),int(totals.size()));
+    if (totals[changed]) {
+        throw std::invalid_argument("regular translation requires fixed cell tags");
+    }
+    if (totals[missing]) {
+        throw std::invalid_argument("regular translation requires resolved interior interpolation stencils");
+    }
     if (totals.back()) {
         throw std::invalid_argument("Open thin IBM surface coincides with a cell center");
     }
@@ -843,6 +901,11 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             auto const& tags = next->tiles[local].host_tags;
             return tags.isAllocated() ? tags.const_array() : amrex::Array4<int const>{};
         },options.legacy_regular);
+    }
+    if (options.surface_statistics) {
+        SurfaceStatsOptions const stats{options.viscosity,options.wallfunction,options.roughness_size};
+        next->observer = std::make_unique<SurfaceObserver>(bodies.front().surface->surface(),stats,
+                                                          sites,observer_indices);
     }
     next->counts.thin_forced = totals[8];
     next->counts.fluid = totals[0];
@@ -1105,7 +1168,14 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& displacement = motion.displacement;
     auto const& wall = motion.wall_velocity;
     auto const& rotor = motion.rotor;
-    if (options.legacy_regular && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
+    if (options.surface_statistics && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
+        throw std::invalid_argument("Surface statistics require a stationary body at its reference pose");
+    }
+    if (options.regular_translation != RegularTranslation::Disabled && rotor.enabled) {
+        throw std::invalid_argument("regular translation requires a nonrotating body");
+    }
+    if (options.legacy_regular && options.regular_translation == RegularTranslation::Disabled &&
+        (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
         throw std::invalid_argument("legacy_regular requires a stationary body at its reference pose");
     }
     if (metric && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
@@ -1185,17 +1255,43 @@ Trial detail::AdvanceImpl::prepare_trial(Motions const& motions, std::vector<Rec
     return trial;
 }
 
+// VWiS writes Ucat while reading the separate local lUcat. Both modes
+// reproduce this at startup, retaining the uniform interior until the
+// first recovery. MovingWall then repeats the boundary operation using
+// accepted samples and the candidate geometry, once per trial.
+void detail::AdvanceImpl::refresh_translation(GeometryPlan const& geometry_plan,
+                                              WallTable const& walls, bool initialize)
+{
+    auto& state = candidate;
+    auto const& tags = geometry_plan.tags;
+    if (initialize) start.FillBoundary(0,3,IntVect(1),geometry.periodicity());
+    auto const& source = initialize ? start : accepted.velocity;
+    for (amrex::MFIter mfi(state.velocity); mfi.isValid(); ++mfi) {
+        auto const wall = walls.view(mfi);
+        if (!initialize) {
+            auto const mask = tags.const_array(mfi);
+            auto const u = state.velocity.array(mfi);
+            amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i,int j,int k,int n) noexcept {
+                if (mask(i,j,k) == solid_cell) u(i,j,k,n) = wall.first.base[n];
+            });
+        }
+        apply_interpolation(state.velocity,source,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,wall,{});
+    }
+    refresh_regular_faces(geometry,tags,state.flux,state.velocity);
+    if (initialize) recover_regular(geometry,tags,state.flux,state.velocity,true);
+}
+
 // The pressure time level follows Integrator::FormFunction and UpdatePressure.
-// The transport/viscosity increment is still the explicit Cartesian predictor.
 void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTable const& walls,
                                        bool initialize, Real dt, AdvanceReport& report)
 {
     auto const& tags = geometry_plan.tags;
     auto& state = candidate;
+    bool const translate = options.regular_translation != RegularTranslation::Disabled;
     state.pressure.setVal(0);
     if (initialize) {
         // The original IBM interpolation sees uniform velocity even in the
-        // solid. Contra2Cart clears solid velocity after updating forced faces.
+        // solid. Contra2Cart clears the interior only in stationary mode.
         state.velocity.setVal(0);
         state.velocity.setVal(options.inlet_velocity,0,1,options.legacy_cn ? 0 : state.velocity.nGrow());
         // Preserve the padded restart before the first Cartesian sweep.
@@ -1203,10 +1299,21 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
         for (int d = 0; d < 3; ++d) {
             state.flux[d].setVal(d == 0 ? area[d]*options.inlet_velocity : 0);
         }
-        auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
-                                                *bodies.front().surface);
-        report.regular_rejected_stencils = initial.rejected;
+        if (translate) {
+            refresh_translation(geometry_plan,walls,true);
+        } else {
+            auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
+                                                    *bodies.front().surface);
+            report.regular_rejected_stencils = initial.rejected;
+        }
     } else if (options.legacy_cn) {
+        for (int d = 0; d < 3; ++d) MultiFab::Copy(state.flux[d],accepted.flux[d],0,0,1,0);
+        MultiFab::Copy(state.velocity,accepted.velocity,0,0,3,0);
+        if (options.regular_translation == RegularTranslation::MovingWall) {
+            refresh_translation(geometry_plan,walls,false);
+        }
+        // NativeReplay follows FSI::CalculatePosition, which repeats the
+        // search but never calls IBMInterpolationAdvanced after startup.
         predict_regular_cn(geometry,tags,accepted.flux,accepted.velocity,accepted.pressure,
                            accepted.cn_seed,options,dt,start,predicted,state.flux,state.velocity,report);
     } else {
@@ -1253,7 +1360,7 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
         budget = project_regular(geometry,tags,state.flux,state.pressure,dt,
                                  options.projection_tolerance,options.projection_max_iterations);
         if (!initialize) MultiFab::Add(state.pressure,accepted.pressure,0,0,1,0);
-        recover_regular(geometry,tags,state.flux,state.velocity);
+        recover_regular(geometry,tags,state.flux,state.velocity,translate);
     } else {
         budget = regular_seed_report(geometry,tags,state.flux,state.pressure,dt);
     }
@@ -1283,6 +1390,10 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     }
     std::vector<Recovery> recovery;
     amrex::Long recovery_fallbacks = 0;
+    if (initialize && options.regular_translation != RegularTranslation::Disabled &&
+        motions.size() == 1 && (motions.front().displacement != Vec{} || motions.front().wall_velocity != Vec{})) {
+        throw std::invalid_argument("regular translation requires zero initial displacement and velocity");
+    }
     auto trial = prepare_trial(motions,recovery,recovery_fallbacks);
     auto const& geometry_plan = trial.updated ? *trial.updated : *plan;
     AdvanceReport report = geometry_plan.counts;
@@ -1313,6 +1424,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             predict_momentum(geometry_plan,walls,dt);
         }
         predicted.FillBoundary(geometry.periodicity(),false);
+        if (geometry_plan.observer) geometry_plan.observer->capture(predicted);
         MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
         for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
             apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
@@ -1383,6 +1495,9 @@ Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
               surface,options)
 {
     detail::require_mapped_epoch(metric,expected_epoch);
+    if (options.surface_statistics) {
+        throw std::invalid_argument("Surface statistics require a uniform Cartesian grid");
+    }
     if (options.legacy_regular || options.projected_regular_start) {
         throw std::invalid_argument("Mapped IBM advance cannot use legacy_regular");
     }
@@ -1469,6 +1584,15 @@ void Advance::accept_trial()
 {
     impl_->require_trial();
     auto& next = *impl_->pending;
+    if (impl_->options.surface_statistics) {
+        auto& geometry = next.updated ? *next.updated : *impl_->plan;
+        try {
+            geometry.observer->accept(impl_->candidate.velocity,impl_->candidate.pressure,!impl_->plan);
+        } catch (...) {
+            impl_->pending.reset();
+            throw;
+        }
+    }
     std::swap(impl_->accepted,impl_->candidate);
     if (next.updated) impl_->plan = std::move(next.updated);
     impl_->accepted_motions = std::move(next.motions);
@@ -1476,11 +1600,29 @@ void Advance::accept_trial()
     impl_->pending.reset();
 }
 
+SurfaceFrame const& Advance::surface_frame() const
+{
+    impl_->require_initialized();
+    if (!impl_->plan->observer) throw std::logic_error("IBM surface statistics are disabled");
+    return impl_->plan->observer->statistics.accepted_frame();
+}
+
+void Advance::write_surface(std::string const& path, amrex::Long step, double time, SurfaceFormat format)
+{
+    impl_->require_initialized();
+    if (!impl_->plan->observer) throw std::logic_error("IBM surface statistics are disabled");
+    if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before surface output");
+    auto& stats = impl_->plan->observer->statistics;
+    if (step != stats.history_steps()) throw std::invalid_argument("IBM surface output step mismatch");
+    stats.write_accepted(path,step,time,format);
+}
+
 void Advance::checkpoint(std::string const& path, std::string const& signature,
                          std::string const& extra) const
 {
     impl_->require_initialized();
     if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
+    if (impl_->options.surface_statistics) throw std::logic_error("IBM statistics checkpoints are unsupported");
     if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before checkpointing");
     auto const& state = impl_->accepted;
     detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra,state.cn_seed},
@@ -1491,6 +1633,7 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
 std::string Advance::restart(std::string const& path, std::string const& signature)
 {
     if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
+    if (impl_->options.surface_statistics) throw std::logic_error("IBM statistics checkpoints are unsupported");
     if (impl_->plan) throw std::logic_error("IBM restart requires an uninitialized flow");
 
     // Read into scratch space. The pose determines the mask and all stencils
@@ -1503,6 +1646,21 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     std::vector<Recovery> recovery;
     amrex::Long fallbacks = 0;
     auto trial = impl_->prepare_trial(metadata.motions,recovery,fallbacks);
+    if (impl_->options.regular_translation != RegularTranslation::Disabled) {
+        auto const& motion = metadata.motions.front();
+        if (metadata.cn_seed && (motion.displacement != Vec{} || motion.wall_velocity != Vec{})) {
+            throw std::invalid_argument("regular translation requires zero initial displacement and velocity");
+        }
+        if (motion.displacement != Vec{}) {
+            // A restart can change the box layout. Rebuild the reference
+            // mask on this layout before accepting a nonzero saved pose.
+            auto zero = impl_->prepare_trial(Motions(1),recovery,fallbacks);
+            MultiFab::Subtract(zero.updated->tags,trial.updated->tags,0,0,1,0);
+            if (zero.updated->tags.norm0(0) != 0) {
+                throw std::invalid_argument("regular translation requires fixed cell tags");
+            }
+        }
+    }
     Real const inlet = impl_->options.inlet_velocity;
     state.cn_seed = metadata.cn_seed;
     if (state.cn_seed) MultiFab::Copy(impl_->start,state.velocity,0,0,3,1);

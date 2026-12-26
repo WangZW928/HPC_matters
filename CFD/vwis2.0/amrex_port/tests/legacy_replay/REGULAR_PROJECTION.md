@@ -132,10 +132,11 @@ python3 -B "$port/cases/ibm/make_cylinder.py" cylinder.ucd
   ibm.max_grid_size=8 ibm.restart=first
 ```
 
-The experimental setting requires one stationary closed surface at its
-reference pose and equal Cartesian cell widths. Prescribed motion, rotors,
-FSI, multiple bodies, thin sheets, wall functions, mirror remapping and
-increment modes are excluded. The fixed mask is checked on construction
+The stationary case requires one closed surface at its reference pose and
+equal Cartesian cell widths. Prescribed motion, rotors, multiple bodies,
+thin sheets, wall functions, mirror remapping and increment modes are
+excluded. The translating experiment below uses separate FSI startup and
+wall rules. The fixed mask is checked on construction
 and on restart. Every regular cell must reach the complete outlet through
 regular faces, and the periodic masks must match. The two regular startup
 settings have different checkpoint signatures. Omit `ibm.regular_start`
@@ -151,7 +152,7 @@ increment as the initial pressure. Subsequent steps leave forced velocities
 and nonregular face histories unchanged except for the IBM flux repair.
 The momentum predictor subtracts the accepted pressure gradient on regular
 pairs. The new pressure is the previous pressure plus the regular increment.
-The outlet pressure halo reflects a zero normal gradient. The explicit
+The outlet pressure halo reflects a zero normal gradient. The default explicit
 advection and viscosity predictor differs from the native implicit
 Crank–Nicolson iteration. Matching the isolated projection with a shared
 predictor does not imply identical downstream flow or force histories.
@@ -175,3 +176,79 @@ between forced and solid cells. These faces are outside the pressure domain.
 The `avwis_ibm_regular_flow` test checks the CSV, both startup options,
 changed block sizes, restart at steps 0 and 1, incompatible configurations
 and rollback after a failed projection.
+
+## Translating cylinder with a fixed mask
+
+Use a fresh work directory. The case below starts at rest and translates
+along x. It uses the native grid-face loads and the original per-axis force
+normalization. The surface, time step, inlet and viscosity come from the
+stationary input. The FSI options replace its stationary body model.
+
+```sh
+python3 -B "$port/cases/ibm/make_cylinder.py" cylinder.ucd
+"$build/avwis_ibm_flow" "$port/cases/ibm/static_cylinder.in" \
+  ibm.steps=4 ibm.output=moving.csv ibm.fsi=1 "ibm.dgf=1 0 0" \
+  ibm.red_vel=2 ibm.damp=0.1 ibm.mu_s=0.01 ibm.legacy_force_scaling=1 \
+  ibm.str=24 ibm.str_tol=1e-9 ibm.aitken=1 ibm.relaxation=0.7 \
+  ibm.projection_scheme=legacy_regular ibm.momentum_scheme=legacy_cn \
+  ibm.load_scheme=legacy_faces ibm.regular_translation=moving_wall
+```
+
+Both translation modes require zero initial displacement and speed, uniform
+startup, one closed body, and the same 0/1/3 tags at every accepted and
+trial pose. A change to any cell tag fails the trial. The permitted
+displacement depends on the surface and the grid. Prescribed translation,
+rotation, projected startup and explicit momentum are excluded. The
+translation mode is required explicitly and is part of the checkpoint
+signature.
+
+For the native `-fsi 1` seed, interpolation reads the independent uniform
+field, including forced and solid donors. Recovery retains the solid
+velocity. At step 0 pressure is zero and the flow has yet to be projected.
+Both modes carry the accepted pressure and reflected inlet history into
+the Crank–Nicolson momentum iteration.
+
+* `moving_wall` evaluates wall interpolation for every trial at its new
+  displacement and speed. It samples the last accepted velocity, sets the
+  solid speed to the trial wall speed, and refreshes faces touching forced
+  cells. Each trial uses the same accepted right-hand side. The CSV field
+  `regular_native_replay` is zero.
+* `native_replay` is a weak-coupling diagnostic restricted to `ibm.str=1`.
+  The native driver repeats the search without reapplying wall
+  interpolation after startup. This mode retains the initial forced and
+  solid velocities. The log carries a warning and `regular_native_replay`
+  is one on every row. Use `moving_wall` to measure velocity feedback.
+
+Both modes advance the structure's two physical history levels once per
+accepted step. The weak step uses the previous accepted load. Strong
+coupling checks the unrelaxed structural defect for the measured trial
+load against `ibm.str_tol`. The original driver leaves the translation
+history stale and can exit with an above-tolerance change. Differences
+from that trajectory are expected even with identical fluid loads.
+
+### Paired audit
+
+The CTest `avwis_ibm_regular_fsi` checks both modes, the closed-form BDF2
+response, the measured defect, load changes, and restarts at the seed and
+at step 2 with a new box layout. It exercises failed momentum and coupling
+iterations and a changed tag. Only accepted CSV rows may survive these
+failures. For per-step comparisons, supply the verified four-step native
+outputs of `native_fsi.py` and a new output directory.
+
+```sh
+python3 -B "$port/tests/ibm/regular_fsi_audit.py" \
+  --exe "$build/avwis_ibm_flow" --work "$paired" \
+  --weak "$native_weak/fsi.json" --strong "$native_strong/fsi.json"
+```
+
+The native streamwise z axis corresponds to x here. The files
+`comparison.json` (moving wall, weak and strong) and `replay.json`
+(diagnostic, weak only) report signed AMReX minus native displacement,
+speed and structural force. The force is the input to the structure, so
+the weak entry for step n uses the load at n−1. Feed `comparison.json` to
+`history_replay.py` to separate the effects of history and load replacement
+at fixed recorded forces. The first weak update and the four diagnostic
+weak loads must lie within half a digit of the native `%.6e` output.
+The absolute force limits are `5e-8`, `5e-5`, `5e-8`, `5e-8`, respectively.
+The moving-wall force history and later structural comparisons quantify
+differences and do not certify matching coupled solutions.

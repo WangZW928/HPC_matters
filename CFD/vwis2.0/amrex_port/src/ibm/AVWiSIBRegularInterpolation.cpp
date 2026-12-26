@@ -79,7 +79,8 @@ Areas validate(amrex::Geometry const& geometry, MultiFab const& tags,
     return area;
 }
 
-void recover(MultiFab const& tags, Faces const& flux, MultiFab& velocity, Areas const& area)
+void recover(MultiFab const& tags, Faces const& flux, MultiFab& velocity, Areas const& area,
+             bool retain_solid)
 {
     for (amrex::MFIter mfi(velocity); mfi.isValid(); ++mfi) {
         auto const u = velocity.array(mfi);
@@ -88,7 +89,7 @@ void recover(MultiFab const& tags, Faces const& flux, MultiFab& velocity, Areas 
         for (int d = 0; d < 3; ++d) q[d] = flux[d].const_array(mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i,int j,int k,int n) noexcept {
             IntVect const cell(i,j,k);
-            if (t(cell) == forced_cell) return;
+            if (t(cell) == forced_cell || (retain_solid && t(cell) == solid_cell)) return;
             auto hi = cell;
             ++hi[n];
             u(cell,n) = t(cell) == solid_cell ? Real(0) : Real(.5)*(q[n](cell)+q[n](hi))/area[n];
@@ -127,7 +128,7 @@ ImageStencil regular_stencil(IntVect const& cell, Vec const& spacing,
                 p[a] += sign_a*(tri[n]%3-1);
                 p[b] += tri[n]/3-1;
                 s.donors[n] = p;
-                if (tags(p) != regular_cell) s.method = ImageMethod::wall_value;
+                if (tags && tags(p) != regular_cell) s.method = ImageMethod::wall_value;
             }
             return s;
         }
@@ -207,7 +208,17 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
             }
         });
     }
-    velocity.FillBoundary(geometry.periodicity());
+    refresh_regular_faces(geometry,tags,flux,velocity);
+    recover(tags,flux,velocity,area,false);
+    return {totals[0],totals[1]};
+}
+
+void refresh_regular_faces(amrex::Geometry const& geometry, MultiFab const& tags,
+                           Faces& flux, MultiFab& velocity)
+{
+    auto const area = validate(geometry,tags,flux,velocity);
+    auto const& domain = geometry.Domain();
+    velocity.FillBoundary(0,3,IntVect(1),geometry.periodicity());
     for (int d = 0; d < 3; ++d) {
         for (amrex::MFIter mfi(flux[d]); mfi.isValid(); ++mfi) {
             auto const u = velocity.const_array(mfi);
@@ -226,14 +237,12 @@ RegularInterpolationReport initialize_regular(amrex::Geometry const& geometry,
         }
         flux[d].OverrideSync(geometry.periodicity());
     }
-    recover(tags,flux,velocity,area);
-    return {totals[0],totals[1]};
 }
 
 void recover_regular(amrex::Geometry const& geometry, MultiFab const& tags,
-                     Faces const& flux, MultiFab& velocity)
+                     Faces const& flux, MultiFab& velocity, bool retain_solid)
 {
-    recover(tags,flux,velocity,validate(geometry,tags,flux,velocity));
+    recover(tags,flux,velocity,validate(geometry,tags,flux,velocity),retain_solid);
 }
 
 } // namespace avwis::ibm::detail
