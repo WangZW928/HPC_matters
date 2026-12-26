@@ -24,15 +24,19 @@ def envelope(r):
     return np.maximum(1-np.sum(r*r, axis=-1)/RADIUS**2, 0.)
 
 
-def balancing_force(points, speed):
+def vortex_advection(points, speed):
     # Prescribed source cancels the continuous material acceleration of
     # U + w(r) J r. The predictor must still evaluate discrete convection.
     r = points-CENTER
     a = envelope(r)
     omega = STRENGTH*a**5
     transport = -10*STRENGTH*a**4*(r @ speed)/RADIUS**2
-    advection = (omega[:, None]*rotate(speed) + transport[:, None]*rotate(r)
-                 - (omega**2)[:, None]*r)
+    return (omega[:, None]*rotate(speed) + transport[:, None]*rotate(r)
+            - (omega**2)[:, None]*r)
+
+
+def balancing_force(points, speed):
+    advection = vortex_advection(points, speed)
     x, y = points.T
     return advection - np.column_stack((3*x*x+y, 3*y*y+x))
 

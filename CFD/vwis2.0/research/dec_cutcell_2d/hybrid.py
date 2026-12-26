@@ -39,6 +39,18 @@ class Face:
     dofs: np.ndarray
 
 
+@dataclass
+class Transport:
+    ids: np.ndarray
+    old: np.ndarray
+    new: np.ndarray
+    volumes: np.ndarray
+    centroids: np.ndarray
+    sides: list
+    flux: dict
+    impulse: dict
+
+
 def read_geometry(exe, n, center, shift):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"slab"
@@ -46,7 +58,7 @@ def read_geometry(exe, n, center, shift):
                         f"x={center[0]}", f"y={center[1]}", f"dx={shift[0]}",
                         f"dy={shift[1]}"], check=True, stdout=subprocess.DEVNULL)
         lines = path.read_text().splitlines()
-    cells, faces, uses = [], {}, {}
+    cells, faces, uses, areas = [], {}, {}, []
     full_centers, end_cells = [], {}
     ndof = sum(s.startswith('C ') for s in lines)
     for line in lines:
@@ -59,6 +71,7 @@ def read_geometry(exe, n, center, shift):
                 full_centers.append(((key % n + 0.5)/n, (key // n + 0.5)/n))
             if abs(values[1]*n*n-1) < 1e-12:
                 end_cells[len(cells)] = (key % n, key // n)
+            areas.append((key, values[0], values[1]))
             sides = []
             cells.append((values[1]-values[0], sides))
             continue
@@ -88,7 +101,7 @@ def read_geometry(exe, n, center, shift):
         faces[key] = Face(normal, points, w, trace, dofs)
         sides.append((key, 1))
     check(all(count == (2 if key >= 0 else 1) for key, count in uses.items()), "unpaired face")
-    return cells, faces, ndof, np.asarray(full_centers), end_cells
+    return cells, faces, ndof, np.asarray(full_centers), end_cells, areas
 
 
 def basis(xy):
@@ -188,15 +201,17 @@ def recover_velocity(end_cells, cells, faces, flux, dt):
 
 def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
                predictor=None, potential_scale=1., reference_flux=None,
-               return_velocity=False, return_correction=False):
+               return_velocity=False, return_correction=False, return_transport=False):
     check(order in (1, 2) and degree in (2, 3) and dt > 0, "invalid case")
     check(potential_scale > 0, "invalid potential scale")
-    cells, faces, ndof, donors, end_cells = read_geometry(exe, n, center, shift)
+    cells, faces, ndof, donors, end_cells, areas = read_geometry(exe, n, center, shift)
     sample = predictor(donors, shift/dt, dt) if predictor is not None else None
     wall_error = wall_length = 0.
     count = len(cells)
     rhs = np.zeros((ndof, 3))
     volumes, target = np.zeros(count), np.zeros(count)
+    if return_transport:
+        centroids = np.empty((count, 2))
     data, rows, cols, blocks = [], [], [], []
     patch = gcl = 0.
     predicted, uniform, neumann = {}, {}, {}
@@ -229,6 +244,8 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
     for i, (dv, sides) in enumerate(cells):
         (matrix, volumes[i], origin, scale, m, third, defect,
          incidence, metric) = local_hodge(sides, faces, order)
+        if return_transport:
+            centroids[i] = origin+scale*m[:2]
         patch = max(patch, defect)
         target[i] = (dt*potential_scale)*exact_mean(origin, scale, m, third, degree)
         indices = np.concatenate([[i]]+[faces[k].dofs for k, _ in sides])
@@ -318,8 +335,17 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
     if sample is not None:
         check(wall_length > 0, "no swept boundary")
         result.update(donors=len(donors), wall_rms=np.sqrt(wall_error/wall_length))
-    if return_velocity:
+    if return_velocity or return_transport:
         accepted = {k: predicted[k]+v[0] for k, v in shared.items()}
+    if return_transport:
+        # For unit density the potential is -dt^2 p. The first trace
+        # coefficient is its face mean, including on the swept wall.
+        impulse = {k: (solution[f.dofs[0], 0]/dt)*f.weights.sum()*f.normal
+                   for k, f in faces.items()}
+        ids, old, new = map(np.asarray, zip(*areas))
+        result['transport'] = Transport(ids, old, new, volumes, centroids,
+                                        [s for dv, s in cells], accepted, impulse)
+    if return_velocity:
         result['velocity'] = recover_velocity(end_cells, cells, faces, accepted, dt)
     if return_correction:
         flux = {k: v[0] for k, v in shared.items()}
