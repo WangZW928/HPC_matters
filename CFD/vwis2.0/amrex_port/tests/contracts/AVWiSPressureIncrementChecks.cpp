@@ -49,22 +49,31 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
           "requires incremental_pressure and 2..64 steps");
     auto const domain=m_geom.Domain();auto const h=m_metric_data.logical_grid().spacing;
     constexpr amrex::Real w=6.283185307179586476925286766559;
+    auto const stretch = m_mapping_operator.analytic_parameters.stretch;
+    bool const shear = m_mapping_operator.mapping_type == "analytic_shear";
+    bool const stretched = shear && stretch != amrex::Array<amrex::Real,3>{0,0,0};
     for (amrex::MFIter mfi(m_ucat,amrex::TilingIfNotGPU());mfi.isValid();++mfi) {
         auto const u=m_ucat.array(mfi);
         amrex::ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-            auto const a=std::sin(w*((i+0.5)*h[0]+(j+0.5)*h[1]));
-            auto const b=std::cos(w*((i+0.5)*h[0]-(k+0.5)*h[2]));
+            // Use physical midpoints between mapped vertices for both waves.
+            amrex::Real x=(i+0.5)*h[0], y=(j+0.5)*h[1], z=(k+0.5)*h[2];
+            if (stretched) {
+                x += stretch[0]*std::sin(w*x)*std::cos(0.5*w*h[0])/w;
+                y += stretch[1]*std::sin(w*y)*std::cos(0.5*w*h[1])/w;
+                z += stretch[2]*std::sin(w*z)*std::cos(0.5*w*h[2])/w;
+            }
+            auto const a=std::sin(w*(x+y));
+            auto const b=std::cos(w*(x-z));
             u(i,j,k,0)=0.35+0.1*a+0.03*b;u(i,j,k,1)=0.05*a;u(i,j,k,2)=a+0.07*b;
         });
     }
     m_p.setVal(0);m_phi.setVal(0);mark_valid_modified();sync_ucont_from_ucat();
     // Initialization projection is a velocity operation, not a time increment.
-    // Restore the requested contract and explicitly start P^0=Phi^0=0.
+    // Start at P^0=Phi^0=0 after making the initial faces solenoidal.
     ProjectionDiagnostics initial;
-    bool const shear=m_mapping_operator.mapping_type=="analytic_shear";
     bool startup_control = false;
     amrex::ParmParse(avwis_input_namespace()).query("pressure_increment_startup_control", startup_control);
-    check(!startup_control || shear, "startup control requires the affine-shear reference");
+    check(!startup_control || shear, "startup control requires the shear reference");
     constexpr amrex::Real startup_rhs_budget = 1e-8;
     amrex::Real original_startup_rhs = 0;
     amrex::Real original_full_residual = 0;
@@ -75,8 +84,29 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
             unprojected_velocity.define(m_ba,m_dm,3,m_nghost);
             amrex::MultiFab::Copy(unprojected_velocity,m_ucat,0,0,3,m_nghost);
         }
-        m_mapping_operator.pressure_contract="instantaneous_pressure";
-        initial=m_solver.project_mapped(1.0);
+        // Use the integrated net flux for a velocity potential at unit
+        // scale. No instantaneous-pressure contract or time step is needed.
+        auto project_initial = [&](DeferredProjectionAccuracy accuracy) {
+            amrex::Array<amrex::MultiFab const*,3> const faces{
+                &m_ucont[0], &m_ucont[1], &m_ucont[2]};
+            compute_metric_net_flux(faces,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs);
+            m_projection_rhs.mult(-1.,0,1,0);
+            auto const solve = solve_deferred_metric_poisson(m_phi, m_projection_rhs,
+                m_metric_data, m_metric_epoch, m_mapping_operator, m_geom,
+                *m_solver.m_deferred_workspace, nullptr, accuracy);
+            for (int d=0; d<3; ++d) {
+                auto& flux = m_solver.m_phi_operator_flux[d];
+                compute_metric_face_gradient_flux(m_phi,d,m_metric_data,m_metric_epoch,m_mapping_operator,flux);
+                amrex::MultiFab::Saxpy(m_ucont[d],-1.,flux,0,0,1,0);
+            }
+            sync_ucat_from_ucont();
+            compute_metric_divergence(faces,m_metric_data,m_metric_epoch,m_mapping_operator,m_projection_rhs);
+            ProjectionDiagnostics result;
+            result.max_divergence_after = maximum(m_projection_rhs);
+            result.full_relative_residual = solve.full_relative_residual;
+            return result;
+        };
+        initial=project_initial(DeferredProjectionAccuracy::Standard);
         original_startup_rhs = initial.max_divergence_after/dt;
         original_full_residual = initial.full_relative_residual;
         if (startup_control && original_startup_rhs > startup_rhs_budget) {
@@ -84,12 +114,11 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
             // the same nullspace compatibility check.
             amrex::MultiFab::Copy(m_ucat,unprojected_velocity,0,0,3,m_nghost);
             m_p.setVal(0);m_phi.setVal(0);mark_valid_modified();sync_ucont_from_ucat();
-            initial=m_solver.project_mapped_with_accuracy(1.0,1.0,DeferredProjectionAccuracy::Startup);
+            initial=project_initial(DeferredProjectionAccuracy::Startup);
             startup_replayed = true;
         }
         check(!startup_control || initial.max_divergence_after/dt <= startup_rhs_budget,
               "startup divergence/dt exceeds the requested budget");
-        m_mapping_operator.pressure_contract="incremental_pressure";
     } else {
         m_mapping_operator.state_contract="experimental_dual_state";
         m_mapping_operator.pressure_contract="accumulated_correction";
@@ -116,6 +145,7 @@ void AVWiSContractTestAccess::run_pressure_increment_contract(
     amrex::ParallelDescriptor::ReduceIntMin(ok);check(ok,"report open");
     if (amrex::ParallelDescriptor::IOProcessor())
         out<<"{\"schema\":\"avwis-pressure-increment-v1\",\"physical_pressure_gate\":\"NOT_TESTED\","
+           <<"\"stretch\":["<<stretch[0]<<','<<stretch[1]<<','<<stretch[2]<<"],"
            <<"\"dt\":"<<dt<<",\"steps\":"<<steps
            <<",\"ranks\":"<<amrex::ParallelDescriptor::NProcs()
            <<",\"n_cell\":["<<domain.length(0)<<','<<domain.length(1)<<','<<domain.length(2)

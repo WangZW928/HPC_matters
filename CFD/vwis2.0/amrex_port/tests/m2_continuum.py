@@ -39,6 +39,34 @@ def sample(coefficients, n):
     return values.real[..., (i+j+1) % n, (i-k) % n]
 
 
+def stretched_grid(n, stretch):
+    """Normalized physical coordinates along the three pre-shear axes."""
+    xi = np.linspace(0., 1., n+1)
+    nodes = xi+np.asarray(stretch)[:, None]*np.sin(2*np.pi*xi)/(2*np.pi)
+    dx, dy, dz = np.diff(nodes, axis=1)
+    volume = dz[:, None, None]*dy[None, :, None]*dx[None, None, :]
+    if not np.all(volume > 0) or abs(volume.sum()-1.) > 1.e-12:
+        raise ValueError("invalid stretched grid")
+    return .5*(nodes[:, 1:]+nodes[:, :-1]), volume
+
+
+def sample_stretched(coefficients, centers):
+    """Evaluate the two-phase series at mapped midpoints one x slab at a time."""
+    x, y, z = centers
+    size = coefficients.shape[-1]
+    modes = np.fft.fftfreq(size)*size
+    # The phases are 2*pi*(X+Y) and 2*pi*(X-Z). The y and z factors
+    # are reused for all slabs, avoiding a modes-by-volume temporary.
+    ex, ey, ez = [np.exp(2j*np.pi*np.outer(axis, modes)) for axis in (x, y, -z)]
+    values = np.empty((*coefficients.shape[:-2], len(z), len(y), len(x)))
+    for i, shift in enumerate(ex):
+        plane = (ey*shift) @ coefficients @ (ez*shift).T
+        if np.max(abs(plane.imag)) > 1.e-11:
+            raise ArithmeticError("lost conjugate symmetry")
+        values[..., i] = plane.real.swapaxes(-1, -2)
+    return values
+
+
 def reference(time, steps, size):
     """Return normalized Fourier coefficients of u, p and the pressure impulse."""
     if time < 0 or steps < 1 or size < 9 or size % 2 == 0:

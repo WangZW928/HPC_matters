@@ -4,7 +4,8 @@ import unittest
 import numpy as np
 
 from m2_continuum import WAVES, amplitudes, initial_pressure, reference, sample
-from m2_spatial_audit import read_fields
+from m2_continuum import sample_stretched, stretched_grid
+from m2_spatial_audit import STRETCH, read_fields, rms
 from pressure_increment_audit import startup_defect
 
 
@@ -25,6 +26,22 @@ class ContinuumTest(unittest.TestCase):
         np.testing.assert_allclose(sample(fields['pressure'], n), initial_pressure(alpha, beta),
                                    atol=1.e-14, rtol=0.)
         self.assertFalse(fields['impulse'].any())
+
+    def test_physical_midpoints_and_weighted_norm(self):
+        coeff = reference(.002, 4, 17)['velocity']
+        axes, volume = stretched_grid(8, (0., 0., 0.))
+        np.testing.assert_allclose(sample_stretched(coeff, axes), sample(coeff, 8), atol=1.e-14)
+        self.assertAlmostEqual(rms(np.arange(1536.), volume), rms(np.arange(1536.)))
+        axes, volume = stretched_grid(8, STRETCH)
+        x, y, z = axes
+        expected = initial_pressure(2*np.pi*(x[None, None, :]+y[None, :, None]),
+                                    2*np.pi*(x[None, None, :]-z[:, None, None]))
+        actual = sample_stretched(reference(0., 1, 17)['pressure'], axes)
+        np.testing.assert_allclose(actual, expected, atol=1.e-14)
+        point = np.zeros((3, 8, 8, 8))
+        point[:, 2, 3, 4] = 1.
+        self.assertAlmostEqual(rms(point.ravel(), volume)**2, volume[2, 3, 4])
+        self.assertRaises(ValueError, stretched_grid, 8, (2., 0., 0.))
 
     def test_pressure_impulse_time_layer(self):
         self.assertRaises(ValueError, reference, .002, 1, 16)
