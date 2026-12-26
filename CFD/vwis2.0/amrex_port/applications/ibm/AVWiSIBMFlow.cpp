@@ -46,6 +46,7 @@ struct Config {
     Rotor rotor{};
     double inertia = 0;
     double damping = 0;
+    int rotor_hold_steps = 1;
 };
 
 template <typename T>
@@ -141,6 +142,10 @@ Config read_config()
         if (inputs.contains("rotor_inertia")) {
             read_scalar(inputs,"rotor_inertia",config.inertia);
             read_scalar(inputs,"generator_damping",config.damping,false);
+            read_scalar(inputs,"rotor_hold_steps",config.rotor_hold_steps,false);
+            if (config.rotor_hold_steps < 1) {
+                throw std::runtime_error("IBM rotor_hold_steps must be at least one");
+            }
             if (!positive(config.inertia) || !std::isfinite(config.damping) || config.damping < 0) {
                 throw std::runtime_error("IBM rotor requires positive inertia and nonnegative damping");
             }
@@ -397,8 +402,9 @@ void run()
         auto const loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
             motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity,
             config.shear_scheme,advance.rotor());
-        // Skip the impulse from the projection of the initial uniform flow.
-        if (config.inertia > 0 && step > 0) {
+        // The release load comes from the last speed-controlled step,
+        // never from the impulse of the initial projection.
+        if (config.inertia > 0 && step >= config.rotor_hold_steps) {
             torque = loads.pressure_moment[0]+loads.viscous_moment[0];
         }
         output.append(step,time,motion,state,loads,force_scale,inlet,radius,shaft);

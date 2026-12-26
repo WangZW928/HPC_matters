@@ -22,7 +22,7 @@ def close(x, y, detail, tol=2e-12):
     require(math.isclose(x, y, rel_tol=tol, abs_tol=tol), f"{detail}: {x} vs {y}")
 
 
-def audit(path, steps, dt, speed, coupled, initial_angle=0.07):
+def audit(path, steps, dt, speed, coupled, initial_angle=0.07, hold=1):
     with path.open(encoding="ascii") as stream:
         rows = [{k: float(v) for k, v in row.items()} for row in csv.DictReader(stream)]
     require(len(rows) == steps + 1, f"{path}: incomplete history")
@@ -44,7 +44,7 @@ def audit(path, steps, dt, speed, coupled, initial_angle=0.07):
         close(row["Ct"], 2 * (row["pressure_force_x"] + row["viscous_force_x"]) / math.pi, "thrust")
         close(row["Cp"], 2 * power / math.pi, "power coefficient")
         close(row["tsr"], omega, "tip speed ratio")
-        if not coupled or n < 2:
+        if not coupled or n <= hold:
             close(omega, speed, "prescribed or startup speed")
             close(row["torque_used"], 0, "inactive feedback")
             close(row["generator_power"], 0, "inactive damping")
@@ -55,7 +55,7 @@ def audit(path, steps, dt, speed, coupled, initial_angle=0.07):
               "cell count balance")
         mid = (prev["rotor_omega"] + omega) / 2
         close(row["rotor_angle"] - prev["rotor_angle"], dt * mid, "angular travel")
-        if coupled and n >= 2:
+        if coupled and n > hold:
             applied = prev["torque_x"]
             close(row["torque_used"], applied, "lagged load")
             close(row["generator_power"], DAMPING * mid**2, "generator dissipation")
@@ -91,6 +91,9 @@ def run(exe, work):
     require(sum(r["newly_covered"] for r in fixed) > 0, "static mask")
     start = audit(solve("start", *feedback, "ibm.rotor_omega=0"), 6, 0.01, 0, True)
     require(start[-1]["rotor_omega"] > 0, "shaft failed to start")
+    held = audit(solve("held", *feedback, "ibm.rotor_omega=0", "ibm.rotor_hold_steps=4"),
+                 6, 0.01, 0, True, hold=4)
+    require(held[5]["rotor_omega"] > 0, "held shaft failed to start after release")
     reverse = audit(solve("reverse", *feedback, "ibm.rotor_omega=0", "ibm.rotor_angle=-0.07",
                           "ibm.surface=reverse.ucd"), 6, 0.01, 0, True, -0.07)
     for a, b in zip(start, reverse):
@@ -100,6 +103,7 @@ def run(exe, work):
             close(a[key], -b[key], key, 1e-8)
     solve("inertia", "ibm.rotor_inertia=0", error="positive inertia")
     solve("damping", "ibm.rotor_inertia=1", "ibm.generator_damping=-1", error="nonnegative damping")
+    solve("hold", *feedback, "ibm.rotor_hold_steps=0", error="at least one")
     solve("tip", "ibm.rotor_omega=11", error="tip travel")
     solve("disk", "ibm.reference_area=1", error="swept disk area")
     solve("translation", "ibm.motion_amplitude=0.01 0 0", "ibm.motion_period=1", error="zero translation")
