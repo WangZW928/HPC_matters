@@ -46,6 +46,7 @@ def sample(report, factor, ranks):
         'failed_advance_all_state_exact', 'retry_commits_once', 'zero_update_idempotent',
     )), 'pressure lifecycle gates')
     previous_p = np.zeros(cells)
+    impulse = np.zeros(cells)
     for n, snapshot in enumerate(report['series']):
         require(abs(snapshot['pressure_time'] - n * dt) <= TIME_TOL and
                 abs(snapshot['velocity_time'] - (n + 1) * dt) <= TIME_TOL, 'Euler time layer mismatch')
@@ -53,6 +54,11 @@ def sample(report, factor, ranks):
         phi = field(snapshot['Phi'], cells)
         field(snapshot['Ucat'], 3 * cells)
         require(np.array_equal(previous_p + phi, p), 'exact pressure recurrence')
+        require(abs(float(np.mean(p))) <= 1e-12, 'zero-mean pressure gauge')
+        # P belongs to the start of this Euler step. The additional sample
+        # at T measures endpoint pressure, outside the quadrature interval.
+        if n < steps_to_sample:
+            impulse += dt * p
         previous_p = p
 
     pressure = report['series'][steps_to_sample]
@@ -63,10 +69,9 @@ def sample(report, factor, ranks):
     p = field(pressure['P'], cells)
     u = field(velocity['Ucat'], 3 * cells)
     initial_u = field(report['initial_Ucat'], 3 * cells)
-    require(abs(float(np.mean(p))) <= 1e-12, 'zero-mean pressure gauge')
     require(rms(p - initial_p) > 1e-6 and rms(u - initial_u) > 1e-6,
             'unforced pressure and velocity must both evolve')
-    return {'P': p, 'Ucat': u, 'initial_Ucat': initial_u}
+    return {'P': p, 'Ucat': u, 'initial_Ucat': initial_u, 'pressure_impulse': impulse}
 
 
 def first_step_pressure_diagnostics(report):
@@ -94,17 +99,22 @@ def euler_endpoint(factor):
     steps = 4 * factor
     dt = TIME / steps
     face = initial_face()
+    impulse = np.zeros(GRID)
     for _ in range(steps):
-        face += dt * rhs(face)[0]
+        rate, pressure = rhs(face)
+        impulse += dt * pressure
+        face += dt * rate
     return {'P': rhs(face)[1].transpose(2, 1, 0).ravel(),
+            'pressure_impulse': impulse.ravel(order='F'),
             'Ucat': reconstruct(face).transpose(0, 3, 2, 1).ravel()}
 
 
 def check_euler_endpoint(candidate, expected):
     errors = {}
-    for name in ('P', 'Ucat'):
+    for name in ('P', 'Ucat', 'pressure_impulse'):
         error = rms(candidate[name] - expected[name])
-        require(error < 1e-10, f'{name} same-step Euler endpoint mismatch')
+        scale = TIME if name == 'pressure_impulse' else 1.
+        require(error < scale * 1e-10, f'{name} same-step Euler endpoint mismatch')
         errors[name] = error
     return errors
 
@@ -167,7 +177,7 @@ def main():
                 'independent projected initial velocity')
 
     results = {}
-    for name in ('P', 'Ucat'):
+    for name in ('P', 'Ucat', 'pressure_impulse'):
         values = [candidate[name] for candidate in candidates]
         coarse_field = field(coarse[name], values[0].size)
         fine_field = field(fine[name], values[0].size)
@@ -191,16 +201,24 @@ def main():
     rejects(lambda: check_euler_endpoint(earlier_u, expected), 'Ucat same-step Euler endpoint mismatch')
     series[-2]['Ucat'] = endpoint_u
 
+    # Keep both endpoint fields unchanged but shift the quadrature one step.
+    shifted = dict(candidates[-1])
+    shifted['pressure_impulse'] = report['dt'] * np.sum(
+        [snapshot['P'] for snapshot in series[1:]], axis=0)
+    rejects(lambda: check_euler_endpoint(shifted, expected),
+            'pressure_impulse same-step Euler endpoint mismatch')
+
     # Mislabel endpoint pressure with the post-step velocity time.
     report['series'][-1]['pressure_time'] = report['series'][-1]['velocity_time']
     rejects(lambda: sample(report, FACTORS[-1], args.ranks), 'Euler time layer mismatch')
 
     summary = {'status': 'PASS', 'grid': GRID, 'ranks': args.ranks, 'pressure_time': TIME, 'velocity_time': TIME,
                'time_steps': [TIME / (4 * factor) for factor in FACTORS],
+               'pressure_impulse_interval': [0., TIME], 'quadrature': 'Euler left endpoints',
                'fields': results, 'same_step_euler_errors_rms': euler_errors,
                'first_step_pressure_diagnostics': first_step_diagnostics, 'reference': 'independent fixed-grid FFT projection and RK4',
                'negative_controls': ['frozen fields', 'wrong pressure time layer',
-                                     'earlier pressure field', 'earlier velocity field'],
+                                     'earlier pressure field', 'earlier velocity field', 'right endpoint quadrature'],
                'physical_pressure_time_order': 'NOT_ESTABLISHED'}
     (args.work / 'audit.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary, indent=2))

@@ -75,21 +75,26 @@ def rhs(face):
 def rk4(steps, time, initial):
     face = initial.copy()
     dt = time / steps
+    impulse = np.zeros(shape)
     for _ in range(steps):
-        k1 = rhs(face)[0]
-        k2 = rhs(face + dt/2*k1)[0]
-        k3 = rhs(face + dt/2*k2)[0]
-        k4 = rhs(face + dt*k3)[0]
+        # Integrate J' = p(F) as part of the same RK4 system. The pressure
+        # datum is the zero Fourier mode at every stage, including midpoints.
+        k1, p1 = rhs(face)
+        k2, p2 = rhs(face + dt/2*k1)
+        k3, p3 = rhs(face + dt/2*k2)
+        k4, p4 = rhs(face + dt*k3)
         face += dt/6*(k1 + 2*k2 + 2*k3 + k4)
-    return reconstruct(face), rhs(face)[1]
+        impulse += dt/6*(p1 + 2*p2 + 2*p3 + p4)
+    return reconstruct(face), rhs(face)[1], impulse
 
 
 def reference(T, steps=8):
     """Return endpoint fields and projected initial velocity with x fastest."""
     face = initial_face()
-    ucat, pressure = rk4(steps, T, face)
+    ucat, pressure, impulse = rk4(steps, T, face)
     return {
         "P": pressure.transpose(2, 1, 0).copy(),
+        "pressure_impulse": impulse.transpose(2, 1, 0).copy(),
         "Ucat": ucat.transpose(0, 3, 2, 1).copy(),
         "initial_Ucat": reconstruct(face).transpose(0, 3, 2, 1).copy(),
     }
