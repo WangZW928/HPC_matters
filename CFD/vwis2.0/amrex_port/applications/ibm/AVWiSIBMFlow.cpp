@@ -241,6 +241,28 @@ Config read_config(std::string const& name)
         model.validate();
         if (!config.initial.finite()) throw std::invalid_argument("Non-finite FSI initial state");
     }
+    std::string projection = "fluid";
+    read_scalar(global,"projection_scheme",projection,false);
+    if (projection == "legacy_regular") {
+        if (config.load_scheme != LoadScheme::LegacyFaces) {
+            throw std::invalid_argument("legacy_regular requires explicit ibm.load_scheme=legacy_faces");
+        }
+        if (global.contains("bodies") || config.coupling || config.rotor.enabled ||
+            has_motion(config.motion_amplitude)) {
+            throw std::invalid_argument("legacy_regular requires one fixed body without FSI or a rotor");
+        }
+        config.advance.legacy_regular = true;
+        std::string seed = "uniform";
+        read_scalar(global,"regular_start",seed,false);
+        if (seed != "uniform" && seed != "projected") {
+            throw std::invalid_argument("ibm.regular_start requires uniform or projected");
+        }
+        config.advance.projected_regular_start = seed == "projected";
+    } else if (projection != "fluid") {
+        throw std::invalid_argument("ibm.projection_scheme requires fluid or legacy_regular");
+    } else if (global.contains("regular_start")) {
+        throw std::invalid_argument("ibm.regular_start requires ibm.projection_scheme=legacy_regular");
+    }
     read_scalar(global,"restart",config.restart,false);
     read_scalar(global,"checkpoint",config.checkpoint,false);
     if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
@@ -436,9 +458,10 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
 
 class Csv {
 public:
-    Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method)
+    Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method,
+        bool regular)
         : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
-          m_faces(method == LoadScheme::LegacyFaces)
+          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -459,6 +482,10 @@ public:
         if (legacy) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
         if (thin) header += ",thin_faces,thin_forced";
         if (m_faces) header += ",native_raw_moment_x,native_raw_moment_y,native_raw_moment_z";
+        if (m_regular) {
+            header += ",regular_projected,regular_rejected_stencils,regular_raw_flux,regular_selected_area,"
+                      "regular_corrected_flux,regular_outlet_change,regular_net";
+        }
         write(header+"\n");
     }
 
@@ -510,6 +537,12 @@ public:
                     out << ',' << -(loads.pressure_moment[d]+loads.viscous_moment[d]);
                 }
             }
+            if (m_regular) {
+                out << ',' << state.regular_projected << ',' << state.regular_rejected_stencils
+                    << ',' << state.regular_raw_flux
+                    << ',' << state.regular_selected_area << ',' << state.regular_corrected_flux
+                    << ',' << state.regular_outlet_change << ',' << state.regular_net;
+            }
             out << '\n';
             row = out.str();
         }
@@ -545,6 +578,7 @@ private:
     std::string m_path;
     bool m_thin;
     bool m_faces;
+    bool m_regular;
 };
 
 void create_plot_directory(std::string const& path)
@@ -716,7 +750,7 @@ void run()
     for (std::size_t i = 0; i < count; ++i) {
         auto const& c = configs[i];
         outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),
-                             models[i].legacy_force_scaling,c.thin,c.load_scheme);
+                             models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular);
     }
     double const inlet = config.advance.inlet_velocity;
     std::vector<BodyMotion> prescribed(count);

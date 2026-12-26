@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Original Cartesian -imm 1 second-order Crank-Nicolson residual from saved stages.
+
+Arrays are in native K,J,I order. Reversing the component axis aligns each
+vector component with its grid direction without reordering space. Fluxes
+are integrated. All three components are evaluated even on the cylinder.
+"""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from ibm_interpolation import ACTIVE, Fields, peak
+from ibm_replay import ADVANCES, DT, H, check, write_json
+
+NU = .01
+UNIFORM = np.array([1., 0., 0.])
+
+
+def quantities(x):
+    return x[ACTIVE][..., ::-1].copy()
+
+
+def report(err):
+    index = np.unravel_index(np.argmax(abs(err)), err.shape)
+    return {"linf": peak(err), "l2": float(np.linalg.norm(err)),
+            "index": list(map(int, index)),
+            "interior": peak(err[2:-2, 2:-2]), "inlet": peak(err[:2]), "outlet": peak(err[-2:])}
+
+
+def pad_velocity(u, inlet):
+    # J slip walls, K low frozen inlet ghost, K high copied outlet.
+    up = np.pad(u, ((1, 1), (1, 1), (1, 1), (0, 0)), mode="edge")
+    up[:, (0, -1), :, 1] *= -1
+    up[0, 1:-1, 1:-1] = inlet
+    up[0, (0, -1)] = 0.
+    up[:, :, 0] = up[:, :, -2]
+    up[:, :, -1] = up[:, :, 1]
+    return up
+
+
+def faces(q, d):
+    first = np.take(q[..., d], [-1], axis=d)
+    if d != 2:
+        first.fill(H**2 if d == 0 else 0.)
+    return np.concatenate((first, q[..., d]), axis=d)
+
+
+def velocity(q, tags, old):
+    u = old.copy()
+    u[tags == 3] = 0.
+    for d in range(3):
+        face = faces(q, d)
+        a = np.arange(q.shape[d])
+        value = (np.take(face, a, axis=d)+np.take(face, a+1, axis=d)) * (.5/H**2)
+        u[..., d][tags == 0] = value[tags == 0]
+    return u
+
+
+class Cylinder:
+    def __init__(self, tags):
+        self.tags = tags
+        self.pad = np.pad(tags, 1)
+        self.pad[:, :, 0] = self.pad[:, :, -2]
+        self.pad[:, :, -1] = self.pad[:, :, 1]
+        self.active = np.stack([(tags == 0) & (np.roll(tags, -1, d) == 0)
+                                for d in range(3)], axis=-1)
+        self.active[-1, :, :, 0] = False
+        self.active[:, -1, :, 1] = False
+
+    def gradient(self, p):
+        grad = H*np.stack([np.roll(p, -1, d)-p for d in range(3)], axis=-1)
+        return np.where(self.active, grad, 0.)
+
+    def rhs(self, q, u):
+        # u includes one layer of exterior values. Equivalent to Compute_du_i,
+        # Compute_du_j, Compute_du_k and the second-order RHSSolver::Solve.
+        balance = np.zeros_like(q)
+        for d in range(3):
+            a, b = list(ACTIVE), list(ACTIVE)
+            a[d], b[d] = slice(None, -1), slice(1, None)
+            a, b = tuple(a), tuple(b)
+            lower, upper = u[a], u[b]
+            left, right = self.pad[a] > .1, self.pad[b] > .1
+            qd = faces(q, d)
+            mean = (upper+lower)*.5
+            # Adjacent IBM faces switch to the native one-sided quadratic
+            # reconstruction. Values farther into the obstacle are suppressed.
+            prev = np.where(left[..., None], lower, np.roll(lower, 1, d))
+            nxt = np.where(right[..., None], upper, np.roll(upper, -1, d))
+            upwind = np.where((qd >= 0.)[..., None],
+                              lower+(-prev-2*lower+3*upper)*.125,
+                              upper+(-nxt-2*upper+3*lower)*.125)
+            transported = np.where((left | right)[..., None], upwind, mean)
+            grad = upper-lower
+            grad[..., d] *= 2.
+            for n in range(3):
+                if n == d:
+                    continue
+                plus, minus = list(a), list(a)
+                plus[n], minus[n] = slice(2, None), slice(None, -2)
+                ar, br = list(plus), list(minus)
+                ar[d], br[d] = b[d], b[d]
+                plus, minus, ar, br = map(tuple, (plus, minus, ar, br))
+                blocked_p = (self.pad[plus] > .1) | (self.pad[ar] > .1)
+                blocked_m = (self.pad[minus] > .1) | (self.pad[br] > .1)
+                vp = .5*(u[plus][..., d]+u[ar][..., d])
+                vm = .5*(u[minus][..., d]+u[br][..., d])
+                grad[..., n] += np.where(blocked_p, mean[..., d]-vm,
+                                         np.where(blocked_m, vp-mean[..., d], .5*(vp-vm)))
+            stress = NU*H*grad
+            transport = -qd[..., None]*transported
+            if d == 2:
+                stress[:, :, 0] = stress[:, :, -1]
+                transport[:, :, 0] = transport[:, :, -1]
+            balance += np.diff(stress, axis=d) + np.diff(transport, axis=d)
+        response = np.stack([.5/H*(balance[..., d]+np.roll(balance[..., d], -1, d))
+                             for d in range(3)], axis=-1)
+        return np.where(self.active, response, 0.)
+
+
+def replay(fields, extra):
+    model = Cylinder(fields.tags)
+    q = quantities(extra.raw("stage-ibm-flux"))
+    previous_inlet = np.zeros((32, 4, 3))
+    rows = []
+    for ti in range(ADVANCES):
+        u = fields.raw("stage-velocity-local-old", ti)[..., ::-1]
+        p = fields.cell("stage-pressure", ti-1, 1) if ti else fields.cell("pfield", 0, 1)
+        predicted = quantities(fields.raw("stage-predictor-snes", ti))
+        clipped = quantities(fields.raw("stage-predictor-clipped", ti))
+        rhs = quantities(fields.raw("stage-rhs-old", ti))
+        dp = quantities(fields.raw("stage-dp-old", ti))
+        current = model.rhs(q, u)
+        previous = u[ACTIVE]
+        inlet = 2*UNIFORM-previous[0]
+        def trial(x):
+            return model.rhs(x, pad_velocity(velocity(x, fields.tags, previous), inlet))
+        implicit = trial(predicted)
+        adopted = .5*(implicit+current)-model.gradient(p)
+        residual = np.where(model.active, (q-predicted)/DT+adopted, 0.)
+        expected = predicted.copy()
+        if ti:
+            expected[-1, :, :, 0] = H**2*np.maximum(velocity(predicted, fields.tags, previous)[-1, :, :, 0], 0.)
+        row = {"ti": ti, "rhs": report(current-rhs), "dp": report(model.gradient(p)-dp),
+               "snes": report(residual), "clipped": report(clipped-expected),
+               "fixed_faces": peak((predicted-q)[~model.active]),
+               "old_inlet": peak(u[0, 1:-1, 1:-1]-previous_inlet),
+               "inlet_seed_max": peak(u[0, 1:-1, 1:-1]),
+               "old_velocity": peak(velocity(q, fields.tags, previous)-previous)}
+        # Independent fixed-point solve on the same equation, seeded only
+        # from accepted q, p and their Cartesian velocity.
+        x = q.copy()
+        for it in range(1, 25):
+            y = q + DT*(.5*(current+trial(x))-model.gradient(p))
+            gap = peak(y-x)
+            x = y
+            if gap < 2.e-16:
+                break
+        row["iteration"] = {"count": it, "stopping_gap": gap,
+                            "snes_delta": report(x-predicted)}
+        previous_inlet = inlet
+        q = quantities(fields.raw("stage-flux-corrected", ti))
+        rows.append(row)
+    return rows
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--pair", required=True, type=Path)
+    p.add_argument("--instrumented", required=True, type=Path)
+    p.add_argument("--report", required=True, type=Path)
+    args = p.parse_args()
+    check(all(path.resolve() not in args.report.resolve().parents for path in
+              (args.pair, args.instrumented)), "trace directories are read-only")
+    data = replay(Fields(args.pair), Fields(args.instrumented))
+    for row in data:
+        print(row["ti"], *(row[key]["linf"] for key in ("rhs", "dp", "snes", "clipped")),
+              row["iteration"]["snes_delta"]["linf"], row["old_inlet"], row["inlet_seed_max"])
+    write_json(args.report, {"status": "DIAGNOSTIC", "steps": data})
+
+
+if __name__ == "__main__":
+    main()

@@ -186,6 +186,9 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     // Keep the no-slip v1 and v2 contract byte-for-byte compatible.
     if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
     if (options.mirror_remap) out << " mirror-remap-v1";
+    if (options.legacy_regular) {
+        out << " legacy-regular-v1 " << (options.projected_regular_start ? "projected" : "uniform");
+    }
     out << '\n' << std::quoted(signature) << '\n';
     return out.str();
 }

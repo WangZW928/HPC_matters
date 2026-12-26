@@ -668,8 +668,30 @@ detail::RegularReport detail::project_regular(amrex::Geometry const& geometry, M
     Faces base, conductance;
     RegularReport report{};
     prepare_regular(tags,flux,grid,period,repair,base,conductance,report);
+    WallTable const fixed({WallField{}});
     solve_pressure(tags,grid,period,flux,pressure,base,conductance,tolerance,max_iterations,
-                   report.projection,&report,nullptr,nullptr,nullptr);
+                   report.projection,&report,&fixed,nullptr,nullptr);
+    return report;
+}
+
+detail::RegularReport detail::regular_seed_report(amrex::Geometry const& geometry,
+                                                  MultiFab const& tags, Faces const& flux,
+                                                  MultiFab const& pressure, double dt)
+{
+    auto const grid = validate(geometry,tags,flux,pressure,{},dt,1,1);
+    RegularReport report{};
+    regular_budget(tags,flux,grid,report,false);
+    for (auto& f : report.faces) f.corrected_flux = f.raw_flux;
+    WallTable const fixed({WallField{}});
+    report_fluxes(tags,flux,grid,fixed,report.projection,nullptr);
+    MultiFab residual(tags.boxArray(),tags.DistributionMap(),1,0);
+    auto const divergence = set_residual(tags,flux,grid,residual,nullptr,true);
+    report.projection.initial_divergence = divergence;
+    report.projection.divergence = divergence;
+    report.net_before_solve = -residual.sum(0);
+    if (!std::isfinite(divergence) || !std::isfinite(report.net_before_solve)) {
+        throw std::runtime_error("Nonfinite initial regular flux balance");
+    }
     return report;
 }
 

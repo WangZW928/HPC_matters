@@ -80,11 +80,19 @@ def main():
                         help="build a diagnostic native executable with the J-face projection Jacobian corrected")
     parser.add_argument("--channel-stage-trace", action="store_true",
                         help="build a separate executable that writes intermediate channel stages")
+    parser.add_argument("--ibm-interpolation-trace", action="store_true",
+                        help="also capture serial static IBM stencils and initialization fields")
     parser.add_argument("--channel-time-scheme", choices=("vwis_cn", "vwis_bdf2"),
                         help="identify and trace the fixed CN path or a CN-started BDF2 diagnostic")
     args = parser.parse_args()
     if args.channel_time_scheme and not (args.channel_stage_trace and args.channel_projection_jacobian_fix):
         parser.error("--channel-time-scheme requires the channel stage trace and J-face correction")
+    if args.ibm_interpolation_trace:
+        if not args.channel_stage_trace or args.channel_time_scheme:
+            parser.error("--ibm-interpolation-trace requires --channel-stage-trace without --channel-time-scheme")
+        from ibm_interp_patches import IBM_TRACE
+        for name, changes in IBM_TRACE.items():
+            TRACE_PATCHES[name] = TRACE_PATCHES.get(name, ()) + changes
     build = args.build.resolve()
     build.mkdir(parents=True, exist_ok=args.channel_time_scheme is None)
     fixture = Path(__file__).resolve().parent
@@ -146,6 +154,8 @@ def main():
         for result in pool.map(lambda item: logged(*item), commands):
             pass
     executable = "vwis_channel_stage_trace" if args.channel_stage_trace else "vwis_original"
+    if args.ibm_interpolation_trace:
+        executable = "vwis_ibm_interpolation_trace"
     if time_scheme == "vwis_cn":
         executable = "vwis_cn_stage_trace"
     elif time_scheme == "vwis_bdf2":

@@ -5,6 +5,8 @@
 #include "AVWiSIBInterpolation.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
+#include "AVWiSIBRegularProjection.H"
+#include "AVWiSIBRegularInterpolation.H"
 #include "AVWiSIBWall.H"
 #include "AVWiSIBWallFunction.H"
 
@@ -206,7 +208,7 @@ void fill_velocity_halos(amrex::Geometry const& geometry, MultiFab& velocity, Re
     }
 }
 
-void fill_pressure_halos(amrex::Geometry const& geometry, MultiFab& pressure)
+void fill_pressure_halos(amrex::Geometry const& geometry, MultiFab& pressure, bool neumann)
 {
     pressure.FillBoundary(geometry.periodicity(),false);
     const auto lo = geometry.Domain().smallEnd();
@@ -218,7 +220,7 @@ void fill_pressure_halos(amrex::Geometry const& geometry, MultiFab& pressure)
             if (i < lo[0] || outlet || j < lo[1] || j > hi[1]) {
                 const int a = i < lo[0] ? lo[0] : (outlet ? hi[0] : i);
                 const int b = j < lo[1] ? lo[1] : (j > hi[1] ? hi[1] : j);
-                p(i,j,k) = outlet ? -p(a,b,k) : p(a,b,k);
+                p(i,j,k) = outlet && !neumann ? -p(a,b,k) : p(a,b,k);
             }
         });
     }
@@ -286,6 +288,8 @@ struct detail::AdvanceImpl {
     double validate_motion(std::size_t id, BodyMotion const& motion) const;
     Trial prepare_trial(Motions const& motions, std::vector<Recovery>& recovery,
                         amrex::Long& recovery_fallbacks) const;
+    void step_regular(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize,
+                      Real dt, AdvanceReport& report);
     AdvanceReport step(bool initialize, double dt, Motions motions);
     std::vector<Loads> loads(Motions const& motions, GeometryPlan const& geometry_plan,
                              State const& state, std::vector<Vec> const& reference_centers,
@@ -328,6 +332,15 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || options.projection_max_iterations < 1) {
         throw std::invalid_argument("Invalid IBM advance options");
     }
+    if (options.projected_regular_start && !options.legacy_regular) {
+        throw std::invalid_argument("Projected regular startup requires the legacy_regular projection");
+    }
+    if (options.legacy_regular && (bodies.size() != 1 || bodies.front().thin ||
+        options.wallfunction || options.mirror_remap || options.stationary_increment ||
+        options.persistent_increment)) {
+        throw std::invalid_argument("legacy_regular requires one fixed closed body without wall functions, "
+                                    "mirror_remap or increment modes");
+    }
     if (options.stationary_increment && options.persistent_increment) {
         throw std::invalid_argument("IBM increment modes are mutually exclusive");
     }
@@ -367,6 +380,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     const auto dx = geometry.CellSizeArray();
     for (int d = 0; d < 3; ++d) {
+        if (options.legacy_regular && std::abs(dx[d]-dx[0]) > 64*std::numeric_limits<Real>::epsilon()*dx[0]) {
+            throw std::invalid_argument("legacy_regular requires equal Cartesian cell sizes");
+        }
         if (!std::isfinite(dx[d]) || dx[d] <= 0) {
             throw std::invalid_argument("IBM grid spacing must be finite and positive");
         }
@@ -709,6 +725,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
                         totals[11+3*tags(p,1)] += (mask >> d)&1;
                     }
                 }
+                if (options.legacy_regular) continue; // use the native stencil at initialization only
                 forced.push_back(image(p,placements[tags(p,1)],tags));
                 totals[5] += forced.back().stencil.method != ImageMethod::triangle;
             } else {
@@ -771,11 +788,11 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     if (options.mirror_remap) next->distance.FillBoundary(geometry.periodicity(),false);
     if (next->owner) next->owner->FillBoundary(geometry.periodicity(),false);
     if (next->cuts) next->cuts->FillBoundary(geometry.periodicity(),false);
-    if (next->counts.thin_faces) {
+    if (next->counts.thin_faces || options.legacy_regular) {
         require_outlet(geometry,next->tags,next->cuts.get(),[&](int local) {
             auto const& tags = next->tiles[local].host_tags;
             return tags.isAllocated() ? tags.const_array() : amrex::Array4<int const>{};
-        });
+        },options.legacy_regular);
     }
     next->counts.thin_forced = totals[8];
     next->counts.fluid = totals[0];
@@ -1024,6 +1041,9 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& displacement = motion.displacement;
     auto const& wall = motion.wall_velocity;
     auto const& rotor = motion.rotor;
+    if (options.legacy_regular && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
+        throw std::invalid_argument("legacy_regular requires a stationary body at its reference pose");
+    }
     auto const& previous = plan ? accepted_motions[id] : motion;
     auto const& position = previous.displacement;
     auto const& rotation = previous.rotor;
@@ -1097,6 +1117,86 @@ Trial detail::AdvanceImpl::prepare_trial(Motions const& motions, std::vector<Rec
     return trial;
 }
 
+// The pressure time level follows Integrator::FormFunction and UpdatePressure.
+// The transport/viscosity increment is still the explicit Cartesian predictor.
+void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTable const& walls,
+                                       bool initialize, Real dt, AdvanceReport& report)
+{
+    auto const& tags = geometry_plan.tags;
+    auto& state = candidate;
+    state.pressure.setVal(0);
+    if (initialize) {
+        // The original IBM interpolation sees uniform velocity even in the
+        // solid. Contra2Cart clears solid velocity after updating forced faces.
+        state.velocity.setVal(0);
+        state.velocity.setVal(options.inlet_velocity,0,1,state.velocity.nGrow());
+        for (int d = 0; d < 3; ++d) {
+            state.flux[d].setVal(d == 0 ? area[d]*options.inlet_velocity : 0);
+        }
+        auto const initial = initialize_regular(geometry,tags,state.flux,state.velocity,
+                                                *bodies.front().surface);
+        report.regular_rejected_stencils = initial.rejected;
+    } else {
+        MultiFab::Copy(start,accepted.velocity,0,0,3,1);
+        predict_momentum(geometry_plan,walls,dt);
+        predicted.FillBoundary(geometry.periodicity(),false);
+        MultiFab::Copy(state.velocity,accepted.velocity,0,0,3,0);
+        // Carry the previous forced-layer flux, including forced-to-solid
+        // faces. Only regular pairs and the open outlet receive a predictor.
+        auto const lo = geometry.Domain().smallEnd();
+        auto const hi = geometry.Domain().bigEnd();
+        for (int d = 0; d < 3; ++d) {
+            Real const face_area = area[d];
+            Real const coefficient = dt*face_area*inv_spacing[d];
+            for (amrex::MFIter mfi(state.flux[d]); mfi.isValid(); ++mfi) {
+                auto const mask = tags.const_array(mfi);
+                auto const p = accepted.pressure.const_array(mfi);
+                auto const old = accepted.flux[d].const_array(mfi);
+                auto const before = start.const_array(mfi);
+                auto const u = predicted.const_array(mfi);
+                auto const q = state.flux[d].array(mfi);
+                amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    IntVect const right(i,j,k);
+                    auto left = right;
+                    --left[d];
+                    Real value = old(right);
+                    if (d == 0 && left[0] == hi[0]) {
+                        value += face_area*(u(left,d)-before(left,d));
+                    } else if ((d == 2 || (right[d] > lo[d] && left[d] < hi[d])) &&
+                               mask(left) == regular_cell && mask(right) == regular_cell) {
+                        value += Real(0.5)*face_area*((u(left,d)-before(left,d))+
+                                                       (u(right,d)-before(right,d))) -
+                                 coefficient*(p(right)-p(left));
+                    }
+                    q(right) = value;
+                });
+            }
+        }
+    }
+
+    RegularReport budget;
+    report.regular_projected = !initialize || options.projected_regular_start;
+    if (report.regular_projected) {
+        budget = project_regular(geometry,tags,state.flux,state.pressure,dt,
+                                 options.projection_tolerance,options.projection_max_iterations);
+        if (!initialize) MultiFab::Add(state.pressure,accepted.pressure,0,0,1,0);
+        recover_regular(geometry,tags,state.flux,state.velocity);
+    } else {
+        budget = regular_seed_report(geometry,tags,state.flux,state.pressure,dt);
+    }
+    report.projection = budget.projection;
+    for (auto const& f : budget.faces) {
+        report.regular_raw_flux += f.raw_flux;
+        report.regular_corrected_flux += f.corrected_flux;
+    }
+    report.regular_selected_area = budget.selected_area;
+    report.regular_outlet_change = budget.outlet_change;
+    report.regular_net = budget.net_before_solve;
+    if (state.pressure.contains_nan() || state.pressure.contains_inf()) {
+        throw std::runtime_error("Nonfinite pressure after regular projection");
+    }
+}
+
 AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions motions)
 {
     pending.reset();
@@ -1125,54 +1225,58 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     }
     WallTable const walls(fields,geometry_plan.owner.get());
     const Real inlet = options.inlet_velocity;
-    // Report all invalid image/roughness pairs together, once per trial.
-    std::optional<amrex::Gpu::DeviceScalar<int>> invalid;
-    if (!initialize && options.wallfunction) invalid.emplace(0);
-    WallLaw const law{options.viscosity,options.roughness_size,invalid ? invalid->dataPtr() : nullptr};
-    prepare_velocity(geometry_plan,recovery,walls,law);
-    if (initialize) {
-        MultiFab::Copy(predicted,start,0,0,3,0);
+    if (options.legacy_regular) {
+        step_regular(geometry_plan,walls,initialize,dt,report);
     } else {
-        predict_momentum(geometry_plan,walls,dt);
-    }
-    predicted.FillBoundary(geometry.periodicity(),false);
-    MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
-    for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
-        apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
-                            walls.view(mfi),law);
-    }
-    fill_velocity_halos(geometry,candidate.velocity,inlet);
-    if (!initialize && (options.stationary_increment || options.persistent_increment)) {
-        // The predictor has been consumed. Reuse its storage for the unforced
-        // start field, so both endpoints use identical, frozen mirror donors.
-        // Transfer the explicit mirror increment separately from trace relaxation.
-        // This avoids reapplying a finite interpolation defect on surviving
-        // faces. A changing mask can still introduce a finite wall flux jump.
-        MultiFab::Copy(predicted,start,0,0,3,0);
+        // Report all invalid image/roughness pairs together, once per trial.
+        std::optional<amrex::Gpu::DeviceScalar<int>> invalid;
+        if (!initialize && options.wallfunction) invalid.emplace(0);
+        WallLaw const law{options.viscosity,options.roughness_size,invalid ? invalid->dataPtr() : nullptr};
+        prepare_velocity(geometry_plan,recovery,walls,law);
+        if (initialize) {
+            MultiFab::Copy(predicted,start,0,0,3,0);
+        } else {
+            predict_momentum(geometry_plan,walls,dt);
+        }
         predicted.FillBoundary(geometry.periodicity(),false);
-        for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {
-            apply_interpolation(start,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
+        MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
+        for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
+            apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
                                 walls.view(mfi),law);
         }
-        fill_velocity_halos(geometry,start,inlet);
-    }
-    if (invalid) {
-        int any_invalid = invalid->dataValue();
-        amrex::ParallelDescriptor::ReduceIntMax(any_invalid);
-        if (any_invalid) {
-            throw std::runtime_error("Invalid IBM wall profile or roughness_size outside the logarithmic range");
+        fill_velocity_halos(geometry,candidate.velocity,inlet);
+        if (!initialize && (options.stationary_increment || options.persistent_increment)) {
+            // The predictor has been consumed. Reuse its storage for the unforced
+            // start field, so both endpoints use identical, frozen mirror donors.
+            // Transfer the explicit mirror increment separately from trace relaxation.
+            // This avoids reapplying a finite interpolation defect on surviving
+            // faces. A changing mask can still introduce a finite wall flux jump.
+            MultiFab::Copy(predicted,start,0,0,3,0);
+            predicted.FillBoundary(geometry.periodicity(),false);
+            for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {
+                apply_interpolation(start,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
+                                    walls.view(mfi),law);
+            }
+            fill_velocity_halos(geometry,start,inlet);
         }
-    }
-    provisional_flux(geometry_plan,walls,dt);
+        if (invalid) {
+            int any_invalid = invalid->dataValue();
+            amrex::ParallelDescriptor::ReduceIntMax(any_invalid);
+            if (any_invalid) {
+                throw std::runtime_error("Invalid IBM wall profile or roughness_size outside the logarithmic range");
+            }
+        }
+        provisional_flux(geometry_plan,walls,dt);
 
-    candidate.pressure.setVal(0);
-    report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
-                                       walls,dt,options.projection_tolerance,
-                                       options.projection_max_iterations,geometry_plan.cuts.get(),
-                                       options.mirror_remap ? &mobility : nullptr);
-    reconstruct(geometry_plan,walls);
+        candidate.pressure.setVal(0);
+        report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
+                                           walls,dt,options.projection_tolerance,
+                                           options.projection_max_iterations,geometry_plan.cuts.get(),
+                                           options.mirror_remap ? &mobility : nullptr);
+        reconstruct(geometry_plan,walls);
+    }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
-    fill_pressure_halos(geometry,candidate.pressure);
+    fill_pressure_halos(geometry,candidate.pressure,options.legacy_regular);
     fill_flux_halos(geometry,candidate.flux,inlet,area);
     if (candidate.velocity.contains_nan() || candidate.velocity.contains_inf()) {
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
@@ -1302,7 +1406,7 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     auto trial = impl_->prepare_trial(metadata.motions,recovery,fallbacks);
     Real const inlet = impl_->options.inlet_velocity;
     fill_velocity_halos(grid,state.velocity,inlet);
-    fill_pressure_halos(grid,state.pressure);
+    fill_pressure_halos(grid,state.pressure,impl_->options.legacy_regular);
     fill_flux_halos(grid,state.flux,inlet,impl_->area);
     impl_->pending.emplace(std::move(trial));
     accept_trial();
@@ -1356,6 +1460,9 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
                                               State const& state, std::vector<Vec> const& reference_centers,
                                               ShearScheme scheme, LoadScheme method) const
 {
+    if (options.legacy_regular && method != LoadScheme::LegacyFaces) {
+        throw std::invalid_argument("legacy_regular requires legacy_faces load integration");
+    }
     if (reference_centers.size() != bodies.size()) {
         throw std::invalid_argument("IBM loads require one reference moment center per body");
     }

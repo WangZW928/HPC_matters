@@ -113,5 +113,65 @@ before PCG and fixes the pressure gauge before recomputing divergence on the
 actual corrected flux. The test exercises ±F on faces shared by boxes, exact
 threshold clipping, two block sizes, a zero-area case and failure before
 output replacement. The native comparison covers `-imm 1`. Only manufactured
-data exercise the `-imm 2` incompatibility. The application keeps its existing
-projection over both regular and forced cells.
+data exercise the `-imm 2` incompatibility. The default driver projection still covers
+both regular and forced cells.
+
+## Stationary driver experiment
+
+Run the following in a fresh work directory. Set `port` to the absolute
+source directory and `build` to the absolute build directory.
+
+```sh
+python3 -B "$port/cases/ibm/make_cylinder.py" cylinder.ucd
+"$build/avwis_ibm_flow" "$port/cases/ibm/static_cylinder.in" \
+  ibm.projection_scheme=legacy_regular ibm.load_scheme=legacy_faces \
+  ibm.regular_start=uniform ibm.steps=1 ibm.output=seed.csv ibm.checkpoint=first
+"$build/avwis_ibm_flow" "$port/cases/ibm/static_cylinder.in" \
+  ibm.projection_scheme=legacy_regular ibm.load_scheme=legacy_faces \
+  ibm.regular_start=uniform ibm.steps=3 ibm.output=continued.csv \
+  ibm.max_grid_size=8 ibm.restart=first
+```
+
+The experimental setting requires one stationary closed surface at its
+reference pose and equal Cartesian cell widths. Prescribed motion, rotors,
+FSI, multiple bodies, thin sheets, wall functions, mirror remapping and
+increment modes are excluded. The fixed mask is checked on construction
+and on restart. Every regular cell must reach the complete outlet through
+regular faces, and the periodic masks must match. The two regular startup
+settings have different checkpoint signatures. Omit `ibm.regular_start`
+with the default `ibm.projection_scheme=fluid`.
+
+For `uniform`, step 0 starts with the inlet velocity and integrated flux
+even inside solid cells. Interpolation sets the forced velocities and faces
+once, then the cell recovery clears solid velocity and recovers regular
+velocity from flux. Pressure remains zero. No projection has happened, so
+step 0 can have a large regular-cell divergence. The `projected` setting
+adds a projection to this same interpolated seed and takes its pressure
+increment as the initial pressure. Subsequent steps leave forced velocities
+and nonregular face histories unchanged except for the IBM flux repair.
+The momentum predictor subtracts the accepted pressure gradient on regular
+pairs. The new pressure is the previous pressure plus the regular increment.
+The outlet pressure halo reflects a zero normal gradient. The explicit
+advection and viscosity predictor differs from the native implicit
+Crank–Nicolson iteration. Matching the isolated projection with a shared
+predictor does not imply identical downstream flow or force histories.
+
+Only the regular mode appends these columns to its grid-face load CSV.
+
+| Column | Meaning |
+| --- | --- |
+| `regular_projected` | One when a pressure projection ran, including a zero-iteration solve |
+| `regular_rejected_stencils` | Initial first-triangle rejections, zero when no interpolation runs |
+| `regular_raw_flux` | Signed IBM flux before clipping |
+| `regular_selected_area` | Interface area passing the strict flux cutoff |
+| `regular_corrected_flux` | Signed IBM flux after repair, or the input value at unprojected startup |
+| `regular_outlet_change` | Integrated outlet correction |
+| `regular_net` | Net outward flux over regular cells before PCG or at unprojected startup |
+
+The standard `divergence` column covers regular cells only in this mode.
+`wall_flux_error` still measures the largest absolute integrated flux on
+solid interfaces. It can be nonzero because the initialization updates faces
+between forced and solid cells. These faces are outside the pressure domain.
+The `avwis_ibm_regular_flow` test checks the CSV, both startup options,
+changed block sizes, restart at steps 0 and 1, incompatible configurations
+and rollback after a failed projection.

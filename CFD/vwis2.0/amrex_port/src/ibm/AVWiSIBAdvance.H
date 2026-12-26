@@ -45,6 +45,10 @@ struct AdvanceOptions {
     // Experimental single-body scheme. Carry relative face flux through
     // a contracting layer and project with the implicit mirror diagonal.
     bool mirror_remap = false;
+    // Fixed single-body VWiS projection on tag 0. The default regular
+    // startup preserves the uniform seed after the first IBM interpolation.
+    bool legacy_regular = false;
+    bool projected_regular_start = false;
 };
 
 struct AdvanceReport {
@@ -59,6 +63,14 @@ struct AdvanceReport {
     // centers whose connecting segment crosses a thin solid.
     amrex::Long thin_faces = 0;
     amrex::Long thin_forced = 0; // Additional forced cells beyond solid neighbors.
+    // Populated only for the fixed-mask regular projection.
+    bool regular_projected = false;
+    amrex::Long regular_rejected_stencils = 0;
+    double regular_raw_flux = 0;
+    double regular_selected_area = 0;
+    double regular_corrected_flux = 0;
+    double regular_outlet_change = 0;
+    double regular_net = 0;
 };
 
 // Single-level Cartesian incompressible flow with independent,
@@ -86,7 +98,7 @@ public:
     Advance(Advance const&) = delete;
     Advance& operator=(Advance const&) = delete;
 
-    // Project uniform inflow over the initialized body geometry.
+    // Initialize uniform inflow. The fixed-mask option can defer the first projection.
     AdvanceReport initialize(double dt, Vec const& displacement = {0,0,0},
                              Vec const& wall_velocity = {0,0,0}, Rotor const& rotor = {});
     // A failed projection leaves all public state at the last accepted step.
@@ -122,7 +134,9 @@ public:
     // A successful step can invalidate references. Velocity is reconstructed from
     // projected integrated volume fluxes, except solid cells use wall velocity.
     // Physical halos use prescribed inflow, extrapolated outflow velocity and
-    // slip at y. The outlet pressure halo is odd about the zero-pressure face.
+    // slip at y. The default pressure halo is odd about the zero-pressure
+    // outlet. With legacy_regular, the outlet pressure has zero normal
+    // gradient and forced velocities retain the initial IBM interpolation.
     amrex::MultiFab const& tags() const;
     amrex::MultiFab const& velocity() const;
     amrex::MultiFab const& pressure() const;

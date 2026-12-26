@@ -23,6 +23,22 @@ tail -n 1 oscillating_cylinder.csv
 
 路径相对于运行目录解析。生成器、CSV 和绘图目录均拒绝覆盖已有结果。每次重跑使用新目录或更换输出名。MPI 构建可在分配的资源内给命令加 `mpirun -n 3`。CUDA 多进程要求每个本地进程绑定一张不同的可见卡。先核实调度器的设备映射，再选择进程数。
 
+## 按原版约定复算静止圆柱
+
+在上节的工作目录中运行下列命令。两组都采用原版近壁模板、普通流体压力方程和网格面积分。第一组从与 VWiS 一致的均匀来流启动，第二组在第 0 步额外投影。默认配置仍在普通流体与近壁流体上共同求压。
+
+~~~bash
+for mode in uniform projected; do
+    "$exe" "$case_dir/static_cylinder.in" ibm.steps=4 ibm.output="$mode.csv" \
+        ibm.load_scheme=legacy_faces ibm.projection_scheme=legacy_regular \
+        ibm.regular_start="$mode"
+done
+~~~
+
+`legacy_regular` 限制为等间距立方单元上的单个静止闭合体，须显式选择 `legacy_faces`。不支持运动、薄体、壁函数、两个增量模式和镜像重映射。所有普通流体须连到出口，入口和出口不能受阻。更换投影或启动选项须重新计算。
+
+`regular_projected` 表示该行是否做过投影。均匀启动的第 0 行保留实际初始散度。此模式的 `divergence` 只统计普通流体。`wall_flux_error` 仍测量固体交界网格面的最大绝对通量。原版初始化在强制层与固体间留下非零通量，这些面不参加普通流体压力投影。不要用此模式的散度判断该处是否无穿透。其他字段见[投影说明](../../tests/legacy_replay/REGULAR_PROJECTION.md)，三组差值见[移植记录](../../../_Docs/verification/IBM与FSI移植记录.md#近壁插值和启动方式对整段流场的影响)。
+
 ## 受力平移与重启
 
 [受力圆柱](fsi_cylinder.in)沿 y 轴运动。以下命令在新目录中先算一步，换分块续算到第 3 步，再做一次连续计算。使用上节定义的 `case_dir` 和 `exe`。

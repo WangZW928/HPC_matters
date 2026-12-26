@@ -179,3 +179,85 @@ unrelaxed residual with the configured tolerance. `relaxation.csv` separates
 the original angular update with the default internal setting from the
 explicit `-str 1` branch. The replay treats native tolerance mutations and
 missing history commits as observations.
+
+## Static interpolation and Cartesian recovery
+
+The optional AMReX test executable `avwis_ibm_regular_interpolation` uses
+the static `-imm 1` convention. Build the test with `BUILD_TESTING=ON`.
+Set `IBM_INTERPOLATION` to its absolute path. Use a new work directory on
+each run. The reference trace and the instrumented trace need the same
+serial PETSc build environment and solver controls.
+
+```bash
+set -e
+fixture=tests/legacy_replay
+work=$(mktemp -d "${AVWIS_RUN_ROOT:?}/ibm-interpolation.XXXXXXXX")
+python3 -B "$fixture/build.py" --build "$work/native" --jobs 4 \
+    --channel-stage-trace
+python3 -B "$fixture/ibm_replay.py" --work "$work/reference" \
+    --legacy "$work/native/vwis_channel_stage_trace" --amrex "${IBM_FLOW:?}" \
+    --seed uniform --step-tol 1e-14
+python3 -B "$fixture/build.py" --build "$work/probe" --jobs 4 \
+    --channel-stage-trace --ibm-interpolation-trace
+python3 -B "$fixture/ibm_replay.py" --work "$work/extra" \
+    --legacy "$work/probe/vwis_ibm_interpolation_trace" \
+    --seed uniform --step-tol 1e-14
+python3 -B "$fixture/ibm_interpolation.py" --pair "$work/reference" \
+    --instrumented "$work/extra" --exe "${IBM_INTERPOLATION:?}" \
+    --report "$work/report.json"
+```
+
+Use `--ranks 4` with an MPI test executable. Omit `--exe` for a NumPy
+replay. With only `--pair` and `--report` the script checks velocity
+recovery using the original four-step trace. With `--instrumented` it
+also checks that the observer leaves 44 reference files byte-identical,
+then replays all 144 no-slip stencils, the first face update and the first
+recovery. The AMReX probe compares each donor address and weight because
+a uniform seed can conceal a wrong stencil. It also measures the default
+implementation on the same initial field. The native-plane test uses the
+same global coordinate map as the cylinder driver. For MPI, each rank
+loads the small fixture, then operates only on its assigned grid boxes.
+
+The original static case calls `IBMInterpolationAdvanced` once, before
+the time loop. `InterceptionPoint` searches the adjacent I, J, K planes in
+order. If any vertex of the first intercepted triangle is nonregular, the
+fixed-wall velocity at that forcing point is zero. For this cylinder, 112
+points interpolate the seed velocity and 32 fall under the zero rule.
+Every face touching a forcing point receives an integrated normal flux
+from the arithmetic mean of its adjacent velocities. The solid seed still
+participates in this update. `Contra2Cart` then sets solid velocities to
+zero, retains the forcing values and averages the two normal face fluxes
+divided by face area on regular cells. Only that last recovery stage repeats
+on the four corrected native flux fields.
+
+The test uses a closed, stationary body in a Cartesian channel with periodic
+span and no wall model. The AMReX compatibility functions take the supplied
+mask as input. Matching these stages establishes interpolation and recovery
+for the fixed mask. The momentum predictor, pressure correction, load
+integration and moving-wall cases require separate checks.
+
+### Comparing complete driver histories
+
+Use the reference trace from above and the AMReX flow executable with the
+regular-cell option enabled.
+
+```bash
+python3 -B "$fixture/regular_flow_replay.py" --pair "$work/reference" \
+    --exe "${IBM_FLOW:?}" --work "$work/drivers"
+```
+
+The three runs use the same `legacy_faces` quadrature, input surface, single
+box, and time step. The `fluid` case retains the default projection. Both
+`uniform` and `projected` use `legacy_regular`. Only the latter projects
+the initial seed. In this audit the native reference always starts from
+the uniform restart. Supplying `--work` without `--exe` rereads saved output.
+
+For state n, sample `stage-velocity-old` at n and `stage-pressure` at n−1.
+Use the seed pressure at zero and the final `ufield` for the fourth advance.
+Compare pressure after removing each field's mean over the 5792 regular
+cells. Use the native force and moment sampled before each of the four
+advances, converting force coefficients back to physical force per component
+and reversing the sign of the native moment. The output `comparison.json`
+retains the unprojected divergence at uniform startup, the wall interface
+flux, and the final differences in all three integrated face fluxes. These
+numbers measure the coupled effect of the different numerical schemes.

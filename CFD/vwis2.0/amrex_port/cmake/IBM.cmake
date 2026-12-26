@@ -8,6 +8,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBProjection.cpp
     src/ibm/AVWiSIBMapped.cpp
     src/ibm/AVWiSIBInterpolation.cpp
+    src/ibm/AVWiSIBRegularInterpolation.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
@@ -51,8 +52,13 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_projection tests/ibm/RegularProjectionTest.cpp)
+    add_test(NAME avwis_ibm_regular_flow
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_flow_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_regular_flow PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_mapped tests/ibm/MappedTest.cpp)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
+    avwis_ibm_test(avwis_ibm_regular_interpolation tests/ibm/RegularInterpolationTest.cpp)
     add_test(NAME avwis_ibm_wall_function
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/wall_function_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)

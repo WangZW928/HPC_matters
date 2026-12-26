@@ -21,7 +21,8 @@ namespace avwis::ibm::detail {
 // with boxes, not cells. Host masks may be empty on all-fluid tiles.
 template<class HostMask>
 void require_outlet(amrex::Geometry const& grid, amrex::MultiFab const& cells,
-                    amrex::iMultiFab const* cuts, HostMask const& host_mask)
+                    amrex::iMultiFab const* cuts, HostMask const& host_mask,
+                    bool only_regular = false)
 {
     using amrex::IntVect;
     struct Link { IntVect cell, neighbor; int component; };
@@ -47,7 +48,9 @@ void require_outlet(amrex::Geometry const& grid, amrex::MultiFab const& cells,
             cut = local_cuts.const_array();
         }
         for (amrex::BoxIterator bit(valid); bit.ok(); ++bit) {
-            label(bit()) = mask && mask(bit()) == solid_cell ? 0 : -1;
+            bool const blocked = mask && (only_regular ? mask(bit()) != regular_cell
+                                                      : mask(bit()) == solid_cell);
+            label(bit()) = blocked ? 0 : -1;
         }
         for (amrex::BoxIterator bit(valid); bit.ok(); ++bit) {
             if (label(bit()) != -1) continue;

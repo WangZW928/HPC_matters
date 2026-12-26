@@ -43,6 +43,12 @@ RegularReport project_regular(amrex::Geometry const& geometry, amrex::MultiFab c
                               double dt, double tolerance, int max_iterations,
                               RegularRepair repair = RegularRepair::interface_flux);
 
+// Report the unprojected initial field with its actual compatibility gap
+// and maximum divergence. No face correction or pressure solve is applied.
+RegularReport regular_seed_report(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
+                                  amrex::Array<amrex::MultiFab,3> const& flux,
+                                  amrex::MultiFab const& pressure, double dt);
+
 } // namespace avwis::ibm::detail
 
 #endif

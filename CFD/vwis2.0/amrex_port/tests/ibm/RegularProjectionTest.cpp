@@ -1,4 +1,5 @@
 #include "AVWiSIBRegularProjection.H"
+#include "AVWiSIBConnectivity.H"
 
 #include <AMReX.H>
 #include <AMReX_Gpu.H>
@@ -55,6 +56,32 @@ void reject(F&& operation, char const* expected)
         throw;
     }
     throw std::runtime_error("regular projection accepted invalid input");
+}
+
+void connectivity(Geometry const& geometry, MultiFab const& tags)
+{
+    // A closed ring of forced cells encloses a regular pocket across several
+    // boxes. Counting forced pressure cells would wrongly reconnect it.
+    iMultiFab markers(tags.boxArray(),tags.DistributionMap(),1,0,
+                      MFInfo().SetArena(The_Pinned_Arena()));
+    std::vector<Array4<int const>> views(markers.local_size());
+    for (MFIter mfi(markers); mfi.isValid(); ++mfi) {
+        views[mfi.LocalIndex()] = markers.const_array(mfi);
+        auto const t = markers.array(mfi);
+        for (BoxIterator bit(mfi.validbox()); bit.ok(); ++bit) {
+            auto const& p = bit();
+            t(p) = tag(p[0],p[1]) == 1 ? 1 : 0;
+        }
+    }
+    auto const host_mask = [&](int local) { return views[local]; };
+    avwis::ibm::detail::require_outlet(geometry,tags,nullptr,host_mask);
+    try {
+        avwis::ibm::detail::require_outlet(geometry,tags,nullptr,host_mask,true);
+    } catch (std::invalid_argument const& error) {
+        if (std::string(error.what()).find("isolates a fluid region") != std::string::npos) return;
+        throw;
+    }
+    throw std::runtime_error("unreachable regular pressure component was accepted");
 }
 
 void manufactured(Geometry const& geometry, MultiFab& tags, Faces& q, MultiFab& pressure)
@@ -199,6 +226,7 @@ void run(char const* path, int block)
     for (int d = 0; d < 3; ++d) {
         q[d].define(convert(boxes,IntVect::TheDimensionVector(d)),mapping,1,1);
     }
+    connectivity(geometry,tags);
     manufactured(geometry,tags,q,pressure);
     if (path) probe(path,geometry,tags,q,pressure);
 }
