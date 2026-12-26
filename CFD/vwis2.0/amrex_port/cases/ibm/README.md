@@ -305,7 +305,9 @@ out=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-stats.XXXXXXXX")
 - `p` 取当步投影后用于载荷积分的压力场。相对速度和瞬时剪切使用投影前的预测速度。面元均值和合载荷的采样位置不同。
 - 平均剪切和雷诺应力取此前已接受的正时间层，由面通量重构的速度逐步累计。输出间隔只控制写文件，不影响累计。第 0 至 3 步的 `history_steps` 依次为 0、0、1、2。
 
-此功能要求正黏度、`fluid` 投影和 `triangles` 载荷，允许壁函数。暂不支持多体、运动、FSI、薄体、拉伸网格、`mirror_remap` 和检查点续算。详见[取样时刻和原版对照条件](../../tests/legacy_replay/SURFACE_STATS.md)。
+此功能要求正黏度、`fluid` 投影和 `triangles` 载荷，允许壁函数。暂不支持多体、运动、FSI、薄体、拉伸网格和 `mirror_remap`。详见[取样时刻和原版对照条件](../../tests/legacy_replay/SURFACE_STATS.md)。
+
+使用 `ibm.checkpoint` 时，面元帧、最后写出时刻和各供值点的速度累计量一并保存。用 `ibm.restart` 恢复时，仍须开启统计并指定新的面元目录。可改变网格分块、输出间隔和格式。程序从下一步接续，不重复累计已保存的帧。示例见[从第 2 步恢复到第 4 步](../../tests/legacy_replay/SURFACE_STATS.md#从静止体联合检查点续算)。
 
 ## 圆柱完整回归
 

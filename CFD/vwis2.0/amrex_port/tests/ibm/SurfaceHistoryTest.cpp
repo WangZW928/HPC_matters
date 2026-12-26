@@ -3,6 +3,8 @@
 #include "AVWiSIBSurfaceStats.H"
 #include "MappedReference.H"
 
+#include <cstdlib>
+#include <filesystem>
 #include <vector>
 
 namespace {
@@ -93,7 +95,7 @@ void verify(Advance const& flow, SurfaceSearch const& cube, AdvanceOptions const
     check(error < 2.e-11,"wrong pressure, shear or Reynolds time level");
 }
 
-void run()
+void run(std::string const& directory)
 {
     Box const domain({0,0,0},{15,15,7});
     RealBox const physical({-2.,-2.,0.},{2.,2.,2.});
@@ -113,17 +115,17 @@ void run()
     Advance plain(grid,cells,mapping,cube,options);
     options.surface_statistics = true;
     Advance flow(grid,cells,mapping,cube,options);
-    rejected([&] { flow.restart("unused",""); },"checkpoints are unsupported");
     plain.initialize(step);
     auto const report = flow.initialize(step);
     check(report.forced == 152,"unexpected periodic box mask");
     rejected([&] { plain.surface_frame(); },"statistics are disabled");
-    rejected([&] { flow.checkpoint("unused","",""); },"checkpoints are unsupported");
+    rejected([&] { flow.restart("unused",""); },"uninitialized flow");
     rejected([&] { flow.write_surface("unused",1,step,SurfaceFormat::csv); },"step mismatch");
     std::vector<MultiFab> history;
     verify(flow,cube,options,0,history);
     for (int level = 1; level <= 3; ++level) {
         flow.trial(step*0.5,{},{});
+        rejected([&] { flow.checkpoint("unused","",""); },"before checkpointing");
         rejected([&] { flow.write_surface("unused",level-1,0,SurfaceFormat::csv); },"before surface output");
         rejected([&] { flow.trial_body_loads({}); },"reference moment center");
         flow.reject_trial();
@@ -142,6 +144,32 @@ void run()
               difference(flow.pressure(),plain.pressure()) < 2.e-8,"statistics changed flow");
         verify(flow,cube,options,level,history);
     }
+
+    // Library callers can checkpoint either side of writing the frame.
+    auto const pending_file = directory+"/unwritten";
+    auto const completed_file = directory+"/written";
+    flow.checkpoint(pending_file,"stats","step 3");
+    Advance resumed(grid,cells,mapping,cube,options);
+    rejected([&] { resumed.restart(pending_file,"wrong"); },"incompatible format");
+    check(resumed.restart(pending_file,"stats") == "step 3","lost driver metadata");
+    verify(resumed,cube,options,3,history);
+    check(!resumed.surface_written(3,3*step),"unwritten frame marked complete");
+    rejected([&] { resumed.write_surface(directory+"/missing/file",3,3*step,SurfaceFormat::csv); },
+             "Cannot publish");
+    resumed.write_surface(directory+"/third.csv",3,3*step,SurfaceFormat::csv);
+    resumed.checkpoint(completed_file,"stats","step 3");
+    Advance written(grid,cells,mapping,cube,options);
+    written.restart(completed_file,"stats");
+    verify(written,cube,options,3,history);
+    check(written.surface_written(3,3*step),"lost frame publication status");
+    rejected([&] { written.write_surface(directory+"/twice.csv",3,3*step,SurfaceFormat::csv); },
+             "already written");
+    auto& last = history.emplace_back(cells,mapping,3,image_radius);
+    MultiFab::Copy(last,flow.velocity(),0,0,3,image_radius);
+    written.trial(step*0.5,{},{});
+    written.reject_trial();
+    written.advance(step,{},{});
+    verify(written,cube,options,4,history);
 }
 
 } // namespace
@@ -150,13 +178,24 @@ int main(int argc, char** argv)
 {
     amrex::Initialize(argc,argv);
     int status = 0;
+    namespace parallel = amrex::ParallelDescriptor;
+    char directory[] = "avwis-surface-history-XXXXXX";
+    if (parallel::IOProcessor() && !::mkdtemp(directory)) directory[0] = '\0';
+    parallel::Bcast(directory,sizeof(directory),parallel::IOProcessorNumber());
     try {
-        run();
+        check(directory[0] != '\0',"cannot create temporary directory");
+        run(directory);
     } catch (std::exception const& error) {
         amrex::Print() << error.what() << '\n';
         status = 1;
     }
-    amrex::ParallelDescriptor::ReduceIntMax(status);
+    parallel::Barrier();
+    if (parallel::IOProcessor() && directory[0]) {
+        std::error_code error;
+        std::filesystem::remove_all(directory,error);
+        if (error) status = 1;
+    }
+    parallel::ReduceIntMax(status);
     amrex::Finalize();
     return status;
 }

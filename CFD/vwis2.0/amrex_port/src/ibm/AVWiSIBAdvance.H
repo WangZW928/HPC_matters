@@ -42,6 +42,8 @@ enum class RegularTranslation { Disabled, MovingWall, NativeReplay };
 enum class RegularWallModel { Disabled, Integral, Power };
 
 struct AdvanceOptions {
+    // Homogeneous x-low velocity is supported by the standard Cartesian
+    // projection. Applications normalizing forces by inflow still need U>0.
     double inlet_velocity = 1;
     double viscosity = 0.01;
     double projection_tolerance = 1.e-10;
@@ -168,6 +170,7 @@ public:
     // Optional stationary surface observations. Step zero is a snapshot
     // and does not contribute to the positive-time velocity history.
     SurfaceFrame const& surface_frame() const;
+    bool surface_written(amrex::Long step, double time) const;
     void write_surface(std::string const& path, amrex::Long step, double time, SurfaceFormat format);
 
     // Collective on a shared filesystem. Checkpoint requires a new directory
@@ -216,6 +219,7 @@ public:
     Rotor const& rotor() const;
 
 private:
+    void commit_trial();
     std::unique_ptr<detail::AdvanceImpl> impl_;
 };
 

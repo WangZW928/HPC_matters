@@ -1,15 +1,22 @@
 #include "AVWiSIBSurfaceStats.H"
 #include "AVWiSIBSurfaceOutput.H"
+#include "AVWiSIBSurfaceObserver.H"
 
 #include <AMReX_GpuContainers.H>
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_ParallelDescriptor.H>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <iomanip>
 #include <limits>
-#include <stdexcept>
+#include <locale>
+#include <map>
+#include <numeric>
 #include <optional>
+#include <sstream>
+#include <stdexcept>
 
 namespace avwis::ibm {
 namespace {
@@ -314,6 +321,218 @@ void SurfaceStatistics::write_accepted(std::string const& path, amrex::Long step
     s.written = s.frames;
     s.last_step = step;
     s.last_time = time;
+}
+
+namespace {
+
+// Local parsing, transfers and allocation may fail on just one rank. Every
+// rank must agree on success before the next collective or state commit.
+template <class Operation>
+void checkpoint_stage(char const* message, Operation const& operation)
+{
+    int failed = 0;
+    try { operation(); } catch (...) { failed = 1; }
+    parallel::ReduceIntMax(failed);
+    if (failed) throw std::runtime_error(message);
+}
+
+void require_history(bool valid)
+{
+    if (!valid) throw std::runtime_error("Invalid IBM surface history");
+}
+
+template <class T>
+std::vector<T> host_copy(DeviceVector<T> const& data)
+{
+    std::vector<T> result(data.size());
+    amrex::Gpu::copy(amrex::Gpu::deviceToHost,data.begin(),data.end(),result.begin());
+    return result;
+}
+
+void write_frame(std::ostream& out, SurfaceFrame const& frame)
+{
+    for (std::size_t i = 0; i < frame.faces.size(); ++i) {
+        auto const& f = frame.faces[i];
+        out << frame.count[i] << ' ' << f.pressure << ' ' << f.shear << ' ' << f.mean_shear;
+        for (int d = 0; d < 3; ++d) out << ' ' << f.reynolds[d];
+        for (int d = 0; d < 3; ++d) out << ' ' << f.relative_velocity[d];
+        out << '\n';
+    }
+}
+
+void read_frame(std::istream& in, SurfaceFrame& frame)
+{
+    for (auto const expected : frame.count) {
+        Long count;
+        require_history((in >> count) && count == expected);
+        Record values{};
+        for (int j = 0; j < 9; ++j) {
+            require_history((in >> values[j]) && std::isfinite(values[j]));
+            if (!count || (!frame.history_steps && j >= 2 && j < 6)) require_history(values[j] == 0);
+        }
+        require_history(values[1] >= 0 && values[2] >= 0);
+        frame.faces.push_back(unpack(values.data()));
+    }
+}
+
+using SiteKey = std::array<int,3>;
+
+void write_site(std::ostream& out, detail::DonorIndices const& index,
+                SurfaceSite const& site, History const& history)
+{
+    for (int d = 0; d < 3; ++d) out << index.point[d] << ' ';
+    out << site.face << ' ' << site.sb << ' ' << site.sc;
+    for (int d = 0; d < 3; ++d) out << ' ' << site.weights[d];
+    for (int j = 0; j < 3; ++j) {
+        for (int d = 0; d < 3; ++d) out << ' ' << index.cells[j][d];
+    }
+    for (int j = 0; j < 3; ++j) {
+        auto const& m = history[j];
+        for (int d = 0; d < 3; ++d) out << ' ' << m.sum[d];
+        for (int d = 0; d < 3; ++d) out << ' ' << m.square[d];
+        for (int d = 0; d < 3; ++d) out << ' ' << m.cross[d];
+    }
+    out << '\n';
+}
+
+// Only the owning rank validates a site's geometry. Exactly the global
+// number of records must consume every rank's distinct local key once.
+void read_sites(std::istream& in, Long total, Long steps,
+                std::vector<detail::DonorIndices> const& indices,
+                std::vector<Site> const& sites, DeviceVector<History>& accepted)
+{
+    std::map<SiteKey,std::size_t> slots;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        auto const& p = indices[i].point;
+        require_history(slots.emplace(SiteKey{p[0],p[1],p[2]},i).second);
+    }
+    std::vector<History> history(indices.size());
+    for (Long n = 0; n < total; ++n) {
+        SiteKey key;
+        int face, cells[3][3];
+        double sb, sc, weights[3];
+        in >> key[0] >> key[1] >> key[2] >> face >> sb >> sc;
+        for (auto& w : weights) in >> w;
+        for (auto& cell : cells) for (int& value : cell) in >> value;
+        require_history(bool(in));
+        auto const found = slots.find(key);
+        if (found == slots.end()) {
+            in.ignore(std::numeric_limits<std::streamsize>::max(),'\n');
+            continue;
+        }
+        auto const i = found->second;
+        slots.erase(found);
+        auto const& site = sites[i].input;
+        require_history(face == site.face && sb == site.sb && sc == site.sc);
+        for (int j = 0; j < 3; ++j) {
+            require_history(weights[j] == site.weights[j]);
+            for (int d = 0; d < 3; ++d) require_history(cells[j][d] == indices[i].cells[j][d]);
+            auto& m = history[i][j];
+            for (int d = 0; d < 3; ++d) in >> m.sum[d];
+            for (int d = 0; d < 3; ++d) in >> m.square[d];
+            for (int d = 0; d < 3; ++d) in >> m.cross[d];
+            require_history(bool(in));
+            for (int d = 0; d < 3; ++d) {
+                require_history(std::isfinite(m.sum[d]) && std::isfinite(m.square[d]) &&
+                                std::isfinite(m.cross[d]) && m.square[d] >= 0);
+                if (!steps) require_history(m.sum[d] == 0 && m.square[d] == 0 && m.cross[d] == 0);
+            }
+        }
+        require_history(in.get() == '\n');
+    }
+    in >> std::ws;
+    require_history(slots.empty() && in.eof());
+    amrex::Gpu::copy(amrex::Gpu::hostToDevice,history.begin(),history.end(),accepted.begin());
+}
+
+} // namespace
+
+bool detail::SurfaceObserver::written(Long step, double time) const noexcept
+{
+    auto const& s = *statistics.state;
+    return s.steps == step && s.written == s.frames && s.last_step == step && s.last_time == time;
+}
+
+std::string detail::SurfaceObserver::checkpoint() const
+{
+    auto const& s = *statistics.state;
+    std::string local, result;
+    std::vector<int> lengths, offsets;
+    checkpoint_stage("Cannot encode IBM surface history",[&] {
+        require_history(!s.pending && s.frame && s.frames == s.steps+1);
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<double>::max_digits10);
+        if (parallel::IOProcessor()) {
+            auto const& frame = *s.frame;
+            Long const count = std::accumulate(frame.count.begin(),frame.count.end(),Long(0));
+            out << "avwis-surface-v1 " << s.steps << ' ' << s.frames << ' ' << frame.history_steps
+                << ' ' << s.written << ' ' << s.last_step << ' ' << (s.written < 0 ? 0 : s.last_time)
+                << ' ' << s.area.size() << ' ' << count << '\n';
+            write_frame(out,frame);
+        }
+        auto const sites = host_copy(s.sites);
+        auto const donors = host_copy(indices);
+        auto const history = host_copy(s.accepted);
+        for (std::size_t i = 0; i < sites.size(); ++i) {
+            write_site(out,donors[i],sites[i].input,history[i]);
+        }
+        local = out.str();
+        require_history(out.good() && local.size() <= std::numeric_limits<int>::max());
+        lengths.resize(parallel::NProcs());
+        offsets.resize(lengths.size());
+        lengths[parallel::MyProc()] = static_cast<int>(local.size());
+    });
+    if (parallel::NProcs() == 1) return local;
+    parallel::ReduceIntSum(lengths.data(),parallel::NProcs());
+    checkpoint_stage("Cannot allocate IBM surface history",[&] {
+        Long total = 0;
+        for (int n = 0; n < parallel::NProcs(); ++n) {
+            int const rank = (parallel::IOProcessorNumber()+n)%parallel::NProcs();
+            offsets[rank] = static_cast<int>(total);
+            total += lengths[rank];
+            require_history(total <= std::numeric_limits<int>::max());
+        }
+        if (parallel::IOProcessor()) result.resize(total);
+    });
+    parallel::Gatherv(local.data(),lengths[parallel::MyProc()],result.data(),lengths,offsets,
+                      parallel::IOProcessorNumber());
+    return result;
+}
+
+void detail::SurfaceObserver::restore(std::string const& payload)
+{
+    auto& s = *statistics.state;
+    SurfaceFrame frame;
+    checkpoint_stage("Cannot allocate IBM surface frame",[&] {
+        frame.area = s.area;
+        frame.count.resize(s.area.size());
+        for (int face : s.face) ++frame.count[face];
+    });
+    parallel::ReduceLongSum(frame.count.data(),static_cast<int>(frame.count.size()));
+    checkpoint_stage("Invalid IBM surface history",[&] {
+        // Counts from the saved file never determine allocations or loop bounds.
+        Long const total = std::accumulate(frame.count.begin(),frame.count.end(),Long(0));
+        std::istringstream in(payload);
+        in.imbue(std::locale::classic());
+        std::string version;
+        Long faces, count;
+        in >> std::setw(32) >> version >> s.steps >> s.frames >> frame.history_steps
+           >> s.written >> s.last_step >> s.last_time >> faces >> count;
+        require_history(in && version == "avwis-surface-v1" && faces == Long(s.area.size()) &&
+                        count == total && s.steps >= 0 && s.steps < std::numeric_limits<Long>::max() &&
+                        s.frames == s.steps+1 && frame.history_steps == std::max(Long(0),s.steps-1));
+        if (s.written == -1) {
+            require_history(s.last_step == -1 && s.last_time == 0);
+            s.last_time = -std::numeric_limits<double>::infinity();
+        } else {
+            require_history(s.last_step >= 0 && s.last_step <= s.steps &&
+                            s.written == s.last_step+1 && std::isfinite(s.last_time));
+        }
+        read_frame(in,frame);
+        read_sites(in,total,s.steps,host_copy(indices),host_copy(s.sites),s.accepted);
+        s.frame.emplace(std::move(frame));
+    });
 }
 
 } // namespace avwis::ibm

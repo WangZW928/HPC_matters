@@ -81,8 +81,8 @@ def audit(command, work, full):
     if full:
         options = ["ibm.surface_dir=bad", "ibm.surface_interval=1"]
         for label, extra, message in [
-                ("resume", ["ibm.restart=missing"], "do not support checkpoint/restart"),
-                ("save", ["ibm.checkpoint=save"], "do not support checkpoint/restart"),
+                ("resume", ["ibm.restart=bad"], "separate directory"),
+                ("save", ["ibm.checkpoint=bad"], "separate directory"),
                 ("stretch", ["ibm.y_stretch=0.3"], "one stationary closed body"),
                 ("regular", ["ibm.projection_scheme=legacy_regular", "ibm.load_scheme=legacy_faces"],
                  "one stationary closed body"),

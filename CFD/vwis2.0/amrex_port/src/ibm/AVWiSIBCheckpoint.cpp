@@ -48,7 +48,10 @@ void broadcast(std::string& text)
     int size = text.size() > std::numeric_limits<int>::max() ? -1 : static_cast<int>(text.size());
     amrex::ParallelDescriptor::Bcast(&size,1,IOProcessorNumber());
     require(size >= 0,"metadata too large to broadcast");
-    text.resize(size);
+    int failed = 0;
+    try { text.resize(size); } catch (...) { failed = 1; }
+    amrex::ParallelDescriptor::ReduceIntMax(failed);
+    require(!failed,"cannot allocate broadcast buffer");
     if (size) amrex::ParallelDescriptor::Bcast(text.data(),size,IOProcessorNumber());
 }
 
@@ -185,6 +188,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
         << options.stationary_increment << ' ' << options.persistent_increment;
     // Keep the no-slip v1 and v2 contract byte-for-byte compatible.
     if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
+    if (options.surface_statistics) out << " surface-statistics-v1";
     if (options.mirror_remap) out << " mirror-remap-v1";
     if (options.open_sweep) out << " open-sweep-v1";
     if (options.legacy_cn) {
@@ -274,13 +278,15 @@ void write_checkpoint(std::string const& path, std::string const& signature,
                       CheckpointMotion const& motion, amrex::Geometry const& geometry,
                       std::vector<Body> const& bodies, AdvanceOptions const& options,
                       MultiFab const& velocity, MultiFab const& pressure,
-                      amrex::Array<MultiFab,3> const& flux, MultiFab const* friction)
+                      amrex::Array<MultiFab,3> const& flux, MultiFab const* friction,
+                      std::string const* surface)
 {
     std::string const header = contract(geometry,bodies,options,signature) + encode(motion,options.legacy_cn);
     require_agreement(path);
     require_agreement(header);
     require(bool(friction) == (options.regular_wall != RegularWallModel::Disabled),
             "inconsistent wall history");
+    require(bool(surface) == options.surface_statistics,"inconsistent surface history");
     std::array<MultiFab const*,6> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2],friction};
     auto const count = friction ? names.size() : names.size()-1;
     auto const staging = fs::path(on_io_rank([&] {
@@ -308,6 +314,7 @@ void write_checkpoint(std::string const& path, std::string const& signature,
         }
         amrex::ParallelDescriptor::Barrier();
         on_io_rank([&] {
+            if (surface) write_text(staging / "SurfaceHistory",*surface);
             write_text(staging / "Header",header);
             write_text(staging / "Manifest",manifest(staging));
             publish(staging,path);
@@ -326,7 +333,7 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
                                  amrex::Geometry const& geometry, std::vector<Body> const& bodies,
                                  AdvanceOptions const& options, MultiFab& velocity,
                                  MultiFab& pressure, amrex::Array<MultiFab,3>& flux,
-                                 MultiFab* friction)
+                                 MultiFab* friction, std::string* surface)
 {
     auto const expected = contract(geometry,bodies,options,signature);
     require_agreement(path);
@@ -334,8 +341,17 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
     require(bool(friction) == (options.regular_wall != RegularWallModel::Disabled),
             "inconsistent wall history");
     auto const count = friction ? names.size() : names.size()-1;
+    require(bool(surface) == options.surface_statistics,"inconsistent surface history");
     fs::path const root(path);
     auto const header = on_io_rank([&] {
+        // Bound allocations by the mesh and at most one site per grid cell.
+        // Up to 25 bytes per binary64 value, 12 per integer and a short header.
+        auto const history = root / "SurfaceHistory";
+        if (fs::exists(history)) {
+            auto const cells = std::min<amrex::Long>(geometry.Domain().numPts(),std::numeric_limits<int>::max());
+            auto const limit = 1024ULL + 384ULL*bodies.front().surface->surface().faces.size() + 1024ULL*cells;
+            require(fs::is_regular_file(history) && fs::file_size(history) <= limit,"oversized surface history");
+        }
         require(read_text(root / "Manifest") == manifest(root),"integrity mismatch");
         for (std::size_t i = 0; i < count; ++i) {
             auto const* name = names[i];
@@ -347,6 +363,12 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
     require(header.compare(0,expected.size(),expected) == 0,
             "incompatible format, geometry, surface or configuration");
     auto metadata = decode(header.substr(expected.size()),bodies.size(),options.legacy_cn);
+    auto payload = on_io_rank([&] {
+        auto const history = root / "SurfaceHistory";
+        require(fs::is_regular_file(history) == bool(surface),"missing or unexpected surface history");
+        return surface ? read_text(history) : std::string{};
+    });
+    if (surface) *surface = std::move(payload);
 
     std::array<MultiFab*,6> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2],friction};
     auto const boxes = amrex::VisMF((root / names[0]).string()).boxArray();

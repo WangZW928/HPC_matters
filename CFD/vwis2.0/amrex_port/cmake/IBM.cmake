@@ -74,7 +74,10 @@ if (BUILD_TESTING)
     add_test(NAME avwis_ibm_surface_flow
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_flow_audit.py"
         --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
-    set_tests_properties(avwis_ibm_surface_flow PROPERTIES TIMEOUT 600)
+    add_test(NAME avwis_ibm_surface_restart
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_restart.py"
+        --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)
+    set_tests_properties(avwis_ibm_surface_flow avwis_ibm_surface_restart PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_projection tests/ibm/ProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_projection tests/ibm/RegularProjectionTest.cpp)
     avwis_ibm_test(avwis_ibm_wall_stress tests/ibm/WallStressTest.cpp)
@@ -86,6 +89,19 @@ if (BUILD_TESTING)
     add_executable(avwis_ibm_regular_wall_replay EXCLUDE_FROM_ALL tests/ibm/RegularWallReplay.cpp)
     target_link_libraries(avwis_ibm_regular_wall_replay PRIVATE avwis_ibm)
     avwis_enable_cuda(avwis_ibm_regular_wall_replay DEVICE_LINK tests/ibm/RegularWallReplay.cpp)
+    # Analytical axial-shear benchmark with a Python-generated exact seed.
+    add_executable(avwis_ibm_exact_load EXCLUDE_FROM_ALL tests/ibm/ExactLoad.cpp)
+    target_link_libraries(avwis_ibm_exact_load PRIVATE avwis_ibm)
+    avwis_enable_cuda(avwis_ibm_exact_load DEVICE_LINK tests/ibm/ExactLoad.cpp)
+    if (avwis_numpy_import_result STREQUAL "0" AND NOT AMReX_CUDA AND NOT AMReX_MPI)
+        set_target_properties(avwis_ibm_exact_load PROPERTIES EXCLUDE_FROM_ALL FALSE)
+        add_dependencies(avwis_ibm_checks avwis_ibm_exact_load)
+        add_test(NAME avwis_ibm_exact_load_fast
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/exact_load.py"
+                --exe $<TARGET_FILE:avwis_ibm_exact_load> --flow $<TARGET_FILE:avwis_ibm_flow>
+                --quick --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_exact_load_fast PROPERTIES TIMEOUT 300)
+    endif()
     # Paired initialization study uses external reference trajectories.
     add_executable(avwis_ibm_regular_seed EXCLUDE_FROM_ALL tests/ibm/RegularSeedStudy.cpp)
     target_link_libraries(avwis_ibm_regular_seed PRIVATE avwis_ibm)
@@ -202,6 +218,11 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
     if (avwis_numpy_import_result STREQUAL "0")
         if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+            avwis_ibm_test(avwis_ibm_step_budget tests/ibm/ComovingBudget.cpp
+                "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/step_budget_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --control-exe $<TARGET_FILE:avwis_ibm_step_budget>
+                --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(avwis_ibm_step_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi
                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_switch_restart.py"
                     --cpu $<TARGET_FILE:avwis_ibm_flow> --open-sweep --cpu-only

@@ -384,7 +384,13 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || mapping.size() != cells.size()) {
         throw std::invalid_argument("IBM advance requires a complete Cartesian level with periodic z");
     }
-    if (!std::isfinite(options.inlet_velocity) || options.inlet_velocity <= 0
+    // The standard Cartesian projection can impose homogeneous velocity
+    // at x-low. Increment relaxation and the compatibility paths assume inflow.
+    bool const requires_inflow = options.legacy_regular || options.mirror_remap ||
+        options.stationary_increment || options.persistent_increment || options.wallfunction ||
+        options.surface_statistics;
+    if (!std::isfinite(options.inlet_velocity) || options.inlet_velocity < 0
+        || (requires_inflow && options.inlet_velocity == 0)
         || !std::isfinite(options.viscosity) || options.viscosity < 0
         || !std::isfinite(options.projection_tolerance) || options.projection_tolerance <= 0
         || options.projection_max_iterations < 1) {
@@ -908,7 +914,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
                     auto const& stencil = forced.back().stencil;
                     if (stencil.method != ImageMethod::wall_value) {
                         sites.push_back({triangle,stencil.sb,stencil.sc,stencil.weights});
-                        observer_indices.push_back({local,stencil.donors});
+                        observer_indices.push_back({local,stencil.donors,p});
                     }
                 }
                 totals[5] += forced.back().stencil.method != ImageMethod::triangle;
@@ -1693,6 +1699,9 @@ Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
               surface,options)
 {
     detail::require_mapped_epoch(metric,expected_epoch);
+    if (options.inlet_velocity == 0) {
+        throw std::invalid_argument("Mapped IBM advance requires positive inflow");
+    }
     if (options.surface_statistics) {
         throw std::invalid_argument("Surface statistics require a uniform Cartesian grid");
     }
@@ -1791,6 +1800,12 @@ void Advance::accept_trial()
             throw;
         }
     }
+    commit_trial();
+}
+
+void Advance::commit_trial()
+{
+    auto& next = *impl_->pending;
     std::swap(impl_->accepted,impl_->candidate);
     if (next.updated) impl_->plan = std::move(next.updated);
     impl_->accepted_motions = std::move(next.motions);
@@ -1803,6 +1818,12 @@ SurfaceFrame const& Advance::surface_frame() const
     impl_->require_initialized();
     if (!impl_->plan->observer) throw std::logic_error("IBM surface statistics are disabled");
     return impl_->plan->observer->statistics.accepted_frame();
+}
+
+bool Advance::surface_written(amrex::Long step, double time) const
+{
+    impl_->require_initialized();
+    return impl_->plan->observer && impl_->plan->observer->written(step,time);
 }
 
 void Advance::write_surface(std::string const& path, amrex::Long step, double time, SurfaceFormat format)
@@ -1820,19 +1841,20 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
 {
     impl_->require_initialized();
     if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
-    if (impl_->options.surface_statistics) throw std::logic_error("IBM statistics checkpoints are unsupported");
     if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before checkpointing");
     auto const& state = impl_->accepted;
+    auto const& observer = impl_->plan->observer;
+    auto const surface = observer ? observer->checkpoint() : std::string{};
     detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra,state.cn_seed},
                              impl_->geometry,impl_->bodies,impl_->options,
                              state.velocity,state.pressure,state.flux,
-                             state.friction.isDefined() ? &state.friction : nullptr);
+                             state.friction.isDefined() ? &state.friction : nullptr,
+                             observer ? &surface : nullptr);
 }
 
 std::string Advance::restart(std::string const& path, std::string const& signature)
 {
     if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
-    if (impl_->options.surface_statistics) throw std::logic_error("IBM statistics checkpoints are unsupported");
     if (impl_->plan) throw std::logic_error("IBM restart requires an uninitialized flow");
 
     // Read into scratch space. The pose determines the mask and all stencils
@@ -1840,12 +1862,15 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     auto& state = impl_->candidate;
     auto const& grid = impl_->geometry;
     if (impl_->options.legacy_cn) state.velocity.setVal(0);
+    std::string surface;
     auto metadata = detail::read_checkpoint(path,signature,grid,impl_->bodies,
                                             impl_->options,state.velocity,state.pressure,state.flux,
-                                            state.friction.isDefined() ? &state.friction : nullptr);
+                                            state.friction.isDefined() ? &state.friction : nullptr,
+                                            impl_->options.surface_statistics ? &surface : nullptr);
     std::vector<Recovery> recovery;
     amrex::Long fallbacks = 0;
     auto trial = impl_->prepare_trial(metadata.motions,recovery,fallbacks);
+    if (impl_->options.surface_statistics) trial.updated->observer->restore(surface);
     if (state.friction.isDefined()) {
         detail::validate_wall_history(trial.updated->tags,state.friction,metadata.cn_seed);
     }
@@ -1875,7 +1900,8 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
     fill_pressure_halos(grid,state.pressure,impl_->options.legacy_regular);
     fill_flux_halos(grid,state.flux,inlet,impl_->area);
     impl_->pending.emplace(std::move(trial));
-    accept_trial();
+    // This accepted step already contributed to the saved donor moments.
+    commit_trial();
     return std::move(metadata.extra);
 }
 

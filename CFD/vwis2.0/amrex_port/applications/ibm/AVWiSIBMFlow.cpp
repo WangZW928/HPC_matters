@@ -110,7 +110,8 @@ void read_surface_output(Config& config, amrex::ParmParse const& global)
     if (format == "tecplot") config.surface_format = SurfaceFormat::tecplot;
     else if (format != "csv") throw std::invalid_argument("ibm.surface_format requires csv or tecplot");
     if (config.surface_interval <= 0 || config.surface_dir.empty() ||
-        config.surface_dir == config.plot_dir || config.surface_dir == config.output) {
+        config.surface_dir == config.plot_dir || config.surface_dir == config.output ||
+        config.surface_dir == config.checkpoint || config.surface_dir == config.restart) {
         throw std::invalid_argument("IBM surface output requires a positive interval and a separate directory");
     }
     if (global.contains("bodies") || config.thin || config.rotor.enabled || config.coupling ||
@@ -119,9 +120,6 @@ void read_surface_output(Config& config, amrex::ParmParse const& global)
         config.load_scheme != LoadScheme::Triangles) {
         throw std::invalid_argument("IBM surface statistics require one stationary closed body, positive "
             "viscosity, uniform fluid projection and triangle loads without mirror remap");
-    }
-    if (!config.restart.empty() || !config.checkpoint.empty()) {
-        throw std::invalid_argument("IBM surface statistics do not support checkpoint/restart");
     }
     config.advance.surface_statistics = true;
 }
@@ -897,7 +895,6 @@ void run()
         flow.emplace(geometry,boxes,distribution,bodies,config.advance);
     }
     auto& advance = *flow;
-    if (config.surface_interval) create_output_directory(config.surface_dir,"surface");
     std::optional<amrex::MultiFab> plot;
     if (config.plot_interval > 0) {
         create_output_directory(config.plot_dir,"plot");
@@ -926,6 +923,12 @@ void run()
                 history[i].previous.displacement[d] -= config.dt*initial.velocity[d];
             }
         }
+    }
+    if (config.surface_interval) {
+        if (first && !advance.surface_written(first-1,(first-1)*config.dt)) {
+            throw std::runtime_error("IBM surface checkpoint step, time or output mismatch");
+        }
+        create_output_directory(config.surface_dir,"surface");
     }
     std::vector<Csv> outputs;
     outputs.reserve(count);
