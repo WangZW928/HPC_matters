@@ -11,21 +11,26 @@ namespace avwis::ibm::detail {
 // A normal component is constant along its own axis of evaluation.
 struct WallField {
     using Real = amrex::Real;
-    amrex::GpuArray<Real,3> base;
-    Real omega, y0, z0, dy, dz;
+    amrex::GpuArray<Real,3> base, origin, spacing;
+    Real omega;
+    int a, b;
 
     AMREX_GPU_HOST_DEVICE
-    Real trace(int n, Real y, Real z) const noexcept
+    Real trace(int n, Real u, Real v) const noexcept
     {
-        if (omega == 0 || n == 0) return base[n];
-        return n == 1 ? base[1]-omega*z : base[2]+omega*y;
+        if (omega == 0) return base[n];
+        if (n == a) return base[a]-omega*v;
+        if (n == b) return base[b]+omega*u;
+        return base[n];
     }
 
     AMREX_GPU_HOST_DEVICE
-    Real at(int j, int k, int n, int face = -1) const noexcept
+    Real at(int i, int j, int k, int n, int face = -1) const noexcept
     {
-        return trace(n,y0+(j-(face == 1 ? Real(0.5) : 0))*dy,
-                       z0+(k-(face == 2 ? Real(0.5) : 0))*dz);
+        if (omega == 0) return base[n];
+        int const index[3] = {i,j,k};
+        return trace(n,origin[a]+(index[a]-(face == a ? Real(0.5) : 0))*spacing[a],
+                       origin[b]+(index[b]-(face == b ? Real(0.5) : 0))*spacing[b]);
     }
 };
 
@@ -37,8 +42,10 @@ inline WallField wall_field(amrex::Geometry const& geometry, Vec const& base, Ro
         return static_cast<Real>(geometry.ProbLo(d)-rotor.center[d] +
                                   (0.5-geometry.Domain().smallEnd(d))*geometry.CellSize(d));
     };
-    return {{Real(base[0]),Real(base[1]),Real(base[2])},Real(rotor.omega),
-            origin(1),origin(2),geometry.CellSize(1),geometry.CellSize(2)};
+    return {{Real(base[0]),Real(base[1]),Real(base[2])},
+            {origin(0),origin(1),origin(2)},
+            {geometry.CellSize(0),geometry.CellSize(1),geometry.CellSize(2)},
+            Real(rotor.omega),rotor.first(),rotor.second()};
 }
 
 } // namespace avwis::ibm::detail

@@ -1,4 +1,5 @@
 #include "AVWiSIBAdvance.H"
+#include "AVWiSIBCoupling.H"
 #include "AVWiSIBLoads.H"
 #include "AVWiSIBShaft.H"
 #include "AVWiSIBSurface.H"
@@ -47,6 +48,9 @@ struct Config {
     double inertia = 0;
     double damping = 0;
     int rotor_hold_steps = 1;
+    std::optional<CouplingOptions> coupling;
+    StructureState initial{};
+    std::string restart, checkpoint;
 };
 
 template <typename T>
@@ -151,6 +155,57 @@ Config read_config()
             }
         }
     }
+    int fsi = 0, rfsi = 0;
+    read_scalar(inputs,"fsi",fsi,false);
+    read_scalar(inputs,"rfsi",rfsi,false);
+    if (fsi < 0 || fsi > 1 || rfsi < 0 || rfsi > 1 || (fsi && rfsi)) {
+        throw std::invalid_argument("Choose a translating or rotating FSI body");
+    }
+    if (fsi || rfsi) {
+        if (config.rotor.enabled || has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
+            throw std::invalid_argument("FSI requires a moving wall without prescribed motion");
+        }
+        auto& model = config.coupling.emplace();
+        model.center = config.moment_center;
+        auto& structure = model.structure;
+        read_scalar(inputs,"mu_s",structure.mu_s);
+        read_scalar(inputs,"damp",structure.damp);
+        read_scalar(inputs,"red_vel",structure.red_vel,fsi != 0);
+        read_scalar(inputs,"str",model.iterations,false);
+        read_scalar(inputs,"str_tol",model.tolerance,false);
+        read_scalar(inputs,"relaxation",model.relaxation,false);
+        read_scalar(inputs,"aitken",model.aitken,false);
+        if (fsi) {
+            structure.dgf = read_vector<int>(inputs,"dgf");
+            if (inputs.contains("initial_displacement")) {
+                config.initial.displacement = read_vector<double>(inputs,"initial_displacement");
+            }
+            if (inputs.contains("initial_velocity")) {
+                config.initial.velocity = read_vector<double>(inputs,"initial_velocity");
+            }
+            for (int d = 0; d < 3; ++d) {
+                if (!structure.dgf[d] && config.initial.velocity[d] != 0) {
+                    throw std::invalid_argument("Inactive FSI axis has nonzero initial speed");
+                }
+            }
+        } else {
+            read_scalar(inputs,"rotdir",structure.rotation_axis);
+            read_scalar(inputs,"initial_angle",config.initial.angle,false);
+            read_scalar(inputs,"initial_omega",config.initial.omega,false);
+            if (inputs.contains("applied_moment")) {
+                structure.applied_moment = read_vector<double>(inputs,"applied_moment");
+            }
+        }
+        model.validate();
+        if (!config.initial.finite()) throw std::invalid_argument("Non-finite FSI initial state");
+    }
+    read_scalar(inputs,"restart",config.restart,false);
+    read_scalar(inputs,"checkpoint",config.checkpoint,false);
+    if ((inputs.contains("checkpoint") && config.checkpoint.empty()) ||
+        (inputs.contains("restart") && config.restart.empty()) ||
+        (!config.restart.empty() && config.restart == config.checkpoint)) {
+        throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
+    }
     auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
     if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
 
@@ -233,9 +288,95 @@ Motion motion_at(Config const& config, double time)
     return motion;
 }
 
+// The driver owns time, force and structural histories. Grid, surface, fluid
+// controls, accepted pose and face fields are covered by Advance::checkpoint.
+struct History {
+    int step = 0;
+    StructureHistory structure;
+    BodyLoad load;
+};
+
+void put_state(std::ostream& os, StructureState const& s)
+{
+    for (double q : s.displacement) os << ' ' << q;
+    for (double v : s.velocity) os << ' ' << v;
+    os << ' ' << s.angle << ' ' << s.omega;
+}
+
+std::string signature(Config const& c)
+{
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << std::setprecision(std::numeric_limits<double>::max_digits10)
+       << "ibm-flow-v1 " << c.dt << ' ' << c.reference_area << ' ' << int(c.shear_scheme)
+       << ' ' << c.motion_period << ' ' << c.rotor.enabled << ' ' << c.rotor.angle
+       << ' ' << c.rotor.omega << ' ' << c.inertia << ' ' << c.damping << ' ' << c.rotor_hold_steps;
+    for (double x : c.moment_center) os << ' ' << x;
+    for (double x : c.motion_amplitude) os << ' ' << x;
+    if (c.coupling) {
+        auto const& m = *c.coupling;
+        auto const& s = m.structure;
+        os << " fsi " << s.red_vel << ' ' << s.damp << ' ' << s.mu_s << ' ' << s.rotation_axis
+           << ' ' << m.iterations << ' ' << m.tolerance << ' ' << m.relaxation << ' ' << m.aitken;
+        for (int x : s.dgf) os << ' ' << x;
+        for (double x : s.applied_moment) os << ' ' << x;
+        put_state(os,c.initial);
+    }
+    return os.str();
+}
+
+std::string save_history(History const& h)
+{
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << std::setprecision(std::numeric_limits<double>::max_digits10) << "history-v1 " << h.step;
+    put_state(os,h.structure.accepted);
+    put_state(os,h.structure.previous);
+    for (auto const& v : {h.structure.previous_moment,h.load.force,h.load.moment}) {
+        for (double x : v) os << ' ' << x;
+    }
+    return os.str();
+}
+
+History restore_history(std::string const& text, Config const& c, Advance const& fluid)
+{
+    std::istringstream in(text);
+    in.imbue(std::locale::classic());
+    std::string version;
+    History h;
+    in >> version >> h.step;
+    for (auto p : {&h.structure.accepted,&h.structure.previous}) {
+        for (double& x : p->displacement) in >> x;
+        for (double& x : p->velocity) in >> x;
+        in >> p->angle >> p->omega;
+    }
+    for (auto v : {&h.structure.previous_moment,&h.load.force,&h.load.moment}) {
+        for (double& x : *v) in >> x;
+    }
+    if (!in || version != "history-v1" || h.step < 0 || h.step >= c.steps ||
+        !h.structure.accepted.finite() || !h.structure.previous.finite() ||
+        !detail::finite_structure_vector(h.structure.previous_moment) ||
+        !detail::finite_structure_vector(h.load.force) || !detail::finite_structure_vector(h.load.moment)) {
+        throw std::runtime_error("Invalid IBM history or non-increasing final step");
+    }
+    in >> std::ws;
+    if (!in.eof()) throw std::runtime_error("Trailing IBM history data");
+    if (c.coupling) {
+        auto const& body = h.structure.accepted;
+        auto const r = structure_rotor(*c.coupling,body);
+        auto const& f = fluid.rotor();
+        if (body.displacement != fluid.displacement() || body.velocity != fluid.wall_velocity() ||
+            r.enabled != f.enabled || r.axis != f.axis || r.angle != f.angle ||
+            r.omega != f.omega || r.center != f.center) {
+            throw std::runtime_error("FSI and fluid checkpoint states disagree");
+        }
+    }
+    return h;
+}
+
 class Csv {
 public:
-    Csv(std::string const& path, bool rotating) : m_file(nullptr,std::fclose), m_path(path)
+    Csv(std::string const& path, bool rotating, bool fsi) : m_file(nullptr,std::fclose), m_path(path)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -252,13 +393,16 @@ public:
         if (rotating) {
             header += ",rotor_angle,rotor_omega,torque_x,aero_power,torque_used,generator_power,tsr,Ct,Cp";
         }
+        if (fsi) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
         write(header+"\n");
     }
 
-    void append(int step, double time, Motion const& motion, AdvanceReport const& state,
-                Loads const& loads, double force_scale, double inlet, double radius,
-                ShaftStep const& shaft)
+    void append(int step, double time, Motion const& motion, CouplingReport const& report,
+                double force_scale, double inlet, double radius, ShaftStep const& shaft,
+                StructureState const* body)
     {
+        auto const& state = report.flow;
+        auto const& loads = report.loads;
         std::string row;
         if (amrex::ParallelDescriptor::IOProcessor()) {
             std::ostringstream out;
@@ -289,6 +433,10 @@ public:
                 out << ',' << shaft.rotor.angle << ',' << omega << ',' << torque << ',' << torque*omega
                     << ',' << shaft.torque_used << ',' << shaft.generator_power << ',' << omega*radius/inlet
                     << ',' << drag/force_scale << ',' << torque*omega/(force_scale*inlet);
+            }
+            if (body) {
+                out << ',' << report.iterations << ',' << report.residual
+                    << ',' << body->angle << ',' << body->omega;
             }
             out << '\n';
             row = out.str();
@@ -383,37 +531,68 @@ void run()
         create_plot_directory(config.plot_dir);
         plot.emplace(boxes,distribution,6,0);
     }
-    Csv output(config.output,config.rotor.enabled);
+    History h;
+    h.structure.accepted = config.initial;
+    h.structure.previous = config.initial;
+    for (int d = 0; d < 3; ++d) {
+        h.structure.previous.displacement[d] -= config.dt*config.initial.velocity[d];
+    }
+    int first = 0;
     ShaftStep shaft{config.rotor};
-    std::optional<double> torque;
-    double const radius = std::sqrt(config.reference_area/std::acos(-1.0));
+    if (!config.restart.empty()) {
+        auto const saved = advance.restart(config.restart,signature(config));
+        h = restore_history(saved,config,advance);
+        first = h.step+1;
+        if (config.rotor.enabled) shaft.rotor = advance.rotor();
+    }
+    Csv output(config.output,config.rotor.enabled,config.coupling.has_value());
 
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
-    for (int step = 0; ; ++step) {
+    double const radius = std::sqrt(config.reference_area/std::acos(-1.0));
+    for (int step = first; ; ++step) {
         double const time = step*config.dt;
-        auto const motion = motion_at(config,time);
-        if (step > 0 && config.rotor.enabled) {
-            shaft = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,torque);
+        auto motion = motion_at(config,time);
+        CouplingReport report;
+        if (config.coupling && step > 0) {
+            report = couple(advance,geometry,search,config.advance.viscosity,config.shear_scheme,
+                            *config.coupling,config.dt,h.structure,h.load);
+        } else {
+            Rotor rotor = shaft.rotor;
+            if (config.coupling) {
+                auto const& body = h.structure.accepted;
+                motion = {structure_center(*config.coupling,body),body.displacement,body.velocity};
+                rotor = structure_rotor(*config.coupling,body);
+            } else if (step > 0 && config.rotor.enabled) {
+                std::optional<double> torque;
+                if (config.inertia > 0 && h.step >= config.rotor_hold_steps) torque = h.load.moment[0];
+                shaft = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,torque);
+                rotor = shaft.rotor;
+            }
+            report.flow = step == 0
+                ? advance.initialize(config.dt,motion.displacement,motion.velocity,rotor)
+                : advance.advance(config.dt,motion.displacement,motion.velocity,rotor);
+            report.loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
+                motion.position,advance.tags(),advance.velocity(),advance.pressure(),
+                config.advance.viscosity,config.shear_scheme,advance.rotor());
+            h.load = BodyLoad::total(report.loads);
         }
-        auto const state = step == 0
-            ? advance.initialize(config.dt,motion.displacement,motion.velocity,shaft.rotor)
-            : advance.advance(config.dt,motion.displacement,motion.velocity,shaft.rotor);
-        auto const loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
-            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity,
-            config.shear_scheme,advance.rotor());
-        // The release load comes from the last speed-controlled step,
-        // never from the impulse of the initial projection.
-        if (config.inertia > 0 && step >= config.rotor_hold_steps) {
-            torque = loads.pressure_moment[0]+loads.viscous_moment[0];
+        if (config.coupling) {
+            auto const& body = h.structure.accepted;
+            motion = {structure_center(*config.coupling,body),body.displacement,body.velocity};
         }
-        output.append(step,time,motion,state,loads,force_scale,inlet,radius,shaft);
+        h.step = step;
+        output.append(step,time,motion,report,force_scale,inlet,radius,shaft,
+                      config.coupling ? &h.structure.accepted : nullptr);
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);
         }
         if (step == config.steps) break;
     }
     output.close();
+    if (!config.checkpoint.empty()) {
+        advance.checkpoint(config.checkpoint,signature(config),save_history(h));
+    }
 }
 
 } // namespace

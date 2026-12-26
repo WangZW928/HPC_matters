@@ -1,5 +1,6 @@
 #include "AVWiSIBAdvance.H"
 
+#include "AVWiSIBCheckpoint.H"
 #include "AVWiSIBInterpolation.H"
 #include "AVWiSIBWall.H"
 
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -35,7 +37,7 @@ constexpr int unavailable_cell = -1;
 struct Interpolation {
     IntVect cell;
     ImageStencil stencil;
-    Real arm_y, arm_z;
+    Real arm_a, arm_b;
 };
 
 struct TilePlan {
@@ -53,6 +55,15 @@ struct GeometryPlan {
     MultiFab tags;
     std::vector<TilePlan> tiles;
     AdvanceReport counts;
+};
+
+struct Trial {
+    // Null if the trial uses the accepted pose and its immutable stencils.
+    std::unique_ptr<GeometryPlan> updated;
+    Vec displacement;
+    Vec wall;
+    Rotor rotor;
+    double tip;
 };
 
 struct State {
@@ -107,7 +118,7 @@ void apply_interpolation(MultiFab& destination, MultiFab const& source,
     amrex::ParallelFor(amrex::Long(stencils.size()),[=] AMREX_GPU_DEVICE(amrex::Long s) noexcept {
         auto const& entry = entries[s];
         for (int n = 0; n < 3; ++n) {
-            output(entry.cell,n) = entry.stencil.velocity(input,n,wall.trace(n,entry.arm_y,entry.arm_z));
+            output(entry.cell,n) = entry.stencil.velocity(input,n,wall.trace(n,entry.arm_a,entry.arm_b));
         }
     });
 }
@@ -202,6 +213,8 @@ struct detail::AdvanceImpl {
     void provisional_flux(GeometryPlan const& geometry_plan, WallField wall, Real dt);
     void reconstruct(GeometryPlan const& geometry_plan, WallField wall);
     void require_initialized() const;
+    void require_trial() const;
+    double validate_motion(Vec const& displacement, Vec const& wall, Rotor const& rotor) const;
     AdvanceReport step(bool initialize, double dt, Vec const& displacement, Vec const& wall, Rotor const& rotor);
 
     amrex::Geometry geometry;
@@ -217,6 +230,7 @@ struct detail::AdvanceImpl {
     MultiFab start;
     MultiFab predicted;
     std::unique_ptr<GeometryPlan> plan;
+    std::optional<Trial> pending;
     Vec position{};
     Vec wall_velocity{};
     Rotor rotation{};
@@ -279,7 +293,10 @@ Vec detail::AdvanceImpl::reference_point(IntVect const& cell, Pose const& pose) 
     for (int d = 0; d < 3; ++d) {
         point[d] = origin[d] + (cell[d] - lo[d] + 0.5)*spacing[d] - pose.shift[d];
     }
-    if (pose.rotating) return pose.reference(point);
+    if (pose.rotating) {
+        point = pose.reference(point);
+        if (pose.axis != 2) return point;
+    }
     const double period = geometry.ProbLength(2);
     if (upper[2] - lower[2] < period) {
         // Pick the periodic image closest to a compact body's reference bounds.
@@ -297,7 +314,8 @@ bool detail::AdvanceImpl::active_box(amrex::Box const& box, Pose const& pose) co
 {
     const auto first = reference_point(box.smallEnd(),pose);
     const auto last = reference_point(box.bigEnd(),pose);
-    for (int d = 0; d < (pose.rotating ? 1 : 2); ++d) {
+    for (int d = 0; d < 2; ++d) {
+        if (pose.rotating && pose.axis != d) continue;
         const double padding = (image_radius + 1)*spacing[d];
         if (last[d] + padding < lower[d] || first[d] - padding > upper[d]) {
             return false;
@@ -348,7 +366,7 @@ Interpolation detail::AdvanceImpl::image(IntVect const& cell, Pose const& pose,
     if (!pose.rotating) return {cell,make_image_stencil(cell,spacing,offset,wall.normal,donors),0,0};
     auto const hit = pose.world(wall.point);
     return {cell,make_image_stencil(cell,spacing,pose.vector(offset),pose.vector(wall.normal),donors),
-            Real(hit[1]-pose.center[1]),Real(hit[2]-pose.center[2])};
+            Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b])};
 }
 
 std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Pose const& pose,
@@ -456,7 +474,7 @@ void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
         const auto tags = geometry_plan.tags.const_array(mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             if (tags(i,j,k) == solid_cell) {
-                u(i,j,k,n) = wall.at(j,k,n);
+                u(i,j,k,n) = wall.at(i,j,k,n);
             }
         });
         if (plan && !recovery.empty()) {
@@ -482,7 +500,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             const IntVect p(i,j,k);
             if (tags(p) == solid_cell) {
-                next(p,n) = wall.at(j,k,n);
+                next(p,n) = wall.at(i,j,k,n);
                 return;
             }
             const Real center = u(p,n);
@@ -497,7 +515,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
                     const Real neighbor = u(other,n);
                     Real momentum_flux;
                     if (wall_face) {
-                        momentum_flux = wall.at(face[1],face[2],d)*wall.at(face[1],face[2],n,d);
+                        momentum_flux = wall.at(face[0],face[1],face[2],d)*wall.at(face[0],face[1],face[2],n,d);
                     } else if (d == 0 && side < 0 && i == x_low) {
                         momentum_flux = n == 0 ? inlet*inlet : Real(0);
                     } else {
@@ -557,7 +575,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                 } else if (tags(left) == solid_cell && tags(right) == solid_cell) {
                     integrated = 0;
                 } else if (tags(left) == solid_cell || tags(right) == solid_cell) {
-                    integrated = face_area*wall.at(j,k,d);
+                    integrated = face_area*wall.at(i,j,k,d);
                 } else if (advance_existing
                            && old_tags(left) != solid_cell && old_tags(right) != solid_cell
                            && (increment_forced ||
@@ -595,21 +613,15 @@ void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallFie
             const IntVect p(i,j,k);
             auto upper = p;
             ++upper[n];
-            velocity(p,n) = tags(p) == solid_cell ? wall.at(j,k,n)
+            velocity(p,n) = tags(p) == solid_cell ? wall.at(i,j,k,n)
                 : Real(0.5)*(flux[n](p) + flux[n](upper))/face_area[n];
         });
     }
 }
 
-AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& displacement, Vec const& wall, Rotor const& rotor)
+double detail::AdvanceImpl::validate_motion(Vec const& displacement, Vec const& wall,
+                                            Rotor const& rotor) const
 {
-    if (initialize == bool(plan)) {
-        throw std::logic_error(initialize ? "IBM flow is already initialized"
-                                          : "Initialize IBM flow before advancing");
-    }
-    if (!std::isfinite(dt) || dt <= 0) {
-        throw std::invalid_argument("IBM timestep must be finite and positive");
-    }
     for (int d = 0; d < 3; ++d) {
         if (!std::isfinite(displacement[d]) || !std::isfinite(wall[d])) {
             throw std::invalid_argument("IBM displacement and wall velocity must be finite");
@@ -620,7 +632,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
     }
     rotor.validate();
     if (plan && (rotor.enabled != rotation.enabled ||
-                 (rotor.enabled && rotor.center != rotation.center))) {
+                 (rotor.enabled && (rotor.axis != rotation.axis || rotor.center != rotation.center)))) {
         throw std::invalid_argument("IBM rotor mode and shaft must remain fixed");
     }
     double const tip = rotor.enabled && !plan ? rotor.radius(surface.surface()) : radius;
@@ -628,17 +640,18 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
         if (displacement != Vec{} || wall != Vec{} || options.stationary_increment) {
             throw std::invalid_argument("IBM rotor requires zero translation and moving-wall mode");
         }
-        for (int d = 1; d < 3; ++d) {
+        for (int d : {rotor.first(),rotor.second()}) {
             if (rotor.center[d]-tip < geometry.ProbLo(d)+spacing[d] ||
                 rotor.center[d]+tip > geometry.ProbHi(d)-spacing[d]) {
-                throw std::invalid_argument("IBM rotor swept disk requires one cell of clearance in y and z");
+                throw std::invalid_argument("IBM rotor swept disk requires one cell of transverse clearance");
             }
         }
-        if (plan && std::abs(rotor.angle-rotation.angle)*tip > std::min(spacing[1],spacing[2])) {
+        if (plan && std::abs(rotor.angle-rotation.angle)*tip > std::min(spacing[rotor.first()],spacing[rotor.second()])) {
             throw std::invalid_argument("IBM rotor tip travel exceeds one cell spacing");
         }
     }
-    for (int d = 0; d < (rotor.enabled ? 1 : 2); ++d) {
+    for (int d = 0; d < 2; ++d) {
+        if (rotor.enabled && rotor.axis != d) continue;
         if (lower[d] + displacement[d] < geometry.ProbLo(d) + spacing[d]
             || upper[d] + displacement[d] > geometry.ProbHi(d) - spacing[d]) {
             throw std::invalid_argument("IBM surface requires one cell spacing to the x and y boundaries");
@@ -653,6 +666,21 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
     if (options.stationary_increment && (wall != Vec{} || (plan && displacement != position))) {
         throw std::invalid_argument("IBM stationary_increment requires a fixed body and zero wall speed");
     }
+    return tip;
+}
+
+AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& displacement,
+                                        Vec const& wall, Rotor const& rotor)
+{
+    pending.reset();
+    if (initialize == bool(plan)) {
+        throw std::logic_error(initialize ? "IBM flow is already initialized"
+                                          : "Initialize IBM flow before advancing");
+    }
+    if (!std::isfinite(dt) || dt <= 0) {
+        throw std::invalid_argument("IBM timestep must be finite and positive");
+    }
+    double const tip = validate_motion(displacement,wall,rotor);
     std::vector<Recovery> recovery;
     amrex::Long recovery_fallbacks = 0;
     auto updated = !plan || displacement != position || rotation.angle != rotor.angle
@@ -710,14 +738,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
     }
 
-    std::swap(accepted,candidate);
-    if (updated) {
-        plan = std::move(updated);
-    }
-    rotation = rotor;
-    radius = tip;
-    position = displacement;
-    wall_velocity = wall;
+    pending.emplace(Trial{std::move(updated),displacement,wall,rotor,tip});
     return report;
 }
 
@@ -731,12 +752,107 @@ Advance::~Advance() = default;
 
 AdvanceReport Advance::initialize(double dt, Vec const& displacement, Vec const& wall_velocity, Rotor const& rotor)
 {
-    return impl_->step(true,dt,displacement,wall_velocity,rotor);
+    auto const report = impl_->step(true,dt,displacement,wall_velocity,rotor);
+    accept_trial();
+    return report;
 }
 
 AdvanceReport Advance::advance(double dt, Vec const& displacement, Vec const& wall_velocity, Rotor const& rotor)
 {
+    auto const report = trial(dt,displacement,wall_velocity,rotor);
+    accept_trial();
+    return report;
+}
+
+AdvanceReport Advance::trial(double dt, Vec const& displacement, Vec const& wall_velocity,
+                             Rotor const& rotor)
+{
     return impl_->step(false,dt,displacement,wall_velocity,rotor);
+}
+
+bool Advance::has_trial() const noexcept
+{
+    return impl_->pending.has_value();
+}
+
+void detail::AdvanceImpl::require_trial() const
+{
+    if (!pending) throw std::logic_error("IBM flow has no successful trial");
+}
+
+MultiFab const& Advance::trial_tags() const
+{
+    impl_->require_trial();
+    auto const& updated = impl_->pending->updated;
+    return (updated ? updated : impl_->plan)->tags;
+}
+
+MultiFab const& Advance::trial_velocity() const
+{
+    impl_->require_trial();
+    return impl_->candidate.velocity;
+}
+
+MultiFab const& Advance::trial_pressure() const
+{
+    impl_->require_trial();
+    return impl_->candidate.pressure;
+}
+
+void Advance::reject_trial() noexcept
+{
+    impl_->pending.reset();
+}
+
+void Advance::accept_trial()
+{
+    impl_->require_trial();
+    auto& next = *impl_->pending;
+    std::swap(impl_->accepted,impl_->candidate);
+    if (next.updated) impl_->plan = std::move(next.updated);
+    impl_->rotation = next.rotor;
+    impl_->radius = next.tip;
+    impl_->position = next.displacement;
+    impl_->wall_velocity = next.wall;
+    impl_->pending.reset();
+}
+
+void Advance::checkpoint(std::string const& path, std::string const& signature,
+                         std::string const& extra) const
+{
+    impl_->require_initialized();
+    if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before checkpointing");
+    auto const& state = impl_->accepted;
+    detail::write_checkpoint(path,signature,{impl_->position,impl_->wall_velocity,impl_->rotation,extra},
+                             impl_->geometry,impl_->surface.surface(),impl_->options,
+                             state.velocity,state.pressure,state.flux);
+}
+
+std::string Advance::restart(std::string const& path, std::string const& signature)
+{
+    if (impl_->plan) throw std::logic_error("IBM restart requires an uninitialized flow");
+
+    // Read into scratch space. The pose determines the mask and all stencils
+    // on the new layout, including the history used for newly exposed cells.
+    auto& state = impl_->candidate;
+    auto const& grid = impl_->geometry;
+    auto metadata = detail::read_checkpoint(path,signature,grid,impl_->surface.surface(),
+                                            impl_->options,state.velocity,state.pressure,state.flux);
+    double const tip = impl_->validate_motion(metadata.displacement,metadata.wall,metadata.rotor);
+    std::vector<Recovery> recovery;
+    amrex::Long fallbacks = 0;
+    auto plan = impl_->make_geometry(detail::Pose(metadata.displacement,metadata.rotor),
+                                     recovery,fallbacks);
+    if (!plan->counts.solid || !plan->counts.forced) {
+        throw std::runtime_error("Unresolved IBM surface in checkpoint");
+    }
+    Real const inlet = impl_->options.inlet_velocity;
+    fill_velocity_halos(grid,state.velocity,inlet);
+    fill_pressure_halos(grid,state.pressure);
+    fill_flux_halos(grid,state.flux,inlet,impl_->area);
+    impl_->pending.emplace(Trial{std::move(plan),metadata.displacement,metadata.wall,metadata.rotor,tip});
+    accept_trial();
+    return std::move(metadata.extra);
 }
 
 void detail::AdvanceImpl::require_initialized() const

@@ -309,8 +309,9 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                         // (not just the wall) before fitting the normal derivative.
                         Vec rigid = wall_velocity;
                         if (rotor.enabled) {
-                            rigid[1] -= rotor.omega * (location[2]-rotor.center[2]);
-                            rigid[2] += rotor.omega * (location[1]-rotor.center[1]);
+                            int const a = rotor.first(), b = rotor.second();
+                            rigid[a] -= rotor.omega * (location[b]-rotor.center[b]);
+                            rigid[b] += rotor.omega * (location[a]-rotor.center[a]);
                         }
                         requests.contributions.push_back({normal, arm, rigid, sample == 0 ? sample_area : 0,
                                                           sample_area * pressure_weight[sample],

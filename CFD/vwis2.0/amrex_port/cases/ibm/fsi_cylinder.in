@@ -1,0 +1,27 @@
+ibm.surface = cylinder.ucd
+ibm.output = fsi_cylinder.csv
+ibm.prob_lo = -2 -2 0
+ibm.prob_hi = 4 2 0.5
+ibm.n_cell = 48 32 4
+ibm.max_grid_size = 16
+ibm.steps = 3
+ibm.dt = 0.005
+ibm.inlet_velocity = 1
+ibm.viscosity = 0.01
+ibm.projection_tolerance = 1.e-10
+ibm.projection_max_iterations = 1000
+ibm.reference_area = 0.5
+ibm.moment_center = 0 0 0.25
+
+# Nondimensional oscillator driven by integrated pressure and viscous force.
+ibm.fsi = 1
+ibm.dgf = 0 1 0
+ibm.red_vel = 2
+ibm.mu_s = 0.01
+ibm.damp = 0.1
+ibm.initial_displacement = 0 0.01 0
+ibm.initial_velocity = 0 0.1 0
+ibm.str = 24
+ibm.str_tol = 1.e-9
+ibm.relaxation = 0.7
+ibm.aitken = 1

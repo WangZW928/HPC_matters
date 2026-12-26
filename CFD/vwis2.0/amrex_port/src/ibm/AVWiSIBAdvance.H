@@ -5,6 +5,7 @@
 #include "AVWiSIBSurface.H"
 
 #include <memory>
+#include <string>
 
 namespace avwis::ibm {
 
@@ -41,7 +42,7 @@ struct AdvanceReport {
 // boundaries. A surface spanning the periodic z interval must match across
 // the seam and keep its end caps outside the interval throughout motion.
 // A rotor has a fixed shaft, zero translation, and a swept disk interior
-// to y/z. Limit tip travel to one transverse grid spacing per step.
+// to the transverse domain. Limit tip travel to one transverse grid spacing per step.
 class Advance {
 public:
     Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
@@ -58,6 +59,26 @@ public:
     // A failed projection leaves all public state at the last accepted step.
     AdvanceReport advance(double dt, Vec const& displacement, Vec const& wall_velocity,
                           Rotor const& rotor = {});
+
+    // Every trial starts from the same accepted physical step. A new trial
+    // invalidates the previous one even on failure. Candidate views expire
+    // on the next trial, accept or reject. All ranks make the same decision.
+    AdvanceReport trial(double dt, Vec const& displacement, Vec const& wall_velocity,
+                        Rotor const& rotor = {});
+    bool has_trial() const noexcept;
+    amrex::MultiFab const& trial_tags() const;
+    amrex::MultiFab const& trial_velocity() const;
+    amrex::MultiFab const& trial_pressure() const;
+    void accept_trial();
+    void reject_trial() noexcept;
+
+    // Collective on a shared filesystem. Checkpoint requires a new directory
+    // and no pending trial. Restart replaces initialize on a fresh object.
+    // The caller includes dt and structure controls in signature, and encodes
+    // the accepted step, time and structure histories in versioned extra data.
+    void checkpoint(std::string const& path, std::string const& signature,
+                    std::string const& extra) const;
+    std::string restart(std::string const& path, std::string const& signature);
 
     // Accessors require an accepted initialization and return borrowed state.
     // A successful step can invalidate references. Velocity is reconstructed from

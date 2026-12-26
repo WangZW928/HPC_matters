@@ -9,17 +9,21 @@
 
 namespace avwis::ibm {
 
-// Right-handed rotation about a fixed +x shaft through center. Angle is
+// Right-handed rotation about a fixed coordinate axis through center. Angle is
 // unwrapped (radians), omega is signed (radians per unit time).
 struct Rotor {
     bool enabled = false;
     Vec center{};
     double angle = 0;
     double omega = 0;
+    int axis = 0;
+
+    int first() const { return (axis+1)%3; }
+    int second() const { return (axis+2)%3; }
 
     void validate() const
     {
-        if (!std::isfinite(angle) || !std::isfinite(omega) ||
+        if (axis < 0 || axis > 2 || !std::isfinite(angle) || !std::isfinite(omega) ||
             !std::all_of(center.begin(),center.end(),[](double x) { return std::isfinite(x); }) ||
             (!enabled && (angle != 0 || omega != 0))) {
             throw std::invalid_argument("Invalid IBM rotor state");
@@ -28,9 +32,10 @@ struct Rotor {
 
     double radius(Surface const& surface) const
     {
+        validate();
         double r = 0;
         for (auto const& p : surface.points) {
-            r = std::max(r,std::hypot(p[1]-center[1],p[2]-center[2]));
+            r = std::max(r,std::hypot(p[first()]-center[first()],p[second()]-center[second()]));
         }
         return r;
     }
@@ -44,27 +49,38 @@ struct Pose {
     Vec shift;
     Vec center;
     bool rotating;
+    int axis, a, b;
     double c, s;
 
     Pose(Vec const& displacement, Rotor const& rotor)
         : shift(displacement), center(rotor.center), rotating(rotor.enabled),
+          axis(rotor.axis), a(rotor.first()), b(rotor.second()),
           c(std::cos(rotor.angle)), s(std::sin(rotor.angle)) {}
 
     Vec reference(Vec const& p) const
     {
-        double const y = p[1]-center[1], z = p[2]-center[2];
-        return {p[0],center[1]+c*y+s*z,center[2]-s*y+c*z};
+        double const u = p[a]-center[a], v = p[b]-center[b];
+        Vec q = p;
+        q[a] = center[a]+c*u+s*v;
+        q[b] = center[b]-s*u+c*v;
+        return q;
     }
 
     Vec vector(Vec const& v) const
     {
-        return {v[0],c*v[1]-s*v[2],s*v[1]+c*v[2]};
+        Vec q = v;
+        q[a] = c*v[a]-s*v[b];
+        q[b] = s*v[a]+c*v[b];
+        return q;
     }
 
     Vec world(Vec const& p) const
     {
-        double const y = p[1]-center[1], z = p[2]-center[2];
-        return {p[0],center[1]+c*y-s*z,center[2]+s*y+c*z};
+        double const u = p[a]-center[a], v = p[b]-center[b];
+        Vec q = p;
+        q[a] = center[a]+c*u-s*v;
+        q[b] = center[b]+s*u+c*v;
+        return q;
     }
 };
 

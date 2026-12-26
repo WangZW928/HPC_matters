@@ -8,6 +8,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBProjection.cpp
     src/ibm/AVWiSIBInterpolation.cpp
     src/ibm/AVWiSIBAdvance.cpp
+    src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLoads.cpp)
 add_library(avwis_ibm STATIC ${AVWIS_IBM_SOURCES})
 target_include_directories(avwis_ibm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ibm)
@@ -47,6 +48,15 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
+    avwis_ibm_test(avwis_ibm_transaction tests/ibm/TransactionTest.cpp)
+    add_test(NAME avwis_ibm_fsi
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_fsi PROPERTIES TIMEOUT 600)
+    add_executable(avwis_ibm_structure tests/ibm/StructureTest.cpp)
+    target_compile_features(avwis_ibm_structure PRIVATE cxx_std_17)
+    target_include_directories(avwis_ibm_structure PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
+    add_test(NAME avwis_ibm_structure COMMAND avwis_ibm_structure)
     if (AMReX_EB AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
         avwis_ibm_test(avwis_ibm_eb_reference tests/ibm/EBReference.cpp
             "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"

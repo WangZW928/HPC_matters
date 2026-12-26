@@ -87,8 +87,8 @@ Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
         grid.conductance[d] = static_cast<Real>(dt)*area/h[d];
         grid.area[d] = area;
         if (!std::isfinite(grid.conductance[d]) || grid.conductance[d] <= 0 ||
-            !std::isfinite(area*grid.wall.at(grid.low[1],grid.low[2],d)) ||
-            !std::isfinite(area*grid.wall.at(grid.high[1],grid.high[2],d))) {
+            !std::isfinite(area*grid.wall.at(grid.low[0],grid.low[1],grid.low[2],d)) ||
+            !std::isfinite(area*grid.wall.at(grid.high[0],grid.high[1],grid.high[2],d))) {
             throw std::runtime_error("IBM projection has unrepresentable face coefficients");
         }
         stencil_bound += 3*grid.conductance[d];
@@ -161,7 +161,7 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
                     coefficient(i,j,k) = d == 0 && high ? 2*grid.conductance[d] : 0;
                 } else {
                     bool const solid = at(mask,left) == 3 || at(mask,right) == 3;
-                    face(i,j,k) = solid ? grid.area[d]*grid.wall.at(j,k,d) : source(i,j,k);
+                    face(i,j,k) = solid ? grid.area[d]*grid.wall.at(i,j,k,d) : source(i,j,k);
                     coefficient(i,j,k) = solid ? 0 : grid.conductance[d];
                 }
             });
@@ -287,7 +287,7 @@ void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid, Pr
                     return {0,d == 0 ? q(i,j,k) : 0,0};
                 }
                 bool const interface = (at(mask,left) == 3) != (at(mask,right) == 3);
-                double const error = interface ? std::abs(q(i,j,k)-grid.area[d]*grid.wall.at(j,k,d)) : 0;
+                double const error = interface ? std::abs(q(i,j,k)-grid.area[d]*grid.wall.at(i,j,k,d)) : 0;
                 return {0,0,error};
             });
         }

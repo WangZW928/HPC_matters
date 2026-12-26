@@ -1,0 +1,310 @@
+#include "AVWiSIBCheckpoint.H"
+
+#include <AMReX.H>
+#include <AMReX_Gpu.H>
+#include <AMReX_ParallelDescriptor.H>
+#include <AMReX_VisMF.H>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+#include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace avwis::ibm::detail {
+namespace {
+
+namespace fs = std::filesystem;
+using amrex::MultiFab;
+using amrex::Real;
+using amrex::ParallelDescriptor::IOProcessor;
+using amrex::ParallelDescriptor::IOProcessorNumber;
+
+constexpr std::array<char const*,5> names{"Velocity","Pressure","Fx","Fy","Fz"};
+
+void require(bool valid, std::string const& reason)
+{
+    if (!valid) throw std::runtime_error("IBM checkpoint: " + reason);
+}
+
+void broadcast(std::string& text)
+{
+    int size = text.size() > std::numeric_limits<int>::max() ? -1 : static_cast<int>(text.size());
+    amrex::ParallelDescriptor::Bcast(&size,1,IOProcessorNumber());
+    require(size >= 0,"metadata too large to broadcast");
+    text.resize(size);
+    if (size) amrex::ParallelDescriptor::Bcast(text.data(),size,IOProcessorNumber());
+}
+
+template<class Operation>
+std::string on_io_rank(Operation const& operation)
+{
+    std::string value, error;
+    if (IOProcessor()) {
+        try {
+            value = operation();
+        } catch (std::exception const& failure) {
+            error = failure.what();
+        }
+    }
+    broadcast(error);
+    if (!error.empty()) throw std::runtime_error(error);
+    broadcast(value);
+    return value;
+}
+
+void require_agreement(std::string const& value)
+{
+    if (amrex::ParallelDescriptor::NProcs() == 1) return;
+    auto root = value;
+    broadcast(root);
+    int mismatch = root != value;
+    amrex::ParallelDescriptor::ReduceIntMax(mismatch);
+    require(!mismatch,"ranks disagree on path, configuration, or accepted motion");
+}
+
+std::string read_text(fs::path const& path)
+{
+    require(fs::file_size(path) <= std::numeric_limits<int>::max(),"oversized metadata");
+    std::ifstream file(path,std::ios::binary);
+    std::ostringstream result;
+    result << file.rdbuf();
+    require(file.good() && result.good(),"cannot read " + path.filename().string());
+    return result.str();
+}
+
+void write_text(fs::path const& path, std::string const& text)
+{
+    require(text.size() <= std::numeric_limits<int>::max(),"oversized metadata");
+    std::ofstream file(path,std::ios::binary | std::ios::trunc);
+    file << text;
+    file.close();
+    require(bool(file),"cannot write " + path.filename().string());
+}
+
+// VisMF directory convention from AVWiSGeneralCheckpoint.cpp. Check all
+// files for accidental damage before giving any binary payload to VisMF.
+struct Checksum {
+    std::uint64_t value = UINT64_C(14695981039346656037);
+
+    void append(void const* data, std::size_t size)
+    {
+        auto bytes = static_cast<unsigned char const*>(data);
+        for (std::size_t i = 0; i < size; ++i) {
+            value ^= bytes[i];
+            value *= UINT64_C(1099511628211);
+        }
+    }
+};
+
+std::string manifest(fs::path const& root)
+{
+    std::vector<std::string> files;
+    for (auto const& entry : fs::directory_iterator(root)) {
+        require(entry.is_regular_file() && !entry.is_symlink(),"unexpected checkpoint entry");
+        auto const name = entry.path().filename().string();
+        if (name != "Manifest") files.push_back(name);
+    }
+    std::sort(files.begin(),files.end());
+    std::ostringstream result;
+    result.imbue(std::locale::classic());
+    for (auto const& name : files) {
+        std::ifstream file(root / name,std::ios::binary);
+        require(bool(file),"cannot open " + name);
+        Checksum checksum;
+        std::uint64_t size = 0;
+        char bytes[65536];
+        while (file) {
+            file.read(bytes,sizeof(bytes));
+            size += file.gcount();
+            checksum.append(bytes,file.gcount());
+        }
+        require(file.eof() && !file.bad(),"cannot checksum " + name);
+        result << std::quoted(name) << ' ' << size << ' ' << checksum.value << '\n';
+    }
+    return result.str();
+}
+
+void publish(fs::path const& staged, fs::path const& path)
+{
+#ifdef __linux__
+    if (syscall(SYS_renameat2,AT_FDCWD,staged.c_str(),AT_FDCWD,path.c_str(),RENAME_NOREPLACE)) {
+        throw std::system_error(errno,std::generic_category(),"cannot publish IBM checkpoint");
+    }
+#else
+    require(!fs::exists(path),"destination already exists");
+    fs::rename(staged,path);
+#endif
+}
+
+std::string contract(amrex::Geometry const& grid, Surface const& surface,
+                     AdvanceOptions const& options, std::string const& signature)
+{
+    Checksum mesh;
+    for (auto const& p : surface.points) mesh.append(p.data(),p.size()*sizeof(double));
+    for (auto const& f : surface.faces) mesh.append(f.data(),f.size()*sizeof(int));
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "avwis-ibm-checkpoint-v1 " << std::quoted(amrex::Version()) << ' '
+        << AMREX_SPACEDIM << ' ' << sizeof(Real) << '\n'
+        << surface.points.size() << ' ' << surface.faces.size() << ' ' << mesh.value << '\n';
+    for (int d = 0; d < 3; ++d) {
+        out << grid.Domain().smallEnd(d) << ' ' << grid.Domain().bigEnd(d) << ' '
+            << grid.ProbLo(d) << ' ' << grid.ProbHi(d) << ' ' << grid.isPeriodic(d) << '\n';
+    }
+    out << options.inlet_velocity << ' ' << options.viscosity << ' '
+        << options.projection_tolerance << ' ' << options.projection_max_iterations << ' '
+        << options.stationary_increment << ' ' << options.persistent_increment << '\n'
+        << std::quoted(signature) << '\n';
+    return out.str();
+}
+
+std::string encode(CheckpointMotion const& motion)
+{
+    auto const& rotor = motion.rotor;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (double x : motion.displacement) out << x << ' ';
+    for (double x : motion.wall) out << x << ' ';
+    for (double x : rotor.center) out << x << ' ';
+    out << rotor.enabled << ' ' << rotor.axis << ' ' << rotor.angle << ' ' << rotor.omega << '\n'
+        << std::quoted(motion.extra) << '\n';
+    return out.str();
+}
+
+CheckpointMotion decode(std::string const& text)
+{
+    std::istringstream in(text);
+    in.imbue(std::locale::classic());
+    CheckpointMotion motion{};
+    auto& rotor = motion.rotor;
+    for (double& x : motion.displacement) in >> x;
+    for (double& x : motion.wall) in >> x;
+    for (double& x : rotor.center) in >> x;
+    require(bool(in >> rotor.enabled >> rotor.axis >> rotor.angle >> rotor.omega
+                    >> std::quoted(motion.extra)),"invalid accepted motion");
+    in >> std::ws;
+    require(in.eof(),"trailing motion data");
+    rotor.validate();
+    return motion;
+}
+
+void check_field(MultiFab const& field, amrex::Geometry const& grid, std::string const& name)
+{
+    require(field.is_finite(0,field.nComp(),0),"nonfinite " + name);
+    if (field.ixType().cellCentered()) return;
+    // ParallelCopy can discard a duplicate face on a change of layout.
+    // Check all duplicates and the periodic seam before redistributing.
+    MultiFab synced(field.boxArray(),field.DistributionMap(),1,0);
+    MultiFab::Copy(synced,field,0,0,1,0);
+    synced.OverrideSync(grid.periodicity());
+    MultiFab::Subtract(synced,field,0,0,1,0);
+    require(synced.norm0(0) == 0,"inconsistent shared faces in " + name);
+}
+
+} // namespace
+
+void write_checkpoint(std::string const& path, std::string const& signature,
+                      CheckpointMotion const& motion, amrex::Geometry const& geometry,
+                      Surface const& surface, AdvanceOptions const& options,
+                      MultiFab const& velocity, MultiFab const& pressure,
+                      amrex::Array<MultiFab,3> const& flux)
+{
+    std::string const header = contract(geometry,surface,options,signature) + encode(motion);
+    require_agreement(path);
+    require_agreement(header);
+    std::array<MultiFab const*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
+    auto const staging = fs::path(on_io_rank([&] {
+        require(!path.empty() && !fs::exists(path),"invalid or existing destination " + path);
+        auto pattern = path + ".staging-XXXXXX";
+        require(::mkdtemp(pattern.data()) != nullptr,"cannot create sibling staging directory");
+        return pattern;
+    }));
+    try {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            auto const& field = *fields[i];
+            check_field(field,geometry,names[i]);
+            MultiFab valid(field.boxArray(),field.DistributionMap(),field.nComp(),0);
+            MultiFab::Copy(valid,field,0,0,field.nComp(),0);
+            amrex::Gpu::streamSynchronize();
+            amrex::VisMF::Write(valid,(staging / names[i]).string());
+        }
+        amrex::ParallelDescriptor::Barrier();
+        on_io_rank([&] {
+            write_text(staging / "Header",header);
+            write_text(staging / "Manifest",manifest(staging));
+            publish(staging,path);
+            return std::string{};
+        });
+    } catch (...) {
+        if (IOProcessor()) {
+            std::error_code ignored;
+            fs::remove_all(staging,ignored);
+        }
+        throw;
+    }
+}
+
+CheckpointMotion read_checkpoint(std::string const& path, std::string const& signature,
+                                 amrex::Geometry const& geometry, Surface const& surface,
+                                 AdvanceOptions const& options, MultiFab& velocity,
+                                 MultiFab& pressure, amrex::Array<MultiFab,3>& flux)
+{
+    auto const expected = contract(geometry,surface,options,signature);
+    require_agreement(path);
+    require_agreement(expected);
+    fs::path const root(path);
+    auto const header = on_io_rank([&] {
+        require(read_text(root / "Manifest") == manifest(root),"integrity mismatch");
+        for (auto const* name : names) {
+            require(fs::is_regular_file(root / (std::string(name) + "_H")),
+                    std::string("missing payload for ") + name);
+        }
+        return read_text(root / "Header");
+    });
+    require(header.compare(0,expected.size(),expected) == 0,
+            "incompatible format, geometry, surface or configuration");
+    auto metadata = decode(header.substr(expected.size()));
+
+    std::array<MultiFab*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
+    auto const boxes = amrex::VisMF((root / names[0]).string()).boxArray();
+    auto const& domain = geometry.Domain();
+    require(boxes.ixType() == domain.ixType() && boxes.isDisjoint() &&
+            boxes.numPts() == domain.numPts() && domain.contains(boxes.minimalBox()),
+            "saved cells do not cover the domain");
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        auto const file = (root / names[i]).string();
+        auto& field = *fields[i];
+        amrex::VisMF const info(file);
+        require(info.boxArray() == amrex::convert(boxes,field.ixType()) &&
+                info.nComp() == field.nComp() && info.nGrowVect() == amrex::IntVect(0),
+                std::string("invalid payload shape for ") + names[i]);
+        MultiFab disk;
+        amrex::VisMF::Read(disk,file);
+        check_field(disk,geometry,names[i]);
+        field.ParallelCopy(disk,0,0,field.nComp(),0,0);
+    }
+    amrex::Gpu::streamSynchronize();
+    return metadata;
+}
+
+} // namespace avwis::ibm::detail

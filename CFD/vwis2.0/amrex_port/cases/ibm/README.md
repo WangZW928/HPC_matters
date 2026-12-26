@@ -23,6 +23,26 @@ tail -n 1 oscillating_cylinder.csv
 
 路径相对于运行目录解析。生成器、CSV 和绘图目录均拒绝覆盖已有结果。每次重跑使用新目录或更换输出名。MPI 构建可在分配的资源内给命令加 `mpirun -n 3`。CUDA 多进程要求每个本地进程绑定一张不同的可见卡。先核实调度器的设备映射，再选择进程数。
 
+## 受力平移与重启
+
+[受力圆柱](fsi_cylinder.in)沿 y 轴运动。以下命令在新目录中先算一步，换分块续算到第 3 步，再做一次连续计算。使用上节定义的 `case_dir` 和 `exe`。
+
+~~~bash
+work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-fsi.XXXXXXXX")
+cd "$work" || exit 1
+python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
+"$exe" "$case_dir/fsi_cylinder.in" ibm.steps=1 ibm.output=a.csv ibm.checkpoint=step1
+"$exe" "$case_dir/fsi_cylinder.in" ibm.restart=step1 ibm.max_grid_size=8 ibm.output=b.csv
+"$exe" "$case_dir/fsi_cylinder.in"
+~~~
+
+`ibm.steps` 指最终绝对步号。`a.csv` 含第 0、1 步，`b.csv` 从第 2 步开始。检查点只在最后一个已接受步写出。输出文件和检查点目录须使用新路径。续算时保持物理参数、时间步、表面和求解选项相同，允许改变分块。完整检查见 [fsi_audit.py](../../tests/ibm/fsi_audit.py)。
+
+- `ibm.fsi=1` 时，`dgf` 控制 x、y、z 三轴。初始位移相对 UCD 参考面，初始速度在禁用方向须为零。弹簧项取 `red_vel` 的平方，阻尼项系数为 `2*damp*red_vel`，`mu_s` 乘以总积分力。默认力的定义与原版按投影面积归一化的平移输入有差异。
+- `ibm.rfsi=1` 时，`rotdir=0/1/2` 分别选 x、y、z，`moment_center` 给出固定轴心，`initial_angle` 用弧度，`initial_omega` 为有符号角速度。`applied_moment` 给出三分量外力矩。此模式和 `rotor_omega` 转轴输入互斥。
+- `ibm.str=1` 用上次接受的载荷做一次弱耦合。`str>1` 限定同一物理步的子迭代次数，`str_tol` 限定松弛前的最大结构残差。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。耗尽次数即报错，拒绝步不写入 CSV。
+- 新增列 `fsi_iterations`、`fsi_residual`、`fsi_angle`、`fsi_omega` 分别给出本步迭代次数、结构残差、转角和角速度。第 0 行为初始化。弱耦合也记录残差，但不据此拒绝时间步。
+
 ## 三叶片转子
 
 [转子算例](rotor.in)用三片封闭的矩形叶片检查旋转边界和转轴响应。每片弦长 0.36，厚度 0.16，根部距轴 0.50，最外顶点距轴 1，默认安装角 30°。来流沿 +x。初始方位角 0.07 rad，按右手定则计正。叶片共用一根刚性转轴。这里没有轮毂、机舱、塔架和结构变形。
