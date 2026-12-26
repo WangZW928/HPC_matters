@@ -3,6 +3,8 @@
 #include "AVWiSIBCheckpoint.H"
 #include "AVWiSIBConnectivity.H"
 #include "AVWiSIBInterpolation.H"
+#include "AVWiSIBMappedAdvance.H"
+#include "AVWiSIBMappedLoads.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBRegularProjection.H"
@@ -82,6 +84,10 @@ struct TilePlan {
 using Recovery = amrex::Gpu::DeviceVector<Interpolation>;
 
 struct GeometryPlan {
+    explicit GeometryPlan(MultiFab mapped)
+        : tags(std::move(mapped)), tiles(tags.local_size())
+    {}
+
     GeometryPlan(amrex::BoxArray const& cells, amrex::DistributionMapping const& mapping,
                  bool multiple)
         : tags(cells,mapping,1,1), tiles(tags.local_size())
@@ -94,6 +100,7 @@ struct GeometryPlan {
 
     MultiFab tags;
     MultiFab distance;
+    std::optional<detail::MappedLoadGrid> load_grid;
     std::unique_ptr<amrex::iMultiFab> owner;
     std::unique_ptr<amrex::iMultiFab> cuts; // Three low-face bits, only for thin searches.
     std::vector<TilePlan> tiles;
@@ -227,7 +234,7 @@ void fill_pressure_halos(amrex::Geometry const& geometry, MultiFab& pressure, bo
 }
 
 void fill_flux_halos(amrex::Geometry const& geometry, FaceFlux& flux,
-                     Real inlet, Vector const& area)
+                     Real inlet, Vector const& area, MetricData const* metric = nullptr)
 {
     for (int d = 0; d < 3; ++d) {
         flux[d].FillBoundary(geometry.periodicity(),false);
@@ -237,6 +244,8 @@ void fill_flux_halos(amrex::Geometry const& geometry, FaceFlux& flux,
         const Real inlet_flux = d == 0 ? inlet*area[0] : Real(0);
         for (amrex::MFIter mfi(flux[d]); mfi.isValid(); ++mfi) {
             const auto f = flux[d].array(mfi);
+            auto const inlet_area = metric && d == 0 ? metric->face_area_vector_fc(0).const_array(mfi)
+                                                      : amrex::Array4<Real const>{};
             amrex::ParallelFor(mfi.fabbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const bool inflow = i < lo[0];
                 const bool slip = j < lo[1] || j > hi[1];
@@ -247,7 +256,8 @@ void fill_flux_halos(amrex::Geometry const& geometry, FaceFlux& flux,
                 const int b = j < lo[1] ? 2*lo[1] - j - (d != 1)
                             : (j > hi[1] ? 2*hi[1] - j + (d != 1) : j);
                 const Real reflected = f(a,b,k);
-                const Real x_value = inflow ? 2*inlet_flux - reflected : reflected;
+                const Real prescribed = inflow && inlet_area ? inlet*inlet_area(a,b,k,0) : inlet_flux;
+                const Real x_value = inflow ? 2*prescribed - reflected : reflected;
                 f(i,j,k) = slip && d == 1 ? -x_value : x_value;
             });
         }
@@ -272,6 +282,7 @@ struct detail::AdvanceImpl {
                           amrex::Array4<int> const& cuts) const;
     Interpolation image(IntVect const& cell, Placement const& body,
                         amrex::Array4<int const> const& donors) const;
+    std::unique_ptr<GeometryPlan> make_mapped_geometry() const;
     std::unique_ptr<GeometryPlan> make_geometry(Motions const& motions,
                                                std::vector<double> const& radii,
                                                std::vector<Recovery>& recovery,
@@ -296,6 +307,8 @@ struct detail::AdvanceImpl {
                              ShearScheme scheme, LoadScheme method) const;
 
     amrex::Geometry geometry;
+    MetricData const* metric = nullptr;
+    std::uint64_t metric_epoch = 0;
     std::vector<Body> bodies;
     std::vector<Bounds> bounds;
     AdvanceOptions options;
@@ -619,6 +632,34 @@ Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& b
             Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b]),body.id,world_normal,wall.distance};
 }
 
+std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_mapped_geometry() const
+{
+    auto const& body = *bodies.front().surface;
+    auto next = std::make_unique<GeometryPlan>(
+        mapped_tags(geometry,*metric,metric_epoch,body,image_radius));
+    next->load_grid.emplace(*metric,metric_epoch);
+    double const zmid = 0.5*bounds.front().lower[2]+0.5*bounds.front().upper[2];
+    amrex::Long totals[3]{};
+    for (amrex::MFIter mfi(next->tags); mfi.isValid(); ++mfi) {
+        auto const tile = mapped_tile(geometry,*metric,body,zmid,next->tags,mfi);
+        totals[0] += tile.solid;
+        totals[1] += amrex::Long(tile.forced.size());
+        std::vector<Interpolation> forced;
+        forced.reserve(tile.forced.size());
+        for (auto const& entry : tile.forced) {
+            forced.push_back({entry.cell,entry.stencil,0,0,0,{}});
+            totals[2] += entry.stencil.method != ImageMethod::triangle;
+        }
+        upload(forced,next->tiles[mfi.LocalIndex()].forced);
+    }
+    amrex::ParallelDescriptor::ReduceLongSum(totals,3);
+    next->counts.solid = totals[0];
+    next->counts.forced = totals[1];
+    next->counts.fluid = geometry.Domain().numPts()-totals[0]-totals[1];
+    next->counts.fallback_stencils = totals[2];
+    return next;
+}
+
 std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     Motions const& motions, std::vector<double> const& radii,
     std::vector<Recovery>& recovery, amrex::Long& recovery_fallbacks) const
@@ -838,6 +879,10 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
 {
     const Real inlet = options.inlet_velocity;
     const Real viscosity = options.viscosity;
+    if (metric) {
+        predict_mapped(*metric,geometry_plan.tags,accepted.flux,start,predicted,options,dt);
+        return;
+    }
     const int x_low = geometry.Domain().smallEnd(0);
     const auto inv_dx = inv_spacing;
     const auto face_area = area;
@@ -901,6 +946,12 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
     const Real inlet = options.inlet_velocity;
+    if (metric) {
+        provisional_mapped(*metric,geometry_plan.tags,plan ? &accepted.flux : nullptr,start,
+                           candidate.velocity,candidate.flux,options,dt);
+        for (auto& q : candidate.flux) q.OverrideSync(geometry.periodicity());
+        return;
+    }
     const bool advance_existing = bool(plan);
     const bool remap = options.mirror_remap;
     const auto previous_wall = remap && advance_existing
@@ -1020,6 +1071,10 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
 
 void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls)
 {
+    if (metric) {
+        reconstruct_mapped(*metric,geometry_plan.tags,candidate.flux,candidate.velocity);
+        return;
+    }
     const auto face_area = area;
     for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
         const auto velocity = candidate.velocity.array(mfi);
@@ -1043,6 +1098,9 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& rotor = motion.rotor;
     if (options.legacy_regular && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
         throw std::invalid_argument("legacy_regular requires a stationary body at its reference pose");
+    }
+    if (metric && (displacement != Vec{} || wall != Vec{} || rotor.enabled)) {
+        throw std::invalid_argument("Mapped IBM advance requires a stationary body and wall");
     }
     auto const& previous = plan ? accepted_motions[id] : motion;
     auto const& position = previous.displacement;
@@ -1112,7 +1170,8 @@ Trial detail::AdvanceImpl::prepare_trial(Motions const& motions, std::vector<Rec
                           || motions[id].rotor.angle != accepted_motions[id].rotor.angle;
     }
     if (changed) {
-        trial.updated = make_geometry(motions,trial.radii,recovery,recovery_fallbacks);
+        trial.updated = metric ? make_mapped_geometry()
+                               : make_geometry(motions,trial.radii,recovery,recovery_fallbacks);
     }
     return trial;
 }
@@ -1200,6 +1259,7 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
 AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions motions)
 {
     pending.reset();
+    if (metric) require_mapped_epoch(*metric,metric_epoch);
     if (initialize == bool(plan)) {
         throw std::logic_error(initialize ? "IBM flow is already initialized"
                                           : "Initialize IBM flow before advancing");
@@ -1272,12 +1332,12 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
                                            walls,dt,options.projection_tolerance,
                                            options.projection_max_iterations,geometry_plan.cuts.get(),
-                                           options.mirror_remap ? &mobility : nullptr);
+                                           options.mirror_remap ? &mobility : nullptr,metric);
         reconstruct(geometry_plan,walls);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     fill_pressure_halos(geometry,candidate.pressure,options.legacy_regular);
-    fill_flux_halos(geometry,candidate.flux,inlet,area);
+    fill_flux_halos(geometry,candidate.flux,inlet,area,metric);
     if (candidate.velocity.contains_nan() || candidate.velocity.contains_inf()) {
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
     }
@@ -1297,6 +1357,23 @@ Advance::Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
                  AdvanceOptions const& options)
     : impl_(std::make_unique<detail::AdvanceImpl>(geometry,cells,mapping,bodies,options))
 {}
+
+Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
+                 std::uint64_t expected_epoch, SurfaceSearch const& surface,
+                 AdvanceOptions const& options)
+    : Advance(geometry,metric.cell_volume_cc().boxArray(),metric.cell_volume_cc().DistributionMap(),
+              surface,options)
+{
+    detail::require_mapped_epoch(metric,expected_epoch);
+    if (options.legacy_regular || options.projected_regular_start) {
+        throw std::invalid_argument("Mapped IBM advance cannot use legacy_regular");
+    }
+    if (options.wallfunction || options.mirror_remap) {
+        throw std::invalid_argument("Mapped IBM advance does not support wall profiles or mirror remap");
+    }
+    impl_->metric = &metric;
+    impl_->metric_epoch = expected_epoch;
+}
 
 Advance::~Advance() = default;
 
@@ -1343,6 +1420,7 @@ bool Advance::has_trial() const noexcept
 void detail::AdvanceImpl::require_trial() const
 {
     if (!pending) throw std::logic_error("IBM flow has no successful trial");
+    if (metric) require_mapped_epoch(*metric,metric_epoch);
 }
 
 MultiFab const& Advance::trial_tags() const
@@ -1384,6 +1462,7 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
                          std::string const& extra) const
 {
     impl_->require_initialized();
+    if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
     if (has_trial()) throw std::logic_error("Accept or reject the IBM trial before checkpointing");
     auto const& state = impl_->accepted;
     detail::write_checkpoint(path,signature,{impl_->accepted_motions,extra},
@@ -1393,6 +1472,7 @@ void Advance::checkpoint(std::string const& path, std::string const& signature,
 
 std::string Advance::restart(std::string const& path, std::string const& signature)
 {
+    if (impl_->metric) throw std::logic_error("Mapped IBM checkpoints are unsupported");
     if (impl_->plan) throw std::logic_error("IBM restart requires an uninitialized flow");
 
     // Read into scratch space. The pose determines the mask and all stencils
@@ -1415,6 +1495,7 @@ std::string Advance::restart(std::string const& path, std::string const& signatu
 
 void detail::AdvanceImpl::require_initialized() const
 {
+    if (metric) require_mapped_epoch(*metric,metric_epoch);
     if (!plan) {
         throw std::logic_error("Initialize IBM flow before accessing its state");
     }
@@ -1463,6 +1544,9 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
     if (options.legacy_regular && method != LoadScheme::LegacyFaces) {
         throw std::invalid_argument("legacy_regular requires legacy_faces load integration");
     }
+    if (metric && method != LoadScheme::Triangles) {
+        throw std::invalid_argument("Mapped IBM requires triangle loads");
+    }
     if (reference_centers.size() != bodies.size()) {
         throw std::invalid_argument("IBM loads require one reference moment center per body");
     }
@@ -1473,7 +1557,11 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
         auto center = reference_centers[id];
         for (int d = 0; d < 3; ++d) center[d] += motion.displacement[d];
         try {
-            if (method == LoadScheme::LegacyFaces) {
+            if (metric) {
+                results.push_back(integrate_mapped_loads(geometry,*geometry_plan.load_grid,
+                    *bodies[id].surface,center,geometry_plan.tags,state.velocity,state.pressure,
+                    options.viscosity,scheme));
+            } else if (method == LoadScheme::LegacyFaces) {
                 if (bodies[id].thin) {
                     throw std::invalid_argument("legacy_faces requires a resolved solid interior");
                 }
@@ -1510,6 +1598,7 @@ std::vector<Loads> Advance::trial_body_loads(std::vector<Vec> const& reference_c
 
 std::vector<Vec> detail::AdvanceImpl::projected_areas(GeometryPlan const& geometry_plan) const
 {
+    if (metric) throw std::logic_error("Mapped IBM projected areas are unsupported");
     if (!geometry_plan.owner) return {legacy_projected_area(geometry,geometry_plan.tags)};
 
     // Count only sparse forcing entries. Adjacent forcing cells of a

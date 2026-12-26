@@ -9,6 +9,12 @@
 
 namespace avwis::ibm {
 
+namespace detail {
+void require_mapped_epoch(MetricData const& metric, std::uint64_t epoch);
+amrex::MultiFab mapped_tags(amrex::Geometry const& grid, MetricData const& metric,
+                            std::uint64_t epoch, SurfaceSearch const& surface, int nghost);
+}
+
 // Pressure projection on a fixed, full logical level, with Cartesian x and
 // periodic z and optionally stretched y (unscaled physical endpoints).
 // One resolved, stationary closed body. A compact body may cross the z seam.

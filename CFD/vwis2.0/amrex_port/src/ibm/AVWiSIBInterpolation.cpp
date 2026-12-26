@@ -41,6 +41,17 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                                 Vec const& wall_to_cell, Vec const& normal,
                                 amrex::Array4<int const> const& donor_tags)
 {
+    ImageOffsets offsets;
+    for (int n = -image_radius; n <= image_radius; ++n) {
+        for (int d = 0; d < 3; ++d) offsets[image_radius+n][d] = n*spacing[d];
+    }
+    return make_orthogonal_stencil(cell,offsets,wall_to_cell,normal,donor_tags);
+}
+
+ImageStencil make_orthogonal_stencil(amrex::IntVect const& cell, ImageOffsets const& offsets,
+                                     Vec const& wall_to_cell, Vec const& normal,
+                                     amrex::Array4<int const> const& donor_tags)
+{
     ImageStencil result;
     const double sb = norm(wall_to_cell);
     const auto ray = sb > 0 ? wall_to_cell : normal;
@@ -57,12 +68,19 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                 continue;
             }
             const int plane_offset = direction[d] > 0 ? radius : -radius;
-            const double distance = plane_offset*spacing[d]/direction[d];
+            const double distance = offsets[image_radius+plane_offset][d]/direction[d];
             if (!(distance < nearest_intercept)) {
                 continue;
             }
-            const double x = distance*direction[a]/(radius*spacing[a]);
-            const double y = distance*direction[b]/(radius*spacing[b]);
+            // Each of the eight triangles lies in a single quadrant. Scale
+            // that quadrant by its own two physical half-widths, preserving
+            // the barycentric weights even when opposite widths differ.
+            auto const half_width = [&](int m) {
+                int const n = direction[m] < 0 ? -radius : radius;
+                return std::abs(offsets[image_radius+n][m]);
+            };
+            const double x = distance*direction[a]/half_width(a);
+            const double y = distance*direction[b]/half_width(b);
             for (auto const& triangle : plane_triangles) {
                 amrex::GpuArray<amrex::Real,3> weights;
                 if (!triangle_weights(x,y,triangle,weights)) {
@@ -102,7 +120,8 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                 if (donor_tags(donor) != regular_cell) {
                     continue;
                 }
-                const Vec separation{di*spacing[0],dj*spacing[1],dk*spacing[2]};
+                const Vec separation{offsets[image_radius+di][0],offsets[image_radius+dj][1],
+                                     offsets[image_radius+dk][2]};
                 const double distance = norm(separation);
                 const double outward = separation[0]*direction[0]
                                      + separation[1]*direction[1]

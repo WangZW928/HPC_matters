@@ -3,6 +3,7 @@
 #include "AVWiSIBLoads.H"
 #include "AVWiSIBShaft.H"
 #include "AVWiSIBSurface.H"
+#include "AVWiSMetricData.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
@@ -48,6 +49,7 @@ struct Config {
     int steps;
     double dt, reference_area;
     double motion_period = 1;
+    double y_stretch = 0;
     Rotor rotor{};
     double inertia = 0;
     double damping = 0;
@@ -116,6 +118,10 @@ Config read_config(std::string const& name)
     }
     read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
     read_scalar(global,"max_grid_size",config.max_grid_size,false);
+    read_scalar(global,"y_stretch",config.y_stretch,false);
+    if (!std::isfinite(config.y_stretch) || std::abs(config.y_stretch) >= 1) {
+        throw std::invalid_argument("ibm.y_stretch must be finite and strictly between -1 and 1");
+    }
     read_scalar(global,"steps",config.steps);
     read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
     read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
@@ -244,6 +250,9 @@ Config read_config(std::string const& name)
     std::string projection = "fluid";
     read_scalar(global,"projection_scheme",projection,false);
     if (projection == "legacy_regular") {
+        if (config.y_stretch != 0) {
+            throw std::invalid_argument("ibm.y_stretch cannot be combined with legacy_regular");
+        }
         if (config.load_scheme != LoadScheme::LegacyFaces) {
             throw std::invalid_argument("legacy_regular requires explicit ibm.load_scheme=legacy_faces");
         }
@@ -269,6 +278,19 @@ Config read_config(std::string const& name)
         (global.contains("restart") && config.restart.empty()) ||
         (!config.restart.empty() && config.restart == config.checkpoint)) {
         throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
+    }
+    if (config.y_stretch != 0) {
+        if (global.contains("bodies") || config.thin || config.rotor.enabled ||
+            has_motion(config.motion_amplitude) || config.coupling) {
+            throw std::invalid_argument("ibm.y_stretch requires one stationary closed body without thin mode or FSI");
+        }
+        if (config.advance.wallfunction || config.advance.mirror_remap ||
+            config.load_scheme != LoadScheme::Triangles) {
+            throw std::invalid_argument("ibm.y_stretch requires triangle loads without a wall profile or mirror remap");
+        }
+        if (plot_requested || !config.restart.empty() || !config.checkpoint.empty()) {
+            throw std::invalid_argument("ibm.y_stretch supports CSV output only, without plots or checkpoint/restart");
+        }
     }
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
@@ -715,7 +737,19 @@ void run()
     amrex::BoxArray boxes(domain);
     boxes.maxSize(config.max_grid_size);
     amrex::DistributionMapping const distribution(boxes);
-    Advance advance(geometry,boxes,distribution,bodies,config.advance);
+    std::optional<MetricData> metric;
+    std::optional<Advance> flow;
+    if (config.y_stretch != 0) {
+        AnalyticOrthogonalMappingParameters params;
+        params.stretch[1] = config.y_stretch;
+        metric.emplace().define(boxes,distribution);
+        metric->build(AnalyticOrthogonalCoordinateMapping(params),
+                      LogicalGrid::from_cartesian_geometry(geometry),geometry);
+        flow.emplace(geometry,*metric,metric->epoch(),searches.front(),config.advance);
+    } else {
+        flow.emplace(geometry,boxes,distribution,bodies,config.advance);
+    }
+    auto& advance = *flow;
     std::optional<amrex::MultiFab> plot;
     if (config.plot_interval > 0) {
         create_plot_directory(config.plot_dir);

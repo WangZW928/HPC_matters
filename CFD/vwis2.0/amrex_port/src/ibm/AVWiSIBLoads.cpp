@@ -1,4 +1,5 @@
 #include "AVWiSIBLoads.H"
+#include "AVWiSIBMappedLoads.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_Geometry.H>
@@ -12,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -107,11 +109,17 @@ SampleValue sample_fields(Stencil const& stencil,
     return sample;
 }
 
-Stencil locate_stencil(amrex::Geometry const& geometry, Vec const& q, amrex::IntVect& owner)
+Stencil locate_stencil(amrex::Geometry const& geometry, Vec const& q, amrex::IntVect& owner,
+                       detail::MappedLoadGrid const* line)
 {
     auto const& domain = geometry.Domain();
     Stencil stencil{};
     for (int axis = 0; axis < 3; ++axis) {
+        if (line && axis == 1) {
+            line->locate(q[axis],domain.smallEnd(axis),owner[axis],
+                         stencil.lower[axis],stencil.fraction[axis]);
+            continue;
+        }
         auto const count = domain.length(axis);
         double logical = (q[axis] - geometry.ProbLo(axis)) / geometry.CellSize(axis);
         if (!std::isfinite(logical)) {
@@ -161,6 +169,37 @@ void check_sheet_side(amrex::Geometry const& grid, Stencil const& stencil,
         offset[2] = std::remainder(offset[2],grid.ProbLength(2));
         if (weight && dot(offset,outward) <= 0) {
             throw std::runtime_error("IBM load sample crosses a periodic sheet image");
+        }
+    }
+}
+
+// A stretched-grid stencil can reach behind a tangent plane even when
+// its sample is outside. Reject occluded donors, including periodic images.
+void check_mapped_side(amrex::Geometry const& grid, detail::MappedLoadGrid const& line,
+                       SurfaceSearch const& surface, Stencil const& stencil,
+                       Vec const& point, Vec const& location, Vec const& normal)
+{
+    Vec origin = point;
+    double const scale = std::max({grid.ProbLength(0),grid.ProbLength(1),grid.ProbLength(2)});
+    for (int d = 0; d < 3; ++d) {
+        origin[d] += 128*std::numeric_limits<double>::epsilon()*scale*normal[d];
+    }
+    double const period = grid.ProbLength(2);
+    for (int n = 0; n < 8; ++n) {
+        double weight = 1;
+        int index[3];
+        for (int d = 0; d < 3; ++d) {
+            int const high = (n>>d)&1;
+            index[d] = stencil.lower[d]+high-grid.Domain().smallEnd(d);
+            weight *= high ? stencil.fraction[d] : 1-stencil.fraction[d];
+        }
+        if (weight == 0) continue;
+        Vec donor{grid.ProbLo(0)+(index[0]+0.5)*grid.CellSize(0),line.center(index[1]),
+                  grid.ProbLo(2)+(index[2]+0.5)*grid.CellSize(2)};
+        donor[2] = location[2]+std::remainder(donor[2]-location[2],period);
+        if (std::abs(donor[2]-point[2]) >= 0.5*period ||
+            dot(subtract(donor,point),normal) <= 0 || surface.crosses(origin,donor)) {
+            throw std::runtime_error("Mapped IBM load donor is occluded or beyond the local periodic image");
         }
     }
 }
@@ -220,11 +259,13 @@ void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& searc
     }
 }
 
-SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
+SamplePlan plan_samples(amrex::Geometry const& geometry, SurfaceSearch const& search,
                         Vec const& displacement, Vec const& moment_center,
                         amrex::MultiFab const& tags, ShearScheme shear_scheme,
-                        Vec const& wall_velocity, Rotor const& rotor, bool two_sided)
+                        Vec const& wall_velocity, Rotor const& rotor, bool two_sided,
+                        detail::MappedLoadGrid const* line)
 {
+    auto const& surface = search.surface();
     detail::Pose const pose(displacement,rotor);
     std::vector<Vec> points = surface.points;
     if (rotor.enabled) {
@@ -275,22 +316,8 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
         }
 
         Vec normal;
-        double h = 0;
         for (int axis = 0; axis < 3; ++axis) {
             normal[axis] = face_cross[axis] / twice_area;
-            h += std::abs(normal[axis]) * geometry.CellSize(axis);
-        }
-        // The projected cell width bounds the stencil reach toward the local tangent plane.
-        std::array<double, 2> const distance{1.5 * h, 2.5 * h};
-        std::array<double, 2> const pressure_weight{2.5, -1.5};
-        double const norm_squared = distance[0] * distance[0] + distance[1] * distance[1];
-
-        std::array<double, 2> quadratic_weight{};
-        if (shear_scheme == ShearScheme::Quadratic) {
-            // Derivative at zero of the interpolant through the wall and both samples.
-            double const delta = distance[1] - distance[0];
-            quadratic_weight = {distance[1] / (distance[0] * delta),
-                            -distance[0] / (distance[1] * delta)};
         }
 
         for (std::size_t fan = 1; fan + 1 < polygon.size(); ++fan) {
@@ -310,6 +337,24 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                                    + triangle[(vertex + 2) % 3][axis]) / 6;
                 }
                 auto const arm = subtract(point, moment_center);
+                double h = 0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    double const width = line && axis == 1 ? line->width(point[1])
+                                                           : geometry.CellSize(axis);
+                    h += std::abs(normal[axis])*width;
+                }
+                // The projected cell width bounds the stencil reach toward the local tangent plane.
+                std::array<double, 2> const distance{1.5 * h, 2.5 * h};
+                std::array<double, 2> const pressure_weight{2.5, -1.5};
+                double const norm_squared = distance[0] * distance[0] + distance[1] * distance[1];
+
+                std::array<double, 2> quadratic_weight{};
+                if (shear_scheme == ShearScheme::Quadratic) {
+                    // Derivative at zero of the interpolant through the wall and both samples.
+                    double const delta = distance[1] - distance[0];
+                    quadratic_weight = {distance[1] / (distance[0] * delta),
+                                    -distance[0] / (distance[1] * delta)};
+                }
                 // Each side has its own pressure trace and tangential
                 // derivative. Reversing the sheet winding swaps these pairs.
                 for (int request = 0; request < (two_sided ? 4 : 2); ++request) {
@@ -320,7 +365,8 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                         location[axis] = point[axis] + distance[sample]*outward[axis];
                     }
                     amrex::IntVect owner;
-                    auto const stencil = locate_stencil(geometry, location, owner);
+                    auto const stencil = locate_stencil(geometry, location, owner,line);
+                    if (line) check_mapped_side(geometry,*line,search,stencil,point,location,outward);
                     if (two_sided) check_sheet_side(geometry,stencil,point,outward);
                     boxes.intersections(amrex::Box(owner, owner), owners);
                     if (owners.size() != 1) {
@@ -379,13 +425,12 @@ void accumulate(std::array<double, 13>& sums, Contribution const& contribution,
     sums[12] += contribution.area;
 }
 
-} // namespace
-
-Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
+Loads integrate(amrex::Geometry const& geometry, SurfaceSearch const& search,
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided)
+                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided,
+                      detail::MappedLoadGrid const* line)
 {
     SamplePlan plan;
     std::string error;
@@ -399,8 +444,9 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
         if (shear_scheme != ShearScheme::LinearFit && shear_scheme != ShearScheme::Quadratic) {
             throw std::invalid_argument("Unknown IBM shear reconstruction");
         }
-        plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags,
-                            shear_scheme, wall_velocity, rotor,two_sided);
+        if (line) line->require_layout(geometry,tags);
+        plan = plan_samples(geometry, search, displacement, moment_center, tags,
+                            shear_scheme, wall_velocity, rotor,two_sided,line);
     } catch (std::exception const& failure) {
         error = failure.what();
     }
@@ -466,6 +512,27 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
     }
     return {{sums[0], sums[1], sums[2]}, {sums[3], sums[4], sums[5]},
             {sums[6], sums[7], sums[8]}, {sums[9], sums[10], sums[11]}, sums[12]};
+}
+
+} // namespace
+
+Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
+                      Vec const& displacement, Vec const& wall_velocity,
+                      Vec const& moment_center, amrex::MultiFab const& tags,
+                      amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided)
+{
+    return integrate(geometry,search,displacement,wall_velocity,moment_center,tags,
+                     velocity,pressure,viscosity,shear_scheme,rotor,two_sided,nullptr);
+}
+
+Loads detail::integrate_mapped_loads(amrex::Geometry const& geometry, MappedLoadGrid const& line,
+                                     SurfaceSearch const& search, Vec const& center,
+                                     amrex::MultiFab const& tags, amrex::MultiFab const& velocity,
+                                     amrex::MultiFab const& pressure, double viscosity, ShearScheme scheme)
+{
+    return integrate(geometry,search,{},{},center,tags,velocity,pressure,viscosity,
+                     scheme,{},false,&line);
 }
 
 } // namespace avwis::ibm

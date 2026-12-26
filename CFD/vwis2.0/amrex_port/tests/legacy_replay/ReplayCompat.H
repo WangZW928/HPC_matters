@@ -24,12 +24,22 @@ inline PetscErrorCode replay_snes_solve(SNES snes, Vec rhs, Vec solution)
     PetscBool set = PETSC_FALSE;
     PetscErrorCode error = PetscOptionsGetReal(nullptr, nullptr, "-replay_snes_step_tolerance",
                                                &step_tolerance, &set);
-    if (!error && set) {
-        PetscReal absolute, relative;
+    PetscReal target = 0;
+    PetscBool use_absolute = PETSC_FALSE;
+    if (!error) error = PetscOptionsGetReal(nullptr, nullptr, "-replay_snes_absolute_tolerance",
+                                            &target, &use_absolute);
+    if (!error && (set || use_absolute)) {
+        PetscReal absolute, relative, step;
         PetscInt iterations, evaluations;
-        error = SNESGetTolerances(snes, &absolute, &relative, nullptr, &iterations, &evaluations);
+        error = SNESGetTolerances(snes, &absolute, &relative, &step, &iterations, &evaluations);
         if (!error)
-            error = SNESSetTolerances(snes, absolute, relative, step_tolerance, iterations, evaluations);
+            error = SNESSetTolerances(snes, use_absolute ? target : absolute, relative,
+                                      set ? step_tolerance : step, iterations, evaluations);
+        if (!error && use_absolute) {
+            error = SNESGetTolerances(snes, &absolute, nullptr, nullptr, nullptr, nullptr);
+            if (!error) PetscPrintf(PETSC_COMM_WORLD, "REPLAY_SNES_ATOL %.17g\n",
+                                    static_cast<double>(absolute));
+        }
     }
     if (!error) error = solve_observed_legacy_snes(snes, rhs, solution);
     PetscReal norm = -1;

@@ -1,0 +1,13 @@
+ibm.surface = stretched_box.ucd
+ibm.output = stretched_box.csv
+ibm.prob_lo = -2 -2 0
+ibm.prob_hi = 2 2 2
+ibm.n_cell = 16 16 8
+ibm.max_grid_size = 4
+ibm.y_stretch = 0.35
+ibm.moment_center = 0 0 1
+ibm.reference_area = 1.3824
+ibm.inlet_velocity = 0.8
+ibm.viscosity = 0.03
+ibm.dt = 0.004
+ibm.steps = 2

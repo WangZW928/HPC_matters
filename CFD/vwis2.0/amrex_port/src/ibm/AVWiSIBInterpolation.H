@@ -56,6 +56,14 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                                 Vec const& wall_to_cell, Vec const& normal,
                                 amrex::Array4<int const> const& donor_tags);
 
+// Signed center offsets along separable coordinate lines. Entry
+// image_radius+n gives x(i+n)-x(i), y(j+n)-y(j), z(k+n)-z(k).
+// A periodic axis uses continuous physical distances over the seam.
+using ImageOffsets = std::array<Vec,2*image_radius+1>;
+ImageStencil make_orthogonal_stencil(amrex::IntVect const& cell, ImageOffsets const& offsets,
+                                     Vec const& wall_to_cell, Vec const& normal,
+                                     amrex::Array4<int const> const& donor_tags);
+
 } // namespace avwis::ibm
 
 #endif

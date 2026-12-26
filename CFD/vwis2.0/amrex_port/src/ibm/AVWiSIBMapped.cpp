@@ -12,13 +12,11 @@
 #include <vector>
 
 namespace avwis::ibm {
-namespace {
-
 using amrex::IntVect;
 using amrex::Real;
 using amrex::ParallelDescriptor::ReduceIntMax;
 
-void require_epoch(MetricData const& metric, std::uint64_t epoch)
+void detail::require_mapped_epoch(MetricData const& metric, std::uint64_t epoch)
 {
     if (epoch == 0 || metric.epoch() != epoch) {
         throw std::invalid_argument("IBM projection requires the current built metric epoch");
@@ -26,6 +24,8 @@ void require_epoch(MetricData const& metric, std::uint64_t epoch)
     // Accessors also reject a failed rebuild, which does not advance epoch.
     (void)metric.logical_grid();
 }
+
+namespace {
 
 void validate_grid(amrex::Geometry const& grid, MetricData const& metric)
 {
@@ -134,11 +134,11 @@ struct BodyBounds {
 };
 
 void classify(amrex::Geometry const& grid, MetricData const& metric,
-              SurfaceSearch const& surface, amrex::MultiFab& tags)
+              SurfaceSearch const& surface, amrex::MultiFab& tags, int nghost)
 {
     BodyBounds const bounds(grid,surface);
     auto const& centers = metric.cell_center_coordinates_cc();
-    tags.define(centers.boxArray(),centers.DistributionMap(),1,1);
+    tags.define(centers.boxArray(),centers.DistributionMap(),1,nghost);
     auto const domain = grid.Domain();
     auto const physical = amrex::grow(domain,2,1);
     int flags[3]{}; // at least one solid, solid at physical edge, unresolved face
@@ -210,18 +210,28 @@ void classify(amrex::Geometry const& grid, MetricData const& metric,
 
 } // namespace
 
+amrex::MultiFab detail::mapped_tags(amrex::Geometry const& grid, MetricData const& metric,
+                                    std::uint64_t epoch, SurfaceSearch const& surface, int nghost)
+{
+    require_mapped_epoch(metric,epoch);
+    validate_grid(grid,metric);
+    if (nghost < 1 || metric.cell_center_coordinates_cc().nGrowVect().min() < nghost) {
+        throw std::invalid_argument("Mapped IBM needs physical centers over the full stencil");
+    }
+    amrex::MultiFab tags;
+    classify(grid,metric,surface,tags,nghost);
+    return tags;
+}
+
 MappedProjection::MappedProjection(amrex::Geometry const& grid, MetricData const& metric,
                                    std::uint64_t expected_epoch, SurfaceSearch const& surface)
-    : m_grid(grid), m_metric(metric), m_epoch(expected_epoch)
-{
-    require_epoch(metric,m_epoch);
-    validate_grid(grid,metric);
-    classify(grid,metric,surface,m_tags);
-}
+    : m_grid(grid), m_metric(metric), m_epoch(expected_epoch),
+      m_tags(detail::mapped_tags(grid,metric,m_epoch,surface,1))
+{}
 
 amrex::MultiFab const& MappedProjection::tags() const
 {
-    require_epoch(m_metric,m_epoch);
+    detail::require_mapped_epoch(m_metric,m_epoch);
     return m_tags;
 }
 

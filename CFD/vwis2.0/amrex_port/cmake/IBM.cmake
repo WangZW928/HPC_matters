@@ -7,6 +7,8 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBSurface.cpp
     src/ibm/AVWiSIBProjection.cpp
     src/ibm/AVWiSIBMapped.cpp
+    src/ibm/AVWiSIBMappedAdvance.cpp
+    src/ibm/AVWiSIBMappedLoads.cpp
     src/ibm/AVWiSIBInterpolation.cpp
     src/ibm/AVWiSIBRegularInterpolation.cpp
     src/ibm/AVWiSIBAdvance.cpp
@@ -57,6 +59,12 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_flow PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_mapped tests/ibm/MappedTest.cpp)
+    avwis_ibm_test(avwis_ibm_stretch tests/ibm/StretchTest.cpp)
+    avwis_ibm_test(avwis_ibm_mapped_loads tests/ibm/MappedLoadsTest.cpp)
+    add_test(NAME avwis_ibm_stretch_flow
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/stretch_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_stretch_flow PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
     avwis_ibm_test(avwis_ibm_regular_interpolation tests/ibm/RegularInterpolationTest.cpp)
     add_test(NAME avwis_ibm_wall_function
@@ -102,6 +110,11 @@ if (BUILD_TESTING)
     target_compile_features(avwis_ibm_structure PRIVATE cxx_std_17)
     target_include_directories(avwis_ibm_structure PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
     add_test(NAME avwis_ibm_structure COMMAND avwis_ibm_structure)
+    add_executable(avwis_ibm_legacy_structure tests/ibm/LegacyStructureTest.cpp)
+    add_dependencies(avwis_ibm_checks avwis_ibm_legacy_structure)
+    target_compile_features(avwis_ibm_legacy_structure PRIVATE cxx_std_17)
+    target_include_directories(avwis_ibm_legacy_structure PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ibm")
+    add_test(NAME avwis_ibm_legacy_structure COMMAND avwis_ibm_legacy_structure)
     if (AMReX_EB AND NOT AMReX_CUDA AND NOT AMReX_HIP AND NOT AMReX_SYCL)
         avwis_ibm_test(avwis_ibm_eb_reference tests/ibm/EBReference.cpp
             "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"

@@ -5,9 +5,12 @@
 #include "AVWiSIBProjection.H"
 #include "AVWiSIBSurface.H"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+class MetricData;
 
 namespace avwis::ibm {
 
@@ -92,6 +95,13 @@ public:
             AdvanceOptions const& options);
     Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
             amrex::DistributionMapping const& mapping, std::vector<Body> const& bodies,
+            AdvanceOptions const& options);
+    // Fixed orthogonal y stretch, one stationary closed body and no
+    // wall profile. The metric must outlive the flow. Rebuild the flow
+    // after a metric change. Requires fluid projection and triangle loads.
+    // Mapped projected areas and checkpoints are unavailable.
+    Advance(amrex::Geometry const& geometry, MetricData const& metric,
+            std::uint64_t expected_epoch, SurfaceSearch const& surface,
             AdvanceOptions const& options);
     ~Advance();
 
