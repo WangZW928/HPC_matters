@@ -56,6 +56,9 @@ if (BUILD_TESTING)
 
     add_test(NAME avwis_ibm_swept_volume
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
+    add_test(NAME avwis_ibm_swept_projection
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_projection.py" --quick)
+    set_tests_properties(avwis_ibm_swept_projection PROPERTIES TIMEOUT 60 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     add_test(NAME avwis_ibm_load_audit
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_load_audit.py")
     add_test(NAME avwis_ibm_cylinder

@@ -1,7 +1,10 @@
 import math
 import unittest
 
-from cylinder_audit import H, SPAN
+import numpy as np
+
+from cylinder_audit import H, NX, NY, SPAN
+from swept_projection import surface_force, weights
 from face_budget import aperture
 from mask_threshold import first_transition
 from swept_cylinder import columns, metrics, solid_areas, swept_flux
@@ -31,6 +34,28 @@ class SweptTest(unittest.TestCase):
             self.assertEqual(aperture(15, 12, 0, 1, dy), aperture(16, 12, 0, -1, dy))
         self.assertEqual(aperture(16, 16, 1, 1, 0.), 0.)
         self.assertEqual(aperture(16, 10, 1, 1, 0.), 1.)
+
+    def test_chord_crossing_and_reversal(self):
+        polygons = columns()
+        # At x=0 the lower end of the chord crosses y=-.5 halfway
+        # through the step. Integrate the triangular opening in time.
+        idx = 12*(NX-1)+15
+        direct = weights(polygons, -.03, .03)
+        reverse = weights(polygons, .03, -.03)
+        self.assertAlmostEqual(direct[idx], .03/(4*H), places=13)
+        self.assertTrue((direct == reverse).all())
+        self.assertAlmostEqual(weights(polygons, .01, .01)[idx], .01/H, places=13)
+        # Compare horizontal openings to the independently clipped area.
+        for i, poly in polygons.items():
+            for j in range(1, NY):
+                flux = swept_flux(poly, -2+j*H, -.03, .03)
+                k = NY*(NX-1)+(j-1)*NX+i
+                self.assertAlmostEqual(direct[k], flux/(.06*H), places=13)
+
+    def test_constant_pressure_has_no_resultant(self):
+        w = weights(columns(), -.01, .02)
+        for force in surface_force(np.full(NX*NY, 3.), np.ones(NX*NY, dtype=bool), w, .005):
+            self.assertLess(np.max(abs(force)), 1.e-13)
 
     def test_threshold_and_resolution(self):
         threshold = first_transition()
