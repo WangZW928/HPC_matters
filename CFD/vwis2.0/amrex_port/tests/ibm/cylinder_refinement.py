@@ -9,7 +9,7 @@ from cylinder_audit import CASES, check, rows, run
 from load_audit import audit
 
 
-def series(exe, work, axis, increment, shear):
+def series(exe, work, axis, increment, shear, remap=False):
     work.mkdir()
     run([sys.executable, "-B", str(CASES / "make_cylinder.py"), "cylinder.ucd"], work, "surface")
     levels = []
@@ -20,7 +20,8 @@ def series(exe, work, axis, increment, shear):
         dt = 0.12 / steps
         run([str(exe), str(CASES / "static_cylinder.in"), f"ibm.n_cell={6*n} {4*n} {n//2}",
              f"ibm.steps={steps}", f"ibm.dt={dt}", f"ibm.output={path.name}",
-             f"ibm.stationary_increment={int(increment)}", f"ibm.shear_scheme={shear}"], work, name)
+             f"ibm.stationary_increment={int(increment)}", f"ibm.mirror_remap={int(remap)}",
+             f"ibm.shear_scheme={shear}"], work, name)
         history = rows(path)
         check(len(history) == steps+1, f"{name}: incomplete history")
         for row in history:
@@ -30,6 +31,7 @@ def series(exe, work, axis, increment, shear):
     report = audit(levels, 0.06, 0.12, axis=axis)
     report["stationary_increment"] = increment
     report["shear_scheme"] = shear
+    report["mirror_remap"] = remap
     with (work/"audit.json").open("x") as out:
         json.dump(report, out, indent=2, allow_nan=False)
     comparison = report["comparisons"][0]
@@ -45,7 +47,9 @@ if __name__ == "__main__":
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--work", required=True, type=Path, help="new directory for CSV and JSON")
     parser.add_argument("--axis", choices=("space", "time"), default="time")
-    parser.add_argument("--stationary-increment", action="store_true")
+    scheme = parser.add_mutually_exclusive_group()
+    scheme.add_argument("--stationary-increment", action="store_true")
+    scheme.add_argument("--mirror-remap", action="store_true")
     parser.add_argument("--shear", choices=("linear_fit", "quadratic"), default="linear_fit")
     args = parser.parse_args()
-    series(args.exe.resolve(), args.work.resolve(), args.axis, args.stationary_increment, args.shear)
+    series(args.exe.resolve(), args.work.resolve(), args.axis, args.stationary_increment, args.shear, args.mirror_remap)

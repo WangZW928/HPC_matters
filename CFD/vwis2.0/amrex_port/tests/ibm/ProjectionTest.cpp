@@ -1,4 +1,5 @@
 #include "AVWiSIBProjection.H"
+#include "AVWiSIBWall.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
@@ -24,7 +25,7 @@ constexpr double epsilon = std::numeric_limits<Real>::epsilon();
 
 struct Problem {
     GpuArray<Real,3> h, velocity;
-    bool moving;
+    bool moving, weighted;
 };
 
 AMREX_GPU_HOST_DEVICE
@@ -76,6 +77,15 @@ Real exact_face(Cell const& c, int d, Problem const& problem)
 }
 
 AMREX_GPU_HOST_DEVICE
+Real exact_mobility(Cell const& right, int d, Problem const& problem)
+{
+    if (!problem.weighted || (d == 0 && right[0] == 0) ||
+        (d == 1 && (right[1] == 0 || right[1] == 10))) return Real(1);
+    int const value = (right[0] + 3*right[1] + 5*wrap_z(right[2]) + d)%7;
+    return Real(1 + value)/7;
+}
+
+AMREX_GPU_HOST_DEVICE
 Real predicted_face(Cell const& right, int d, Problem const& problem)
 {
     Real const target = exact_face(right,d,problem);
@@ -87,10 +97,10 @@ Real predicted_face(Cell const& right, int d, Problem const& problem)
     auto left = right;
     --left[d];
     if (d == 0 && right[0] == 12) {
-        return target-time_step*area*exact_pressure(left)/(Real(0.5)*h[0]);
+        return target-time_step*exact_mobility(right,d,problem)*area*exact_pressure(left)/(Real(0.5)*h[0]);
     }
     if (solid(left,problem.moving) || solid(right,problem.moving)) return target+Real(0.11);
-    return target+time_step*area*(exact_pressure(right)-exact_pressure(left))/h[d];
+    return target+time_step*exact_mobility(right,d,problem)*area*(exact_pressure(right)-exact_pressure(left))/h[d];
 }
 
 void check(bool condition, char const* message)
@@ -177,20 +187,20 @@ void check_faces(Faces const& flux, Problem const& problem, double reported_wall
           "incorrect wall-normal face flux");
 }
 
-void run_projection(bool moving)
+void run_projection(bool moving, bool weighted = false)
 {
     Box const domain({-2,3,-4},{9,12,4});
     RealBox const physical({0,0,0},{1.8,2.2,0.9});
     Geometry const geometry(domain,&physical,0,Array<int,3>{0,0,1}.data());
     Problem const problem{geometry.CellSizeArray(),
-        moving ? GpuArray<Real,3>{Real(-0.28),Real(0.17),Real(-0.09)} : GpuArray<Real,3>{}, moving};
+        moving ? GpuArray<Real,3>{Real(-0.28),Real(0.17),Real(-0.09)} : GpuArray<Real,3>{}, moving,weighted};
     std::array<double,3> const velocity{problem.velocity[0],problem.velocity[1],problem.velocity[2]};
     BoxArray boxes(domain);
     boxes.maxSize(4);
     DistributionMapping const distribution(boxes);
     MultiFab tags(boxes,distribution,1,1);
     MultiFab pressure(boxes,distribution,1,1);
-    Faces flux;
+    Faces flux, mobility;
     for (MFIter mfi(tags,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const mask = tags.array(mfi);
         ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
@@ -208,10 +218,13 @@ void run_projection(bool moving)
     tags.FillBoundary(geometry.periodicity());
     for (int d = 0; d < 3; ++d) {
         flux[d].define(amrex::convert(boxes,IntVect::TheDimensionVector(d)),distribution,1,1);
+        mobility[d].define(flux[d].boxArray(),distribution,1,0);
         for (MFIter mfi(flux[d],TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const q = flux[d].array(mfi);
+            auto const m = mobility[d].array(mfi);
             ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
                 q(i,j,k) = predicted_face({i+2,j-3,k+4},d,problem);
+                m(i,j,k) = exact_mobility({i+2,j-3,k+4},d,problem);
             });
         }
     }
@@ -239,7 +252,13 @@ void run_projection(bool moving)
         },"invalid tags");
     }
 
-    auto const report = avwis::ibm::project(geometry,tags,flux,pressure,velocity,time_step,tolerance,2000);
+    avwis::ibm::detail::WallTable const walls({avwis::ibm::detail::wall_field(geometry,velocity,{})});
+    auto const solve = [&] {
+        if (!weighted) return avwis::ibm::project(geometry,tags,flux,pressure,velocity,time_step,tolerance,2000);
+        return avwis::ibm::detail::project_bodies(geometry,tags,flux,pressure,walls,time_step,
+                                                   tolerance,2000,nullptr,&mobility);
+    };
+    auto const report = solve();
     check(report.iterations > 0 && report.initial_divergence > 100*tolerance,
           "manufactured flux did not exercise the pressure solve");
     check_cells(pressure,flux,problem,report);
@@ -251,10 +270,22 @@ void run_projection(bool moving)
           std::abs(report.outlet_flux-expected_inlet) <= tolerance,
           "reported inlet and outlet totals fail the signed global mass balance");
 
-    auto const repeat = avwis::ibm::project(geometry,tags,flux,pressure,velocity,time_step,tolerance,2000);
+    auto const repeat = solve();
     check(repeat.iterations == 0 && pressure.norminf() == 0,
           "a second projection of the accepted flux did not return a zero pressure increment");
 
+    if (weighted) {
+        Faces empty;
+        check_failure([&] {
+            avwis::ibm::detail::project_bodies(geometry,tags,flux,pressure,walls,time_step,tolerance,2000,nullptr,&empty);
+        },"Invalid IBM projection mobility layout");
+        for (Real invalid : {Real(0),Real(1.01),std::numeric_limits<Real>::quiet_NaN()}) {
+            mobility[0].setVal(invalid);
+            check_failure([&] {
+                solve();
+            },"Invalid IBM projection mobility");
+        }
+    }
     if (!moving) {
         flux[0].setVal(std::numeric_limits<Real>::quiet_NaN());
         check_failure([&] {
@@ -262,6 +293,7 @@ void run_projection(bool moving)
         },"nonfinite input face flux");
     }
     Print() << "IBM projection " << (moving ? "moving" : "stationary")
+            << (weighted ? " variable mobility" : "")
             << " iterations " << report.iterations << " initial divergence " << report.initial_divergence
             << " final divergence " << report.divergence << " wall flux error " << report.wall_flux_error
             << " inlet " << report.inlet_flux << " outlet " << report.outlet_flux << '\n';
@@ -276,6 +308,8 @@ int main(int argc, char** argv)
     try {
         run_projection(false);
         run_projection(true);
+        run_projection(false,true);
+        run_projection(true,true);
     } catch (std::exception const& error) {
         amrex::Print() << error.what() << '\n';
         status = 1;

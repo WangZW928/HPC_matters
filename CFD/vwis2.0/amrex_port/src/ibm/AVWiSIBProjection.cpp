@@ -136,11 +136,35 @@ FaceValues face_values(Faces const& faces, amrex::MFIter const& mfi)
     return {faces[0].const_array(mfi),faces[1].const_array(mfi),faces[2].const_array(mfi)};
 }
 
+void validate_mobility(Faces const& flux, Faces const& mobility)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax> reduce;
+    amrex::ReduceData<int> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (int d = 0; d < 3; ++d) {
+        auto const& field = mobility[d];
+        if (!field.isDefined() || field.boxArray() != flux[d].boxArray() ||
+            field.DistributionMap() != flux[d].DistributionMap() || field.nComp() != 1) {
+            throw std::runtime_error("Invalid IBM projection mobility layout");
+        }
+        for (amrex::MFIter mfi(field,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const factor = field.const_array(mfi);
+            reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Tuple {
+                Real const m = factor(i,j,k);
+                return {!(m > 0 && m <= 1)};
+            });
+        }
+    }
+    int invalid = amrex::get<0>(data.value());
+    amrex::ParallelDescriptor::ReduceIntMax(invalid);
+    if (invalid) throw std::runtime_error("Invalid IBM projection mobility value");
+}
+
 // A zero conductance freezes a constrained face. The pressure correction
 // on the outlet sees a zero trace a half-cell away from the last center.
 void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
                    detail::WallTable const& walls, amrex::Periodicity const& period,
-                   Faces& base, Faces& conductance, amrex::iMultiFab const* cuts)
+                   Faces& base, Faces& conductance, amrex::iMultiFab const* cuts, Faces const* mobility)
 {
     for (int d = 0; d < 3; ++d) {
         auto const& input = flux[d];
@@ -155,25 +179,28 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
             auto const source = input.const_array(mfi);
             auto const face = q.array(mfi);
             auto const coefficient = weight.array(mfi);
+            auto const factor = mobility ? (*mobility)[d].const_array(mfi) : Values{};
             amrex::ParallelFor(mfi.tilebox(),[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept {
                 Index const right{i,j,k};
                 auto left = right;
                 --left[d];
                 bool const low = d != 2 && right[d] == grid.low[d];
                 bool const high = d != 2 && left[d] == grid.high[d];
+                Real const effective = grid.conductance[d]*(factor ? factor(i,j,k) : Real(1));
                 if (low || high) {
                     face(i,j,k) = d == 0 ? source(i,j,k) : 0;
-                    coefficient(i,j,k) = d == 0 && high ? 2*grid.conductance[d] : 0;
+                    coefficient(i,j,k) = d == 0 && high ? 2*effective : 0;
                 } else {
                     bool const solid = at(mask,left) == 3 || at(mask,right) == 3
                                     || detail::cut_face(blocked,right,d);
                     auto const& side = at(mask,left) == 3 ? left : right;
                     face(i,j,k) = solid ? grid.area[d]*wall.solid(side).at(i,j,k,d) : source(i,j,k);
-                    coefficient(i,j,k) = solid ? 0 : grid.conductance[d];
+                    coefficient(i,j,k) = solid ? 0 : effective;
                 }
             });
         }
         q.OverrideSync(period);
+        if (mobility) weight.OverrideSync(period);
     }
 }
 
@@ -332,7 +359,7 @@ ProjectionReport project(amrex::Geometry const& geometry, MultiFab const& tags,
 ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFab const& tags,
                                         Faces& flux, MultiFab& pressure, WallTable const& walls,
                                         double dt, double tolerance, int max_iterations,
-                                        amrex::iMultiFab const* cuts)
+                                        amrex::iMultiFab const* cuts, Faces const* mobility)
 {
     auto const grid = validate(geometry,tags,flux,pressure,walls,dt,tolerance,max_iterations);
     auto const& cells = tags.boxArray();
@@ -340,7 +367,8 @@ ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFa
     auto const period = geometry.periodicity();
 
     Faces base, conductance, corrected;
-    prepare_faces(tags,flux,grid,walls,period,base,conductance,cuts);
+    if (mobility) validate_mobility(flux,*mobility);
+    prepare_faces(tags,flux,grid,walls,period,base,conductance,cuts,mobility);
     MultiFab p(cells,distribution,1,1);
     MultiFab residual(cells,distribution,1,0);
     p.setVal(0);

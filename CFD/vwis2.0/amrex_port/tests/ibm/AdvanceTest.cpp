@@ -205,6 +205,43 @@ void check_advance()
 
     auto const body = make_body();
 
+    AdvanceOptions uniform;
+    uniform.mirror_remap = true;
+    std::vector<Body> const pair{{"a",&body},{"b",&blade}};
+    must_throw<std::invalid_argument>([&] { Advance bad_pair(geometry,cells,mapping,pair,uniform); },
+                                      "mirror_remap accepted multiple bodies");
+    Advance remap_spin(geometry,cells,mapping,blade,uniform);
+    check_fields(remap_spin,remap_spin.initialize(dt,{},{},rotor));
+    rotor.angle += dt*rotor.omega;
+    auto spin_before = snapshot(remap_spin.velocity());
+    remap_spin.trial(dt,{},{},rotor);
+    auto spin_trial = snapshot(remap_spin.trial_velocity());
+    remap_spin.reject_trial();
+    check_unchanged(spin_before,remap_spin.velocity());
+    auto const spin_result = remap_spin.advance(dt,{},{},rotor);
+    check_fields(remap_spin,spin_result);
+    check_unchanged(spin_trial,remap_spin.velocity());
+    Advance translate(geometry,cells,mapping,body,uniform);
+    Vec const constant{1,0,0};
+    constexpr double delta = 0.025;
+    auto start = translate.initialize(delta,{},constant);
+    check_fields(translate,start);
+    amrex::Long revealed = 0, covered = 0;
+    for (int n = 1; n <= 10; ++n) {
+        auto const report = translate.advance(delta,{n*delta,0,0},constant);
+        check_fields(translate,report);
+        revealed += report.newly_revealed;
+        covered += report.newly_covered;
+        check(translate.pressure().norminf() < 1.e-13,"comoving pressure impulse");
+        for (int i = 0; i < 3; ++i) {
+            check(std::abs(translate.velocity().min(i)-constant[i]) < 1.e-13 &&
+                  std::abs(translate.velocity().max(i)-constant[i]) < 1.e-13,
+                  "uniform translation drifted");
+        }
+    }
+    check(revealed > 0 && revealed == covered,"missing comoving mask exchange");
+    amrex::Print() << "comoving covered " << covered << " revealed " << revealed << '\n';
+
     Advance flow(geometry,cells,mapping,body,{});
     must_throw<std::logic_error>([&] { (void)flow.tags(); },"Premature IBM tags access succeeded");
     must_throw<std::logic_error>([&] { (void)flow.velocity(); },"Premature IBM velocity access succeeded");

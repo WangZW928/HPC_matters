@@ -126,6 +126,10 @@ Config read_config(std::string const& name)
     }
     config.advance.wallfunction = wallfunction != 0;
     read_scalar(global,"roughness_size",config.advance.roughness_size,false);
+    int remap = 0;
+    read_scalar(global,"mirror_remap",remap,false);
+    if (remap != 0 && remap != 1) throw std::invalid_argument("ibm.mirror_remap requires 0 or 1");
+    config.advance.mirror_remap = remap != 0;
     if (config.advance.stationary_increment && config.advance.persistent_increment) {
         throw std::runtime_error("IBM increment modes are mutually exclusive");
     }

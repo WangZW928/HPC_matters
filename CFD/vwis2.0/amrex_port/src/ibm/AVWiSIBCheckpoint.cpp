@@ -185,6 +185,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
         << options.stationary_increment << ' ' << options.persistent_increment;
     // Keep the no-slip v1 and v2 contract byte-for-byte compatible.
     if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
+    if (options.mirror_remap) out << " mirror-remap-v1";
     out << '\n' << std::quoted(signature) << '\n';
     return out.str();
 }

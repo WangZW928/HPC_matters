@@ -54,6 +54,10 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/wall_function_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)
     set_tests_properties(avwis_ibm_wall_function PROPERTIES TIMEOUT 600)
+    add_test(NAME avwis_ibm_remap
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/remap_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --full)
+    set_tests_properties(avwis_ibm_remap PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)

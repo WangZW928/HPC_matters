@@ -42,6 +42,9 @@ struct AdvanceOptions {
     // Apply the VWiS wall profile after no-slip initialization.
     bool wallfunction = false;
     double roughness_size = 0; // Physical length, with zero for a smooth wall.
+    // Experimental single-body scheme. Carry relative face flux through
+    // a contracting layer and project with the implicit mirror diagonal.
+    bool mirror_remap = false;
 };
 
 struct AdvanceReport {

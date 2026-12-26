@@ -61,6 +61,7 @@ struct Interpolation {
     Real arm_a, arm_b;
     int body;
     Vector normal;
+    Real distance;
 };
 
 struct WallLaw {
@@ -89,6 +90,7 @@ struct GeometryPlan {
     }
 
     MultiFab tags;
+    MultiFab distance;
     std::unique_ptr<amrex::iMultiFab> owner;
     std::unique_ptr<amrex::iMultiFab> cuts; // Three low-face bits, only for thin searches.
     std::vector<TilePlan> tiles;
@@ -384,6 +386,7 @@ struct detail::AdvanceImpl {
     Vector area;
     State accepted;
     State candidate;
+    FaceFlux mobility;
     MultiFab start;
     MultiFab predicted;
     std::unique_ptr<GeometryPlan> plan;
@@ -421,6 +424,12 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.wallfunction && options.viscosity <= 0) {
         throw std::invalid_argument("IBM wallfunction requires positive viscosity");
     }
+    if (options.mirror_remap &&
+        (bodies.size() != 1 || bodies.front().thin || options.wallfunction || options.viscosity <= 0 ||
+         options.stationary_increment || options.persistent_increment)) {
+        throw std::invalid_argument("IBM mirror_remap requires a single non-thin body and positive viscosity "
+                                    "without wallfunction or increment modes");
+    }
     if (bodies.empty() || bodies.size() > (std::numeric_limits<int>::max()-10)/3) {
         throw std::invalid_argument("Invalid IBM body count");
     }
@@ -456,6 +465,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     accepted.define(cells,mapping);
     candidate.define(cells,mapping);
+    if (options.mirror_remap) {
+        for (int d = 0; d < 3; ++d) mobility[d].define(candidate.flux[d].boxArray(),mapping,1,0);
+    }
     start.define(cells,mapping,3,image_radius);
     predicted.define(cells,mapping,3,image_radius);
 }
@@ -671,10 +683,10 @@ Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& b
                          arm[0]*normal[0]+arm[1]*normal[1]+arm[2]*normal[2] < 0;
     Vector const world_normal{reverse ? -normal[0] : normal[0],reverse ? -normal[1] : normal[1],
                               reverse ? -normal[2] : normal[2]};
-    if (!pose.rotating) return {cell,stencil,0,0,body.id,world_normal};
+    if (!pose.rotating) return {cell,stencil,0,0,body.id,world_normal,wall.distance};
     auto const hit = pose.world(wall.point);
     return {cell,stencil,
-            Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b]),body.id,world_normal};
+            Real(hit[pose.a]-pose.center[pose.a]),Real(hit[pose.b]-pose.center[pose.b]),body.id,world_normal,wall.distance};
 }
 
 std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
@@ -694,6 +706,10 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         next->cuts = std::make_unique<amrex::iMultiFab>(next->tags.boxArray(),
                                                        next->tags.DistributionMap(),1,1);
         next->cuts->setVal(0);
+    }
+    if (options.mirror_remap) {
+        next->distance.define(next->tags.boxArray(),next->tags.DistributionMap(),1,1);
+        next->distance.setVal(std::numeric_limits<Real>::max());
     }
     recovery.resize(next->tiles.size());
     // Aggregate counts, failure flag, added forcing cells, then three
@@ -786,6 +802,15 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             }
         }
         upload(forced,tile.forced);
+        if (options.mirror_remap && !forced.empty()) {
+            auto const distances = next->distance.array(mfi);
+            auto const* entries = tile.forced.data();
+            const Real minimum = std::numeric_limits<Real>::epsilon()*
+                                 std::min({spacing[0],spacing[1],spacing[2]});
+            amrex::ParallelFor(amrex::Long(forced.size()),[=] AMREX_GPU_DEVICE(amrex::Long n) noexcept {
+                distances(entries[n].cell) = amrex::max(minimum,entries[n].distance);
+            });
+        }
 
         if (!revealed.empty()) {
             totals[3] += amrex::Long(revealed.size());
@@ -829,6 +854,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         }
     }
     next->tags.FillBoundary(geometry.periodicity(),false);
+    if (options.mirror_remap) next->distance.FillBoundary(geometry.periodicity(),false);
     if (next->owner) next->owner->FillBoundary(geometry.periodicity(),false);
     if (next->cuts) next->cuts->FillBoundary(geometry.periodicity(),false);
     if (next->counts.thin_faces) require_outlet(geometry,*next);
@@ -940,6 +966,13 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
     const auto hi = geometry.Domain().bigEnd();
     const Real inlet = options.inlet_velocity;
     const bool advance_existing = bool(plan);
+    const bool remap = options.mirror_remap;
+    const auto previous_wall = remap && advance_existing
+        ? wall_field(geometry,accepted_motions.front().wall_velocity,accepted_motions.front().rotor)
+        : detail::WallField{};
+    const Real band = std::min({spacing[0],spacing[1],spacing[2]});
+    // A geometry-only weight makes the initial velocity independent of dt.
+    const Real diffusion_sq = advance_existing ? options.viscosity*dt : band*band;
     const bool increment_forced = options.stationary_increment || options.persistent_increment;
     // Restore the mirror trace over one streamwise cell transit time.
     // Increment-only transfer leaves an undamped offset after projection.
@@ -956,11 +989,17 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
             const auto before = start.const_array(mfi);
             const auto old_flux = accepted.flux[d].const_array(mfi);
             const auto flux = candidate.flux[d].array(mfi);
+            const auto predicted_u = predicted.const_array(mfi);
+            const auto distance = remap ? geometry_plan.distance.const_array(mfi)
+                                        : amrex::Array4<Real const>{};
+            const auto old_distance = remap && advance_existing ? plan->distance.const_array(mfi) : distance;
+            const auto factor = remap ? mobility[d].array(mfi) : amrex::Array4<Real>{};
             amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const IntVect right(i,j,k);
                 auto left = right;
                 --left[d];
                 Real integrated;
+                Real inverse = 1;
                 if (d == 0 && i == lo[0]) {
                     integrated = face_area*inlet;
                 } else if (d == 0 && i == hi[0] + 1) {
@@ -978,6 +1017,44 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                            || cut_face(cuts,right,d)) {
                     auto const& side = tags(left) == solid_cell ? left : right;
                     integrated = face_area*wall.solid(side).at(i,j,k,d);
+                } else if (remap) {
+                    const Real velocity = Real(0.5)*(predicted_u(left,d)+predicted_u(right,d));
+                    const Real gap = amrex::min(distance(left),distance(right));
+                    Real removed = 0;
+                    if (advance_existing && gap < band &&
+                        old_tags(left) != solid_cell && old_tags(right) != solid_cell) {
+                        // The smooth gap weight is a model, not a cut-face area.
+                        // Only the old relative flux is contracted. Newly
+                        // opened faces carry their previous rigid normal speed.
+                        const Real old_gap = amrex::min(old_distance(left),old_distance(right));
+                        const Real t0 = old_gap < band ? old_gap/band : Real(1);
+                        const Real t1 = gap/band;
+                        const Real a0 = t0*t0*(Real(3)-Real(2)*t0);
+                        const Real a1 = t1*t1*(Real(3)-Real(2)*t1);
+                        if (a1 < a0) {
+                            const Real relative = old_flux(right)-face_area*previous_wall.at(i,j,k,d);
+                            removed = (Real(1)-a1/a0)*relative;
+                        }
+                    }
+                    integrated = advance_existing
+                        ? old_flux(right)-removed
+                          +face_area*(velocity-Real(0.5)*(before(left,d)+before(right,d)))
+                        : face_area*velocity;
+                    if (gap < band) {
+                        // Both halves of the face dual volume contribute an
+                        // implicit rate nu*max(1/d-1/band,0)^2. Multiply the
+                        // diagonal and RHS by gap^2 before forming the ratio.
+                        const Real a = distance(left) < band
+                            ? (gap/distance(left))*(Real(1)-distance(left)/band) : 0;
+                        const Real b = distance(right) < band
+                            ? (gap/distance(right))*(Real(1)-distance(right)/band) : 0;
+                        const Real weight = a*a+b*b;
+                        const Real gap_sq = gap*gap;
+                        // Keep a positive pressure coupling at nearly coincident centers.
+                        inverse = amrex::max(Real(1.e-14),gap_sq/(gap_sq+Real(0.5)*diffusion_sq*weight));
+                        const Real trace = (a*a*u(left,d)+b*b*u(right,d))/weight;
+                        integrated = inverse*integrated+(Real(1)-inverse)*face_area*trace;
+                    }
                 } else if (advance_existing && !cut_face(old_cuts,right,d)
                            && old_tags(left) != solid_cell && old_tags(right) != solid_cell
                            && (increment_forced ||
@@ -998,6 +1075,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                     integrated = Real(0.5)*face_area*(u(left,d) + u(right,d));
                 }
                 flux(right) = integrated;
+                if (remap) factor(right) = inverse;
             });
         }
         candidate.flux[d].OverrideSync(geometry.periodicity());
@@ -1171,7 +1249,8 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     candidate.pressure.setVal(0);
     report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
                                        walls,dt,options.projection_tolerance,
-                                       options.projection_max_iterations,geometry_plan.cuts.get());
+                                       options.projection_max_iterations,geometry_plan.cuts.get(),
+                                       options.mirror_remap ? &mobility : nullptr);
     reconstruct(geometry_plan,walls);
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     fill_pressure_halos(geometry,candidate.pressure);

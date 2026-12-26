@@ -150,6 +150,7 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/thin_audit.py" \
 - `ibm.load_scheme=legacy_faces` 在普通流体和近壁流体之间的网格面上积分。默认值为 `triangles`。网格面积分不能与 `thin=1` 或显式指定的 `ibm.shear_scheme` 合用。输出的 `native_raw_moment_x` 等三列沿用原版力矩符号，转动方程仍用右手系力矩。此选项和[逐轴面积换算](#原版平移载荷的换算)分别控制积分与结构输入。重启时须保留原配置。
 
 - `ibm.shear_scheme=quadratic` 用壁速和两层流体速度拟合二次多项式。默认 `linear_fit` 保持原剪切力算法。此项只改变载荷计算。
+- `ibm.mirror_remap=1` 在近壁一格内隐式施加镜像速度，并在流体面趋于关闭时修正原有相对通量。该试验限单体、正黏度，与薄体、壁函数及以下两个增量模式互斥。[六周期对照](../../../_Docs/verification/镜像重映射与几何冲量.md)列出步长影响和平均载荷偏差。默认关闭。
 - `ibm.stationary_increment=1` 在固定几何上按镜像速度增量更新强制层面通量，并按流向单元通过时间松弛。默认关闭。此项会改变流场，不能用于运动算例。
 - `ibm.persistent_increment=1` 允许规定平移，只对前后两步均连通流体的面传递通量增量。新打开的面从当前预测速度插值。默认关闭，与 `ibm.stationary_increment` 互斥。此项用于定位运动载荷误差，[首次切换试验](../../../_Docs/verification/浸入边界载荷加密.md#运动强制层的面通量与压力采样)中细步长的升力差反而增大。
 
