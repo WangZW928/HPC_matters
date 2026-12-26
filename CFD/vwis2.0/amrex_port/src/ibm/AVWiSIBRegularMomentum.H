@@ -10,13 +10,16 @@ namespace avwis::ibm::detail {
 // Inputs and accepted history are immutable. The caller stages the trial
 // velocity and flux, including any updated wall samples. Only regular-cell
 // values change during the iteration. Both RHS fields are scratch.
+// The static-wall experiment optionally centers the transverse gradient
+// when both one-sided stencils touch nonregular cells. Off for native CN.
 void predict_regular_cn(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                         amrex::Array<amrex::MultiFab,3> const& old_flux,
                         amrex::MultiFab const& old_velocity, amrex::MultiFab const& old_pressure,
                         bool from_seed, AdvanceOptions const& options, amrex::Real dt,
                         amrex::MultiFab& old_rhs, amrex::MultiFab& trial_rhs,
                         amrex::Array<amrex::MultiFab,3>& trial_flux,
-                        amrex::MultiFab& trial_velocity, AdvanceReport& report);
+                        amrex::MultiFab& trial_velocity, AdvanceReport& report,
+                        bool centered_blocked = false);
 
 // The old inlet ghost belongs to the previous step. The trial inlet ghost is
 // reflected from the current accepted velocity once, before the nonlinear solve.

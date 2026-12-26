@@ -25,7 +25,7 @@ using FaceViews = amrex::GpuArray<Values,3>;
 // including the original I=-z priority when both sides are obstructed.
 AMREX_GPU_DEVICE AMREX_FORCE_INLINE
 Real momentum_flux(IntVect const& center, int d, int side, int n, Values const& u,
-                   Values const& tags, Values const& q, Real nu_h) noexcept
+                   Values const& tags, Values const& q, Real nu_h, bool centered_blocked) noexcept
 {
     auto left = center;
     auto right = center;
@@ -55,7 +55,11 @@ Real momentum_flux(IntVect const& center, int d, int side, int n, Values const& 
         Real const vp = Real(.5)*(u(lp,d)+u(rp,d));
         Real const vm = Real(.5)*(u(lm,d)+u(rm,d));
         Real const mean = Real(.5)*(u(left,d)+u(right,d));
-        if (plus && (!minus || n != 2)) gradient += mean-vm;
+        // With no unobstructed side the native index priority breaks
+        // reflection symmetry. The optional centered difference uses the
+        // same two face averages without selecting a preferred direction.
+        if (centered_blocked && plus && minus) gradient += Real(.5)*(vp-vm);
+        else if (plus && (!minus || n != 2)) gradient += mean-vm;
         else if (minus) gradient += vp-mean;
         else gradient += Real(.5)*(vp-vm);
     }
@@ -65,7 +69,7 @@ Real momentum_flux(IntVect const& center, int d, int side, int n, Values const& 
 // Integrated transport and symmetric viscous stress, then a single halo
 // exchange to average adjacent Cartesian balances onto contravariant faces.
 void cell_rhs(amrex::Geometry const& geometry, MultiFab const& tags,
-              MultiFab const& velocity, Faces const& flux, Real nu_h, MultiFab& rhs)
+              MultiFab const& velocity, Faces const& flux, Real nu_h, MultiFab& rhs, bool centered_blocked)
 {
     for (MFIter mfi(rhs); mfi.isValid(); ++mfi) {
         auto const u = velocity.const_array(mfi);
@@ -77,8 +81,8 @@ void cell_rhs(amrex::Geometry const& geometry, MultiFab const& tags,
             Real balance = 0;
             if (t(p) == regular_cell) {
                 for (int d = 0; d < 3; ++d) {
-                    balance += momentum_flux(p,d,1,n,u,t,q[d],nu_h)
-                             - momentum_flux(p,d,-1,n,u,t,q[d],nu_h);
+                    balance += momentum_flux(p,d,1,n,u,t,q[d],nu_h,centered_blocked)
+                             - momentum_flux(p,d,-1,n,u,t,q[d],nu_h,centered_blocked);
                 }
             }
             f(p,n) = balance;
@@ -174,7 +178,7 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
                         Faces const& old_flux, MultiFab const& old_velocity, MultiFab const& old_pressure,
                         bool from_seed, AdvanceOptions const& options, Real dt,
                         MultiFab& old_rhs, MultiFab& trial_rhs, Faces& flux,
-                        MultiFab& velocity, AdvanceReport& report)
+                        MultiFab& velocity, AdvanceReport& report, bool centered_blocked)
 {
     Real const h = geometry.CellSize(0);
     Real const nu_h = h*options.viscosity;
@@ -182,12 +186,12 @@ void predict_regular_cn(amrex::Geometry const& geometry, MultiFab const& tags,
     for (int d = 0; d < 3; ++d) {
         defect[d].define(flux[d].boxArray(),flux[d].DistributionMap(),1,0);
     }
-    cell_rhs(geometry,tags,old_velocity,old_flux,nu_h,old_rhs);
+    cell_rhs(geometry,tags,old_velocity,old_flux,nu_h,old_rhs,centered_blocked);
     for (int it = 1; ; ++it) {
         recover_regular(geometry,tags,flux,velocity,
                         options.regular_translation != RegularTranslation::Disabled);
         regular_cn_halos(geometry,velocity,old_velocity,options.inlet_velocity,false);
-        cell_rhs(geometry,tags,velocity,flux,nu_h,trial_rhs);
+        cell_rhs(geometry,tags,velocity,flux,nu_h,trial_rhs,centered_blocked);
         Real const norm = evaluate(geometry,tags,old_flux,old_pressure,old_rhs,trial_rhs,flux,dt,defect);
         if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite legacy_cn momentum residual");
         if (norm <= options.momentum_tolerance) {

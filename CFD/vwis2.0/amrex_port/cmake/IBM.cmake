@@ -84,6 +84,12 @@ if (BUILD_TESTING)
     add_executable(avwis_ibm_regular_seed EXCLUDE_FROM_ALL tests/ibm/RegularSeedStudy.cpp)
     target_link_libraries(avwis_ibm_regular_seed PRIVATE avwis_ibm)
     avwis_enable_cuda(avwis_ibm_regular_seed DEVICE_LINK tests/ibm/RegularSeedStudy.cpp)
+    add_executable(avwis_ibm_regular_flux_stage EXCLUDE_FROM_ALL tests/ibm/RegularFluxStage.cpp)
+    target_link_libraries(avwis_ibm_regular_flux_stage PRIVATE avwis_ibm)
+    avwis_enable_cuda(avwis_ibm_regular_flux_stage DEVICE_LINK tests/ibm/RegularFluxStage.cpp)
+    add_executable(avwis_ibm_regular_flux_balance EXCLUDE_FROM_ALL tests/ibm/RegularFluxBalance.cpp)
+    target_link_libraries(avwis_ibm_regular_flux_balance PRIVATE avwis_ibm)
+    avwis_enable_cuda(avwis_ibm_regular_flux_balance DEVICE_LINK tests/ibm/RegularFluxBalance.cpp)
     add_test(NAME avwis_ibm_regular_cn
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_momentum_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
