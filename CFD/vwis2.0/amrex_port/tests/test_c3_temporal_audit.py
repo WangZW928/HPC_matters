@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Guard audit acceptance against corrupt evidence and pressure-only nonconvergence."""
 import copy
+import math
 import unittest
+from c3_hydrostatic import check_mode
 from c3_temporal_audit import LOCK_SHA, compare, temporal_evidence, validate
 
 
@@ -28,6 +30,29 @@ def snapshot(level=0):
 
 
 class AuditContract(unittest.TestCase):
+    def test_two_step_hydrostatic_mode(self):
+        n, dt, viscosity = 8, 0.001, 0.05
+        theta = math.pi/n
+        angles = [(2*k+1)*theta for k in range(n)]
+        # Closed form for two steps, including the viscous decay of the
+        # residual cell velocity after the first face projection.
+        phi1 = theta/math.tan(theta)
+        residual = math.sin(theta)**2
+        ratio = 1+dt+residual*(1-4*viscosity*n**2*dt*residual)
+        old = [0.25*math.cos(x) for x in angles]
+        data = dict(old=old, Fz=[0.]*(n+1),
+                    Phi=[phi1*ratio*math.sin(x) for x in angles],
+                    P=[p+phi1*(1+ratio)*math.sin(x) for p, x in zip(old, angles)],
+                    Ucat=[0.]*(2*n)+[math.tau*dt*ratio*residual*math.cos(x) for x in angles])
+        check_mode(data, 1, n, dt, 2, viscosity)
+        for key in ('old', 'P', 'Phi', 'Ucat', 'Fz'):
+            broken = copy.deepcopy(data)
+            broken[key][-1] += 1e-6
+            with self.subTest(field=key), self.assertRaises(RuntimeError):
+                check_mode(broken, 1, n, dt, 2, viscosity)
+        with self.assertRaises(RuntimeError):
+            check_mode(data, 1, n, dt, 2, 0.)
+
     def test_velocity_cannot_mask_pressure_nonconvergence(self):
         runs = [snapshot(level) for level in range(3)]
         for v in runs:
