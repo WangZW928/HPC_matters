@@ -215,7 +215,8 @@ void AVWiSSolver::register_metric_metadata()
                                  "discrete multiplier time semantics; physical validation remains open"});
             m_metrics.push_back({"failure_contract", "level", m_mapping_operator.failure_contract,
                                  "failed advance is fatal; predictor/history rollback is not implemented"});
-            if (m_mapping_operator.pressure_contract == "incremental_pressure")
+            if (m_mapping_operator.pressure_contract == "incremental_pressure" ||
+                m_mapping_operator.failure_contract == "rollback")
                 m_metrics.back().meaning = "numerical failure discards candidates before publication; runtime/device/MPI publication faults remain fatal";
         }
     }

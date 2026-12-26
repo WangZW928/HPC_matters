@@ -67,8 +67,14 @@ void validate_mapping_operator_config(MappingOperatorConfig const& config,
                                       MetricData const& metric,
                                       std::uint64_t expected_metric_epoch)
 {
-    if (config.failure_contract != "fatal")
-        throw std::runtime_error("M2 failure_contract supports only fatal; entire-advance rollback is not implemented");
+    if (config.failure_contract != "fatal" && config.failure_contract != "rollback")
+        throw std::runtime_error("M2 failure_contract must be fatal or rollback");
+    if (config.failure_contract == "rollback" &&
+        (config.state_contract != "face_authoritative" ||
+         config.pressure_contract != "instantaneous_pressure" ||
+         config.mapping_type != "analytic_shear"))
+        throw std::runtime_error(
+            "M2 rollback requires face_authoritative, instantaneous_pressure and analytic_shear");
     if (config.state_contract == "face_authoritative") {
         if (config.pressure_contract != "instantaneous_pressure" &&
             config.pressure_contract != "incremental_pressure")

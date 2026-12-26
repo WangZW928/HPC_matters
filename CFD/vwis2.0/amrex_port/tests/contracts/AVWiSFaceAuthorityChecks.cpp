@@ -16,6 +16,15 @@ namespace {
 void check(bool ok, char const* message) {
     if (!ok) throw std::runtime_error(std::string("face authority audit: ")+message);
 }
+bool same_report(ProjectionDiagnostics const& a, ProjectionDiagnostics const& b)
+{
+    return a.max_divergence_before == b.max_divergence_before &&
+           a.max_divergence_after == b.max_divergence_after && a.rhs_mean == b.rhs_mean &&
+           a.final_residual == b.final_residual && a.full_relative_residual == b.full_relative_residual &&
+           a.outer_iterations == b.outer_iterations && a.inner_iterations == b.inner_iterations &&
+           a.singular == b.singular && a.momentum_iterations == b.momentum_iterations &&
+           a.momentum_residual == b.momentum_residual;
+}
 amrex::Real maximum(amrex::MultiFab const& f, int ghosts=0) {
     amrex::Real result=0;
     for (int c=0;c<f.nComp();++c) {
@@ -218,6 +227,7 @@ void AVWiSContractTestAccess::run_face_authority_contract(
             auto const& src=*fields[n].second;amrex::MultiFab delta(src.boxArray(),m_dm,src.nComp(),src.nGrow());
             amrex::MultiFab::Copy(delta,src,0,0,src.nComp(),src.nGrow());
             amrex::MultiFab::Subtract(delta,*saved[n],0,0,src.nComp(),src.nGrow());
+            check(delta.is_finite(0,src.nComp(),src.nGrow()),"nonfinite state difference");
             result.push_back({maximum(delta),maximum(delta,src.nGrow())});
         }return result;
     };
@@ -318,21 +328,71 @@ void AVWiSContractTestAccess::run_face_authority_contract(
         });
     }
     mark_valid_modified();fill_ghost_cells();emit_state("perturb_before");
-    m_solver.advance_one_step(dt,nu,force);emit_state("perturb_after");auto const perturb_changes=changes(probe);
-    for (std::size_t n=0;n<fields.size();++n) check(perturb_changes[n][1]==0,"old P affected actual advance state");
-    emit_state("failed_before");auto failed=save();auto const failed_metadata=metadata();std::string failure;
-    m_mapping_operator.deferred_max_iterations=1;
-    try {m_solver.advance_one_step(dt,nu);} catch (std::runtime_error const& e) {failure=e.what();}
-    m_mapping_operator=cfg;
-    check(failure.find("deferred pressure exhausted max_iterations=1")!=std::string::npos,"actual deferred failure witness");
-    emit_state("failed_after");auto const failed_changes=changes(failed);auto const failed_after_metadata=metadata();
+    bool const rollback = cfg.failure_contract == "rollback";
+    // The normal force probe above gives a clean trajectory for the retry.
+    // Retain the default fatal case as a witness of partial publication.
+    auto advance_probe = [&]() {
+        m_solver.advance_one_step(dt,nu,force);
+        emit_state("perturb_after");
+        auto diff = changes(probe);
+        for (auto const& change : diff)
+            check(change[1] == 0, "old P or retry affected actual advance state");
+        return diff;
+    };
+    std::vector<std::array<amrex::Real,2>> perturb_changes;
+    if (!rollback) perturb_changes = advance_probe();
+
+    emit_state("failed_before");
+    auto const failed = save();
+    auto const failed_metadata = metadata();
+    auto const report = m_solver.last_step_projection();
+    std::string failure;
+    m_mapping_operator.deferred_max_iterations = 1;
+    try {
+        if (rollback) m_solver.advance_one_step(dt,nu,force);
+        else m_solver.advance_one_step(dt,nu);
+    } catch (std::runtime_error const& e) {
+        failure = e.what();
+    }
+    m_mapping_operator = cfg;
+    check(failure.find("deferred pressure exhausted max_iterations=1") != std::string::npos,
+          "actual deferred failure witness");
+    emit_state("failed_after");
+    auto const failed_changes = changes(failed);
+    auto const failed_after_metadata = metadata();
     check(std::equal(failed_metadata.begin(),failed_metadata.begin()+3,failed_after_metadata.begin()) &&
-        failed_metadata[6]==failed_after_metadata[6],"failed counters/timing committed");
-    for (std::size_t n=0;n<fields.size();++n) {
-        auto const& name=fields[n].first;
-        if (name=="P" || name=="Ucat" || name=="Nvert") check(failed_changes[n][1]==0,"failed pressure/R/mask committed");
-        if (name.find("Ucont_")==0 && name.find("old")==std::string::npos)
+          failed_metadata[6] == failed_after_metadata[6] && same_report(report,m_solver.last_step_projection()),
+          "failed counters/timing/projection committed");
+    for (std::size_t n=0; n<fields.size(); ++n) {
+        auto const& name = fields[n].first;
+        if (rollback || name=="P" || name=="Ucat" || name=="Nvert")
+            check(failed_changes[n][1]==0,"failed state published");
+        else if (name.find("Ucont_")==0)
             check(failed_changes[n][0]>0,"failed predictor did not execute");
+    }
+    if (rollback) {
+        check(failed_metadata == failed_after_metadata, "failed epoch changed");
+        perturb_changes = advance_probe();
+        check(m_step == std::uint64_t(failed_metadata[1])+1 && m_time == failed_metadata[0]+dt &&
+              m_valid_epoch == m_halo_epoch && m_valid_epoch == std::uint64_t(failed_metadata[3])+1,
+              "retry did not commit once");
+        // Uniform acceleration exercises the zero-divergence projection
+        // shortcut. It must still publish F*, zero pressure and rotate history.
+        m_ucat.setVal(0);
+        for (auto& f : m_ucont) f.setVal(0);
+        m_p.setVal(3);
+        m_phi.setVal(3);
+        mark_valid_modified();
+        fill_ghost_cells();
+        auto const step = m_step;
+        m_solver.advance_one_step(dt,nu,force);
+        check(m_step == step+1 && m_solver.last_step_projection().outer_iterations == 0 &&
+              maximum(m_p,m_nghost) == 0 && maximum(m_phi,m_nghost) == 0 &&
+              maximum(m_ucat_old,m_nghost) == 0 && maximum(m_ucat) > 0,
+              "zero multiplier publication");
+        for (int d=0; d<3; ++d)
+            check(maximum(m_ucont_old[d],m_nghost)==0 && maximum(m_ucont[d])>0,
+                  "zero multiplier face history");
     }
     if (amrex::ParallelDescriptor::IOProcessor()) {
         auto nums=[&](auto const& values) {out<<'[';bool f=true;for (auto x:values) {if (!f) out<<',';f=false;out<<x;}out<<']';};
@@ -343,7 +403,13 @@ void AVWiSContractTestAccess::run_face_authority_contract(
         out<<",\"failed_metadata_before\":";nums(failed_metadata);out<<",\"failed_metadata_after\":";nums(failed_after_metadata);
         out<<",\"change_norm_order\":[\"valid_max_abs\",\"including_ghost_max_abs\"],\"perturb_changes\":";change_json(perturb_changes);
         out<<",\"failed_changes\":";change_json(failed_changes);out<<",\"failure_reason\":";quoted(out,failure);
-        out<<",\"failure_contract\":\"fatal; face predictor and histories may change; no entire-advance rollback\","
+        if (rollback) {
+            out<<",\"failure_contract\":\"rollback\",\"retry_commits_once\":true,"
+               <<"\"last_report_unchanged\":true,\"zero_multiplier_committed\":true,";
+        } else {
+            out<<",\"failure_contract\":\"fatal; face predictor and histories may change; no entire-advance rollback\",";
+        }
+        out
            <<"\"momentum_drift\":"<<drift<<",\"history_error\":"<<history_error<<",\"R_error\":"<<recovery
            <<",\"predictor_correction_error\":"<<identity_error<<",\"max_cfl\":"<<max_cfl<<",\"max_diffusion\":"<<max_diffusion
            <<",\"force_probe_body_force\":[0.013,-0.007,0.005],\"initial_projection\":{\"before\":"<<initial_projection.max_divergence_before

@@ -144,14 +144,22 @@ def inspect(v):
         require(observed == v['failed_changes'][name][0], f'failed canonical change {name}')
     for name in ('P', 'Ucat', 'Nvert'):
         require(v['failed_changes'][name] == [0, 0], f'failed pressure/R/mask committed {name}')
-    for d in range(3):
-        require(v['failed_changes'][f'Ucont_{d}'][0] > 0, 'real failed face predictor witness')
+    rollback = v['failure_contract'] == 'rollback'
+    if rollback:
+        require(before == after and v['last_report_unchanged'] and v['retry_commits_once']
+                and v['zero_multiplier_committed'], 'rollback metadata, retry or zero solve')
+        require(all(pair == [0, 0] for pair in v['failed_changes'].values()),
+                'rollback changed accepted fields or halos')
+    else:
+        require(v['failure_contract'].startswith('fatal;'), 'unknown failure contract')
+        for d in range(3):
+            require(v['failed_changes'][f'Ucont_{d}'][0] > 0, 'real failed face predictor witness')
     return {'invariants': 'PASS', 'independent_full_field_identities': identities,
             'identity_gate': 'PASS' if all(x['gate'] == 'PASS' for x in identities.values()) else 'BLOCKED',
             'old_P_independence_all_state_exact': 'PASS', 'instantaneous_P_equals_Phi_exact': 'PASS',
             'volume_momentum_max_drift': float(np.max(np.abs(final_momentum-initial_momentum))),
             'failed_pressure_R_counter_commit_gate': 'PASS',
-            'entire_advance_rollback': {'gate': 'BLOCKED', 'contract': v['failure_contract'],
+            'entire_advance_rollback': {'gate': 'PASS' if rollback else 'BLOCKED', 'contract': v['failure_contract'],
                 'changes': v['failed_changes'], 'metadata_before': before, 'metadata_after': after},
             'physical_pressure_convergence': 'NOT_ESTABLISHED'}
 
@@ -205,6 +213,8 @@ def main():
     parser.add_argument('--final-time', type=float, default=.002)
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--require-decision', '--strict', action='store_true')
+    parser.add_argument('--rollback', action='store_true',
+                        help='Audit staged instantaneous pressure with a fatal-mode control')
     parser.add_argument('--replay-initial-faces', action='store_true',
                         help='Also compare advances from shared projected CPU fluxes')
     args = parser.parse_args()
@@ -218,11 +228,13 @@ def main():
                 'runs': {}, 'backends': {}, 'rejections': {}, 'physical_pressure_convergence': 'NOT_ESTABLISHED'}
     exe = args.cpu or args.exe
     backend = 'CPU' if args.cpu else args.backend
+    extra = ['avwis.failure_contract=rollback'] if args.rollback else []
     try:
         states = []
         for count in (args.steps, 2*args.steps, 4*args.steps):
             name = f'{backend.lower()}-{count}'
-            v = launch(exe, args.input, work, name, count, args.final_time/count, timeout=args.timeout)
+            v = launch(exe, args.input, work, name, count, args.final_time/count,
+                       extra=extra, timeout=args.timeout)
             require(v['backend'] == backend, 'actual backend')
             evidence['runs'][name] = inspect(v);states.append(v)
         require(all(states[0]['fields']['initial_'+k] == s['fields']['initial_'+k]
@@ -238,7 +250,7 @@ def main():
                 evidence['backends'][name] = {'status': 'NOT_TESTED', 'full_field_gate': 'BLOCKED'}
                 continue
             peer = launch(peer_exe, args.input, work, name, 4*args.steps, args.final_time/(4*args.steps),
-                          ranks, grid, mpi_exec=args.mpi_exec, timeout=args.timeout)
+                          ranks, grid, extra=extra, mpi_exec=args.mpi_exec, timeout=args.timeout)
             require(peer['backend'] == peer_backend, 'peer actual backend')
             evidence['runs'][name] = inspect(peer)
             base = states[2]
@@ -257,7 +269,7 @@ def main():
                                            for x in base['fields'][f'initial_Ucont_{d}']))
                 replay = launch(peer_exe, args.input, work, name+'-replay', 4*args.steps,
                                 args.final_time/(4*args.steps), ranks, grid,
-                                extra=[f'avwis.replay_initial_faces={fixture}'],
+                                extra=[*extra, f'avwis.replay_initial_faces={fixture}'],
                                 mpi_exec=args.mpi_exec, timeout=args.timeout)
                 require(replay['ranks'] == ranks and replay['backend'] == peer_backend
                         and replay['replayed_faces'], 'incorrect replay provenance')
@@ -278,12 +290,31 @@ def main():
             ('unknown-pressure', ['avwis.state_contract=experimental_dual_state', 'avwis.pressure_contract=unknown'], 'requires pressure_contract=accumulated_correction'),
             ('nonperiodic', ['avwis.is_periodic=1 1 0'], 'mapped non-periodic directions require an explicit boundary configuration'),
             ('selector-conflict', ['avwis.consistent_reference=1'], 'reference selectors are mutually exclusive'),
-            ('rollback-claim', ['avwis.failure_contract=rollback'], 'failure_contract supports only fatal; entire-advance rollback is not implemented'),
+            ('bad-failure', ['avwis.failure_contract=unknown'], 'failure_contract must be fatal or rollback'),
+            ('rollback-dual', ['avwis.failure_contract=rollback', 'avwis.state_contract=experimental_dual_state',
+                               'avwis.pressure_contract=accumulated_correction'], 'rollback requires face_authoritative'),
+            ('rollback-incremental', ['avwis.failure_contract=rollback', 'avwis.pressure_contract=incremental_pressure'],
+             'rollback requires face_authoritative'),
             ('unsupported-mode', ['avwis.mode=contract_c3_shear'],
              'M2 face_authoritative supports solve or contract_c3_temporal, '
              'case_mapped_pressure_wave, or case_nonlinear_taylor_green'),
             ('checkpoint', ['avwis.mode=solve', 'avwis.run_steps=0', 'avwis.checkpoint_file='+str(work/'unsupported-checkpoint')], 'analytic_shear checkpoint/restart provenance is not implemented'),
         ]
+        if args.rollback:
+            # Repeat without staging. Only failed-step snapshots have different
+            # semantics. All accepted fields must match the existing solver.
+            control = launch(exe, args.input, work, 'fatal-control', 4*args.steps,
+                             args.final_time/(4*args.steps), extra=['avwis.failure_contract=fatal'],
+                             timeout=args.timeout)
+            report = inspect(control)
+            require(report['entire_advance_rollback']['gate'] == 'BLOCKED'
+                    and report['identity_gate'] == 'PASS', 'fatal control')
+            accepted = {k for k in control['fields'] if not k.startswith('failed_')}
+            require(set(control['fields']) == set(states[2]['fields']) and
+                    all(control['fields'][k] == states[2]['fields'][k] for k in accepted),
+                    'staging changed the accepted trajectory')
+            evidence['fatal_control'] = dict(accepted_fields_exact=len(accepted),
+                                             failure=report['entire_advance_rollback'])
         for name, extra, reason in cases:
             evidence['rejections'][name] = launch(exe, args.input, work, name, args.steps, args.final_time/args.steps,
                                                   extra=extra, reject=reason, timeout=args.timeout)
@@ -292,8 +323,13 @@ def main():
             evidence['velocity_time_gate'], evidence['multiplier_time_gate']]+[
             v['full_field_gate'] for v in evidence['backends'].values()]
         evidence['decision_gate'] = 'PASS' if all(x == 'PASS' for x in numerical) else 'BLOCKED'
-        evidence['entire_advance_rollback_gate'] = 'BLOCKED'
-        evidence['decision_scope'] = 'face-state, multiplier time behavior and full backend fields; fatal failure allows predictor/history mutation'
+        expected = 'PASS' if args.rollback else 'BLOCKED'
+        require(all(run['entire_advance_rollback']['gate'] == expected for run in evidence['runs'].values()),
+                'wrong failure contract')
+        evidence['entire_advance_rollback_gate'] = expected
+        evidence['decision_scope'] = 'face-state, multiplier time behavior and full backend fields'
+        evidence['decision_scope'] += ('; rollback on numerical failure before publication' if args.rollback
+                                       else '; fatal failure allows predictor/history mutation')
     except Exception as error:
         evidence['error'] = str(error)
         (work/'evidence.json').write_text(json.dumps(evidence, indent=2, allow_nan=False)+'\n')
@@ -301,7 +337,7 @@ def main():
     (work/'evidence.json').write_text(json.dumps(evidence, indent=2, allow_nan=False)+'\n')
     print(f"Diagnostics complete: {work}; velocity time {evidence['velocity_time_gate']}; "
           f"DG multiplier time {evidence['multiplier_time_gate']}; decision {evidence['decision_gate']}; "
-          "physical pressure convergence NOT_ESTABLISHED; entire-advance rollback BLOCKED")
+          f"physical pressure convergence NOT_ESTABLISHED; entire-advance rollback {expected}")
     if args.require_decision:
         require(evidence['decision_gate'] == 'PASS', 'face authority decision BLOCKED; complete evidence preserved')
 

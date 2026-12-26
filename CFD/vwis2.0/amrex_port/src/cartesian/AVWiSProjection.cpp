@@ -544,7 +544,7 @@ ProjectionDiagnostics AVWiSSolver::project_mapped(amrex::Real dt, amrex::Real al
 }
 
 ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
-    amrex::Real dt, amrex::Real alpha, DeferredProjectionAccuracy accuracy)
+    amrex::Real dt, amrex::Real alpha, DeferredProjectionAccuracy accuracy, bool staged_advance)
 {
     if (m_mapping_operator.pressure_contract == "incremental_pressure") {
         throw std::runtime_error(
@@ -561,8 +561,23 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
         throw std::runtime_error("AVWiS deferred projection requires solver-owned workspace");
     }
     auto& workspace = *m_deferred_workspace;
-    fill_ghost_cells();
-    amrex::Array<amrex::MultiFab const*, 3> face_fluxes{&m_ucont[0], &m_ucont[1], &m_ucont[2]};
+    if (!staged_advance) fill_ghost_cells();
+    auto& predictor = staged_advance ? workspace.face_candidate : m_ucont;
+    amrex::Array<amrex::MultiFab const*, 3> face_fluxes{&predictor[0], &predictor[1], &predictor[2]};
+    // The periodic deferred solver has its own BC storage. The diagonal
+    // solver's idle one-ghost scalar can hold Phi until the advance commits.
+    auto& multiplier = staged_advance ? m_projection_bc : m_phi;
+    auto publish_staged = [&]() {
+        // No recoverable numerical checks after the first history write.
+        rotate_velocity_history();
+        for (int d = 0; d < AMREX_SPACEDIM; ++d)
+            amrex::MultiFab::Copy(m_ucont[d], predictor[d], 0, 0, 1, 0);
+        amrex::MultiFab::Copy(m_ucat, workspace.reconstructed_cell, 0, 0, 3, 0);
+        amrex::MultiFab::Copy(m_phi, multiplier, 0, 0, 1, 0);
+        amrex::MultiFab::Copy(m_p, multiplier, 0, 0, 1, 0);
+        mark_valid_modified();
+        fill_ghost_cells();
+    };
     compute_metric_divergence(
         face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, m_projection_rhs);
     ProjectionDiagnostics report;
@@ -604,6 +619,12 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
                 face_fluxes, m_metric_data, m_metric_epoch, m_mapping_operator, reconstructed);
             if (!reconstructed.is_finite(0, 3, 0))
                 throw std::runtime_error("M2 face-authoritative zero-multiplier reconstruction is nonfinite");
+            if (staged_advance) {
+                multiplier.setVal(0.0);
+                publish_staged();
+                report.max_divergence_after = report.max_divergence_before;
+                return report;
+            }
             amrex::MultiFab::Copy(m_ucat, reconstructed, 0, 0, 3, 0);
             m_p.setVal(0.0);
             mark_valid_modified();
@@ -622,7 +643,7 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
         amrex::MultiFab::Multiply(m_projection_rhs, m_metric_data.cell_volume_cc(), 0, 0, 1, 0);
     }
     m_projection_rhs.mult(-alpha / dt, 0, 1, 0);
-    auto const result = solve_deferred_metric_poisson(m_phi, m_projection_rhs, m_metric_data,
+    auto const result = solve_deferred_metric_poisson(multiplier, m_projection_rhs, m_metric_data,
         m_metric_epoch, m_mapping_operator, m_geom, workspace, nullptr, accuracy);
     report.outer_iterations = result.iterations;
     report.inner_iterations = result.inner_iterations;
@@ -633,10 +654,11 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
         // the reconstructed velocity and the instantaneous multiplier P=Phi.
         amrex::Array<amrex::MultiFab const*, 3> candidates{};
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            compute_metric_face_gradient_flux(m_phi, d, m_metric_data, m_metric_epoch,
+            compute_metric_face_gradient_flux(multiplier, d, m_metric_data, m_metric_epoch,
                 m_mapping_operator, m_phi_operator_flux[d]);
             auto& candidate = workspace.face_candidate[d];
-            amrex::MultiFab::Copy(candidate, m_ucont[d], 0, 0, 1, 0);
+            if (!staged_advance)
+                amrex::MultiFab::Copy(candidate, m_ucont[d], 0, 0, 1, 0);
             amrex::MultiFab::Saxpy(candidate, -dt / alpha, m_phi_operator_flux[d], 0, 0, 1, 0);
             candidate.OverrideSync(m_geom.periodicity());
             candidate.FillBoundary(m_geom.periodicity());
@@ -645,7 +667,7 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
         auto& reconstructed = workspace.reconstructed_cell;
         sync_metric_ucat_from_ucont(candidates, m_metric_data, m_metric_epoch,
             m_mapping_operator, reconstructed);
-        if (!reconstructed.is_finite(0, 3, 0) || !m_phi.is_finite(0, 1, 0))
+        if (!reconstructed.is_finite(0, 3, 0) || !multiplier.is_finite(0, 1, 0))
             throw std::runtime_error("M2 face-authoritative projection candidate is nonfinite");
         compute_metric_divergence(candidates, m_metric_data, m_metric_epoch,
             m_mapping_operator, m_projection_rhs);
@@ -653,14 +675,17 @@ ProjectionDiagnostics AVWiSSolver::project_mapped_with_accuracy(
         amrex::ParallelDescriptor::ReduceRealMax(report.max_divergence_after);
         if (!std::isfinite(report.max_divergence_after))
             throw std::runtime_error("M2 face-authoritative projection candidate divergence is nonfinite");
-        // Runtime/MPI/device faults during copies are fatal. There is no
-        // whole-advance rollback: predictor faces/history already changed.
-        for (int d = 0; d < AMREX_SPACEDIM; ++d)
-            amrex::MultiFab::Copy(m_ucont[d], *candidates[d], 0, 0, 1, 0);
-        amrex::MultiFab::Copy(m_ucat, reconstructed, 0, 0, 3, 0);
-        amrex::MultiFab::Copy(m_p, m_phi, 0, 0, 1, 0);
-        mark_valid_modified();
-        fill_ghost_cells();
+        // Runtime/MPI/device faults during publication remain fatal.
+        if (staged_advance) {
+            publish_staged();
+        } else {
+            for (int d = 0; d < AMREX_SPACEDIM; ++d)
+                amrex::MultiFab::Copy(m_ucont[d], *candidates[d], 0, 0, 1, 0);
+            amrex::MultiFab::Copy(m_ucat, reconstructed, 0, 0, 3, 0);
+            amrex::MultiFab::Copy(m_p, m_phi, 0, 0, 1, 0);
+            mark_valid_modified();
+            fill_ghost_cells();
+        }
         amrex::Print() << "M2 face-authoritative projection: pressure=instantaneous_pressure iterations="
             << report.outer_iterations << " full_relative_residual=" << report.full_relative_residual
             << " max_div_after=" << report.max_divergence_after << "\n";

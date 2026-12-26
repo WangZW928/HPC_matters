@@ -144,7 +144,8 @@ public:
      * valid values are read, so no forcing ghosts are required. The caller owns
      * the field and updates it before each step; it is not checkpointed.
      * The incremental-pressure path validates candidates before publication;
-     * other paths retain fatal failure semantics without predictor rollback.
+     * instantaneous pressure with failure_contract=rollback also stages the
+     * whole step until numerical checks pass. Publication faults remain fatal.
      */
     void advance_one_step(
         amrex::Real dt, amrex::Real viscosity = 0.1,
@@ -211,7 +212,8 @@ public:
 
 private:
     ProjectionDiagnostics project_mapped_with_accuracy(
-        amrex::Real dt, amrex::Real time_coefficient, DeferredProjectionAccuracy accuracy);
+        amrex::Real dt, amrex::Real time_coefficient, DeferredProjectionAccuracy accuracy,
+        bool staged_advance = false);
     // Only the incremental-pressure opt-in allocates these candidates.
     // Phi is pressure-scaled (alpha=1), P is the committed cumulative multiplier.
     enum class PressureIncrementPhase { Ready, Predictor, CorrectionReady };

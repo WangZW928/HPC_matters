@@ -179,11 +179,17 @@ void AVWiSSolver::advance_one_step(
         advance_incremental_pressure(dt, viscosity, force, spatial_body_force);
         return;
     }
+    bool const staged = m_mapping_operator.failure_contract == "rollback";
+    if (staged) {
+        require_ghosts_fresh("M2 staged advance");
+        if (!std::isfinite(m_time + dt))
+            throw std::runtime_error("M2 staged step time is nonfinite");
+    }
     const amrex::Real start = amrex::second();
     compute_advection_rhs(m_advection_rhs);
     compute_viscous_rhs(m_viscous_rhs, viscosity);
 
-    rotate_velocity_history();
+    if (!staged) rotate_velocity_history();
 
     bool const face_authority = m_mapping_operator.state_contract == "face_authoritative";
     if (face_authority) {
@@ -203,12 +209,29 @@ void AVWiSSolver::advance_one_step(
         if (spatial_body_force)
             amrex::MultiFab::Add(rate, *spatial_body_force, 0, 0, 3, 0);
         rate.FillBoundary(m_geom.periodicity());
+        // During a staged advance, borrow the gradient buffers until the
+        // predictor has been formed. Keep accepted faces intact for history.
+        auto& candidate = m_deferred_workspace->face_candidate;
+        auto& rate_storage = staged ? m_phi_operator_flux : candidate;
         amrex::Array<amrex::MultiFab*, 3> rate_faces{
-            &m_deferred_workspace->face_candidate[0],
-            &m_deferred_workspace->face_candidate[1],
-            &m_deferred_workspace->face_candidate[2]};
+            &rate_storage[0], &rate_storage[1], &rate_storage[2]};
         sync_metric_ucont_from_ucat(rate, rate_faces, m_metric_data, m_metric_epoch,
                                    m_mapping_operator, m_geom.periodicity());
+        if (staged) {
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                auto& face = candidate[d];
+                amrex::MultiFab::Copy(face, m_ucont[d], 0, 0, 1, 0);
+                amrex::MultiFab::Saxpy(face, dt, *rate_faces[d], 0, 0, 1, 0);
+                face.OverrideSync(m_geom.periodicity());
+                face.FillBoundary(m_geom.periodicity());
+                if (!face.is_finite(0, 1, 0))
+                    throw std::runtime_error("M2 staged face predictor is nonfinite");
+            }
+            auto const projection = project_mapped_with_accuracy(
+                dt, stability.projection_time_coefficient, DeferredProjectionAccuracy::Standard, true);
+            record_completed_step(dt, start, projection);
+            return;
+        }
         for (int d = 0; d < AMREX_SPACEDIM; ++d)
             amrex::MultiFab::Saxpy(m_ucont[d], dt, *rate_faces[d], 0, 0, 1, 0);
         amrex::Gpu::streamSynchronize();
