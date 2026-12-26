@@ -95,6 +95,8 @@ void check_fields(Advance const& flow, AdvanceReport const& report)
     auto const& faces = flow.flux();
     auto const& velocity = flow.velocity();
     auto const& wall = flow.wall_velocity();
+    auto const& rotor = flow.rotor();
+    Real const omega = rotor.omega, yc = rotor.center[1], zc = rotor.center[2];
     const amrex::GpuArray<Real,3> boundary{Real(wall[0]),Real(wall[1]),Real(wall[2])};
     amrex::ReduceOps<amrex::ReduceOpMax,amrex::ReduceOpMax,amrex::ReduceOpMax> reduce;
     amrex::ReduceData<Real,Real,Real> data(reduce);
@@ -112,15 +114,17 @@ void check_fields(Advance const& flow, AdvanceReport const& report)
                 --lo[d];
                 ++hi[d];
                 const Real low_flux = q[d](p), high_flux = q[d](hi);
-                Real expected = boundary[d];
+                Real const local_wall = boundary[d] + (d == 1 ? -omega*((k+0.5)*h-zc)
+                    : (d == 2 ? omega*((j+0.5)*h-1.5-yc) : 0));
+                Real expected = local_wall;
                 if (tag(p) != solid_cell) {
                     expected = 0.5*(low_flux + high_flux)/area;
                     divergence += (high_flux - low_flux)/(h*area);
                     if (tag(lo) == solid_cell) {
-                        wall_error = amrex::max(wall_error,std::abs(low_flux - area*boundary[d]));
+                        wall_error = amrex::max(wall_error,std::abs(low_flux - area*local_wall));
                     }
                     if (tag(hi) == solid_cell) {
-                        wall_error = amrex::max(wall_error,std::abs(high_flux - area*boundary[d]));
+                        wall_error = amrex::max(wall_error,std::abs(high_flux - area*local_wall));
                     }
                 }
                 reconstruction = amrex::max(reconstruction,std::abs(u(p,d) - expected));
@@ -169,6 +173,35 @@ void check_advance()
                                       "A cap on the lower periodic boundary was accepted");
     must_throw<std::invalid_argument>([&] { touching.initialize(dt,{0,0,-0.5}); },
                                       "A cap on the upper periodic boundary was accepted");
+
+    auto const blade = make_body(0.76,1.24);
+    Advance spin(geometry,cells,mapping,blade,{});
+    Rotor rotor{true,{0,0.05,0.95},0.3,0.4};
+    must_throw<std::invalid_argument>([&] { spin.initialize(dt,{},{},Rotor{true,{0,0,0},0,1}); },
+                                      "Rotor crossing the periodic boundary was accepted");
+    auto const first = spin.initialize(dt,{},{},rotor);
+    check(first.solid > 0,"Missing rotor");
+    check_fields(spin,first);
+    auto old_tags = snapshot(spin.tags());
+    auto old_velocity = snapshot(spin.velocity());
+    auto bad = rotor;
+    bad.angle += 1;
+    must_throw<std::invalid_argument>([&] { spin.advance(dt,{},{},bad); },
+                                      "Excessive rotor tip travel was accepted");
+    bad = rotor;
+    bad.center[1] += 0.01;
+    must_throw<std::invalid_argument>([&] { spin.advance(dt,{},{},bad); },
+                                      "Changing shaft was accepted");
+    check(spin.rotor().angle == rotor.angle && spin.rotor().center == rotor.center,
+          "Rejected rotor step changed accepted pose");
+    check_unchanged(old_tags,spin.tags());
+    check_unchanged(old_velocity,spin.velocity());
+    rotor.angle += dt*rotor.omega;
+    auto const retry_spin = spin.advance(dt,{},{},rotor);
+    check_fields(spin,retry_spin);
+    rotor.omega = -0.1;
+    auto const changed_speed = spin.advance(dt,{},{},rotor);
+    check_fields(spin,changed_speed);
 
     auto const body = make_body();
 

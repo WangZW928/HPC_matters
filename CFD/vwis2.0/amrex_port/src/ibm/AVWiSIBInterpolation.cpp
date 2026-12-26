@@ -94,6 +94,7 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
     // Prefer a nearby sample on the outward side of the forced center.
     // Project its separation onto the same ray used for the plane search.
     double nearest_fluid = std::numeric_limits<double>::infinity();
+    double best_outward = 0;
     for (int dk = -image_radius; dk <= image_radius; ++dk) {
         for (int dj = -image_radius; dj <= image_radius; ++dj) {
             for (int di = -image_radius; di <= image_radius; ++di) {
@@ -106,8 +107,12 @@ ImageStencil make_image_stencil(amrex::IntVect const& cell, Vec const& spacing,
                 const double outward = separation[0]*direction[0]
                                      + separation[1]*direction[1]
                                      + separation[2]*direction[2];
-                if (outward > 0 && distance < nearest_fluid) {
+                // On an equal-distance shell prefer the donor closest to the
+                // outward ray. Loop order alone biases mirrored moving bodies.
+                if (outward > 0 && (distance < nearest_fluid ||
+                                    (distance == nearest_fluid && outward > best_outward))) {
                     nearest_fluid = distance;
+                    best_outward = outward;
                     result = {{donor,donor,donor},{1,0,0},
                               static_cast<amrex::Real>(sb/(sb + outward)),
                               ImageMethod::nearest_fluid};

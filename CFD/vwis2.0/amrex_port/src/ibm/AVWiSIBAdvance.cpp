@@ -1,6 +1,7 @@
 #include "AVWiSIBAdvance.H"
 
 #include "AVWiSIBInterpolation.H"
+#include "AVWiSIBWall.H"
 
 #include <AMReX_Arena.H>
 #include <AMReX_BaseFab.H>
@@ -24,6 +25,7 @@ static_assert(AMREX_SPACEDIM == 3, "IBM advance requires three dimensions");
 using amrex::IntVect;
 using amrex::MultiFab;
 using amrex::Real;
+using detail::WallField;
 using FaceFlux = amrex::Array<MultiFab,3>;
 using Vector = amrex::GpuArray<Real,3>;
 using FaceViews = amrex::GpuArray<amrex::Array4<Real const>,3>;
@@ -33,6 +35,7 @@ constexpr int unavailable_cell = -1;
 struct Interpolation {
     IntVect cell;
     ImageStencil stencil;
+    Real arm_y, arm_z;
 };
 
 struct TilePlan {
@@ -67,11 +70,6 @@ struct State {
     FaceFlux flux;
 };
 
-Vector device_vector(Vec const& values)
-{
-    return {static_cast<Real>(values[0]),static_cast<Real>(values[1]),static_cast<Real>(values[2])};
-}
-
 FaceViews face_views(FaceFlux const& flux, amrex::MFIter const& mfi)
 {
     return {flux[0].const_array(mfi),flux[1].const_array(mfi),flux[2].const_array(mfi)};
@@ -98,7 +96,7 @@ bool next_to_solid(IntVect const& p, amrex::Array4<int const> const& solid)
 }
 
 void apply_interpolation(MultiFab& destination, MultiFab const& source,
-                         amrex::MFIter const& mfi, Recovery const& stencils, Vector wall)
+                         amrex::MFIter const& mfi, Recovery const& stencils, WallField wall)
 {
     if (stencils.empty()) {
         return;
@@ -109,7 +107,7 @@ void apply_interpolation(MultiFab& destination, MultiFab const& source,
     amrex::ParallelFor(amrex::Long(stencils.size()),[=] AMREX_GPU_DEVICE(amrex::Long s) noexcept {
         auto const& entry = entries[s];
         for (int n = 0; n < 3; ++n) {
-            output(entry.cell,n) = entry.stencil.velocity(input,n,wall[n]);
+            output(entry.cell,n) = entry.stencil.velocity(input,n,wall.trace(n,entry.arm_y,entry.arm_z));
         }
     });
 }
@@ -190,21 +188,21 @@ struct detail::AdvanceImpl {
          amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
          AdvanceOptions const& options);
 
-    Vec reference_point(IntVect const& cell, Vec const& displacement) const;
-    bool active_box(amrex::Box const& box, Vec const& displacement) const;
-    void classify_tile(TilePlan& tile, amrex::Box const& valid, Vec const& displacement) const;
-    ImageStencil image(IntVect const& cell, Vec const& displacement,
+    Vec reference_point(IntVect const& cell, Pose const& pose) const;
+    bool active_box(amrex::Box const& box, Pose const& pose) const;
+    void classify_tile(TilePlan& tile, amrex::Box const& valid, Pose const& pose) const;
+    Interpolation image(IntVect const& cell, Pose const& pose,
                        amrex::Array4<int const> const& donors) const;
-    std::unique_ptr<GeometryPlan> make_geometry(Vec const& displacement,
+    std::unique_ptr<GeometryPlan> make_geometry(Pose const& pose,
                                                std::vector<Recovery>& recovery,
                                                amrex::Long& recovery_fallbacks) const;
     void prepare_velocity(GeometryPlan const& geometry_plan, std::vector<Recovery> const& recovery,
-                          Vector wall);
-    void predict_momentum(GeometryPlan const& geometry_plan, Vector wall, Real dt);
-    void provisional_flux(GeometryPlan const& geometry_plan, Vector wall, Real dt);
-    void reconstruct(GeometryPlan const& geometry_plan, Vector wall);
+                          WallField wall);
+    void predict_momentum(GeometryPlan const& geometry_plan, WallField wall, Real dt);
+    void provisional_flux(GeometryPlan const& geometry_plan, WallField wall, Real dt);
+    void reconstruct(GeometryPlan const& geometry_plan, WallField wall);
     void require_initialized() const;
-    AdvanceReport step(bool initialize, double dt, Vec const& displacement, Vec const& wall);
+    AdvanceReport step(bool initialize, double dt, Vec const& displacement, Vec const& wall, Rotor const& rotor);
 
     amrex::Geometry geometry;
     SurfaceSearch const& surface;
@@ -221,6 +219,8 @@ struct detail::AdvanceImpl {
     std::unique_ptr<GeometryPlan> plan;
     Vec position{};
     Vec wall_velocity{};
+    Rotor rotation{};
+    double radius = 0;
 };
 
 detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray const& cells,
@@ -271,14 +271,15 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     predicted.define(cells,mapping,3,image_radius);
 }
 
-Vec detail::AdvanceImpl::reference_point(IntVect const& cell, Vec const& displacement) const
+Vec detail::AdvanceImpl::reference_point(IntVect const& cell, Pose const& pose) const
 {
     const auto lo = geometry.Domain().smallEnd();
     const auto origin = geometry.ProbLoArray();
     Vec point;
     for (int d = 0; d < 3; ++d) {
-        point[d] = origin[d] + (cell[d] - lo[d] + 0.5)*spacing[d] - displacement[d];
+        point[d] = origin[d] + (cell[d] - lo[d] + 0.5)*spacing[d] - pose.shift[d];
     }
+    if (pose.rotating) return pose.reference(point);
     const double period = geometry.ProbLength(2);
     if (upper[2] - lower[2] < period) {
         // Pick the periodic image closest to a compact body's reference bounds.
@@ -287,16 +288,16 @@ Vec detail::AdvanceImpl::reference_point(IntVect const& cell, Vec const& displac
     } else {
         const int nz = geometry.Domain().length(2);
         const int offset = (cell[2] - lo[2])%nz;
-        point[2] = origin[2] + ((offset < 0 ? offset + nz : offset) + 0.5)*spacing[2] - displacement[2];
+        point[2] = origin[2] + ((offset < 0 ? offset + nz : offset) + 0.5)*spacing[2] - pose.shift[2];
     }
     return point;
 }
 
-bool detail::AdvanceImpl::active_box(amrex::Box const& box, Vec const& displacement) const
+bool detail::AdvanceImpl::active_box(amrex::Box const& box, Pose const& pose) const
 {
-    const auto first = reference_point(box.smallEnd(),displacement);
-    const auto last = reference_point(box.bigEnd(),displacement);
-    for (int d = 0; d < 2; ++d) {
+    const auto first = reference_point(box.smallEnd(),pose);
+    const auto last = reference_point(box.bigEnd(),pose);
+    for (int d = 0; d < (pose.rotating ? 1 : 2); ++d) {
         const double padding = (image_radius + 1)*spacing[d];
         if (last[d] + padding < lower[d] || first[d] - padding > upper[d]) {
             return false;
@@ -306,7 +307,7 @@ bool detail::AdvanceImpl::active_box(amrex::Box const& box, Vec const& displacem
 }
 
 void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
-                                  Vec const& displacement) const
+                                  Pose const& pose) const
 {
     const amrex::Box region = amrex::grow(valid,image_radius);
     const amrex::Box extended = amrex::grow(region,1);
@@ -320,7 +321,7 @@ void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
             is_solid(p) = unavailable_cell;
             continue;
         }
-        const auto point = reference_point(p,displacement);
+        const auto point = reference_point(p,pose);
         bool in_bounds = true;
         for (int d = 0; d < 3; ++d) {
             in_bounds = in_bounds && point[d] >= lower[d] && point[d] <= upper[d];
@@ -338,16 +339,19 @@ void detail::AdvanceImpl::classify_tile(TilePlan& tile, amrex::Box const& valid,
     }
 }
 
-ImageStencil detail::AdvanceImpl::image(IntVect const& cell, Vec const& displacement,
+Interpolation detail::AdvanceImpl::image(IntVect const& cell, Pose const& pose,
                                   amrex::Array4<int const> const& donors) const
 {
-    const auto point = reference_point(cell,displacement);
+    const auto point = reference_point(cell,pose);
     const auto wall = surface.nearest(point);
     const Vec offset{point[0] - wall.point[0],point[1] - wall.point[1],point[2] - wall.point[2]};
-    return make_image_stencil(cell,spacing,offset,wall.normal,donors);
+    if (!pose.rotating) return {cell,make_image_stencil(cell,spacing,offset,wall.normal,donors),0,0};
+    auto const hit = pose.world(wall.point);
+    return {cell,make_image_stencil(cell,spacing,pose.vector(offset),pose.vector(wall.normal),donors),
+            Real(hit[1]-pose.center[1]),Real(hit[2]-pose.center[2])};
 }
 
-std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Vec const& displacement,
+std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Pose const& pose,
                                                           std::vector<Recovery>& recovery,
                                                           amrex::Long& recovery_fallbacks) const
 {
@@ -362,13 +366,13 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Vec const& disp
         const auto* old = plan ? &plan->tiles[local].host_tags : nullptr;
         const bool had_tags = old && old->isAllocated();
         auto const& valid = mfi.validbox();
-        const bool active = active_box(valid,displacement);
+        const bool active = active_box(valid,pose);
         if (!had_tags && !active) {
             totals[0] += valid.numPts();
             continue;
         }
 
-        classify_tile(tile,valid,displacement);
+        classify_tile(tile,valid,pose);
         const auto tags = tile.host_tags.const_array();
         const auto old_tags = had_tags ? old->const_array() : amrex::Array4<int const>{};
         amrex::FArrayBox host(mfi.fabbox(),1,amrex::The_Pinned_Arena());
@@ -395,7 +399,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Vec const& disp
             }
             if (tags(p) == forced_cell) {
                 ++totals[1];
-                forced.push_back({p,image(p,displacement,tags)});
+                forced.push_back(image(p,pose,tags));
                 totals[5] += forced.back().stencil.method != ImageMethod::triangle;
             } else {
                 ++totals[0];
@@ -416,7 +420,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Vec const& disp
             std::vector<Interpolation> restore;
             restore.reserve(revealed.size());
             for (auto const& p : revealed) {
-                restore.push_back({p,image(p,displacement,source_tags.const_array())});
+                restore.push_back(image(p,pose,source_tags.const_array()));
                 totals[6] += restore.back().stencil.method != ImageMethod::triangle;
             }
             upload(restore,recovery[local]);
@@ -438,7 +442,7 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(Vec const& disp
 }
 
 void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
-                                     std::vector<Recovery> const& recovery, Vector wall)
+                                     std::vector<Recovery> const& recovery, WallField wall)
 {
     const Real inlet = options.inlet_velocity;
     if (plan) {
@@ -452,7 +456,7 @@ void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
         const auto tags = geometry_plan.tags.const_array(mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             if (tags(i,j,k) == solid_cell) {
-                u(i,j,k,n) = wall[n];
+                u(i,j,k,n) = wall.at(j,k,n);
             }
         });
         if (plan && !recovery.empty()) {
@@ -462,7 +466,7 @@ void detail::AdvanceImpl::prepare_velocity(GeometryPlan const& geometry_plan,
     fill_velocity_halos(geometry,start,inlet);
 }
 
-void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Vector wall, Real dt)
+void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, WallField wall, Real dt)
 {
     const Real inlet = options.inlet_velocity;
     const Real viscosity = options.viscosity;
@@ -478,7 +482,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Ve
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             const IntVect p(i,j,k);
             if (tags(p) == solid_cell) {
-                next(p,n) = wall[n];
+                next(p,n) = wall.at(j,k,n);
                 return;
             }
             const Real center = u(p,n);
@@ -493,7 +497,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Ve
                     const Real neighbor = u(other,n);
                     Real momentum_flux;
                     if (wall_face) {
-                        momentum_flux = wall[d]*wall[n];
+                        momentum_flux = wall.at(face[1],face[2],d)*wall.at(face[1],face[2],n,d);
                     } else if (d == 0 && side < 0 && i == x_low) {
                         momentum_flux = n == 0 ? inlet*inlet : Real(0);
                     } else {
@@ -515,7 +519,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Ve
     }
 }
 
-void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Vector wall, Real dt)
+void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, WallField wall, Real dt)
 {
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
@@ -553,7 +557,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
                 } else if (tags(left) == solid_cell && tags(right) == solid_cell) {
                     integrated = 0;
                 } else if (tags(left) == solid_cell || tags(right) == solid_cell) {
-                    integrated = face_area*wall[d];
+                    integrated = face_area*wall.at(j,k,d);
                 } else if (advance_existing
                            && old_tags(left) != solid_cell && old_tags(right) != solid_cell
                            && (increment_forced ||
@@ -580,7 +584,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Ve
     }
 }
 
-void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, Vector wall)
+void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallField wall)
 {
     const auto face_area = area;
     for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
@@ -591,13 +595,13 @@ void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, Vector 
             const IntVect p(i,j,k);
             auto upper = p;
             ++upper[n];
-            velocity(p,n) = tags(p) == solid_cell ? wall[n]
+            velocity(p,n) = tags(p) == solid_cell ? wall.at(j,k,n)
                 : Real(0.5)*(flux[n](p) + flux[n](upper))/face_area[n];
         });
     }
 }
 
-AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& displacement, Vec const& wall)
+AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& displacement, Vec const& wall, Rotor const& rotor)
 {
     if (initialize == bool(plan)) {
         throw std::logic_error(initialize ? "IBM flow is already initialized"
@@ -614,7 +618,27 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
             throw std::invalid_argument("IBM displacement in one step exceeds one cell spacing");
         }
     }
-    for (int d = 0; d < 2; ++d) {
+    rotor.validate();
+    if (plan && (rotor.enabled != rotation.enabled ||
+                 (rotor.enabled && rotor.center != rotation.center))) {
+        throw std::invalid_argument("IBM rotor mode and shaft must remain fixed");
+    }
+    double const tip = rotor.enabled && !plan ? rotor.radius(surface.surface()) : radius;
+    if (rotor.enabled) {
+        if (displacement != Vec{} || wall != Vec{} || options.stationary_increment) {
+            throw std::invalid_argument("IBM rotor requires zero translation and moving-wall mode");
+        }
+        for (int d = 1; d < 3; ++d) {
+            if (rotor.center[d]-tip < geometry.ProbLo(d)+spacing[d] ||
+                rotor.center[d]+tip > geometry.ProbHi(d)-spacing[d]) {
+                throw std::invalid_argument("IBM rotor swept disk requires one cell of clearance in y and z");
+            }
+        }
+        if (plan && std::abs(rotor.angle-rotation.angle)*tip > std::min(spacing[1],spacing[2])) {
+            throw std::invalid_argument("IBM rotor tip travel exceeds one cell spacing");
+        }
+    }
+    for (int d = 0; d < (rotor.enabled ? 1 : 2); ++d) {
         if (lower[d] + displacement[d] < geometry.ProbLo(d) + spacing[d]
             || upper[d] + displacement[d] > geometry.ProbHi(d) - spacing[d]) {
             throw std::invalid_argument("IBM surface requires one cell spacing to the x and y boundaries");
@@ -631,8 +655,8 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
     }
     std::vector<Recovery> recovery;
     amrex::Long recovery_fallbacks = 0;
-    auto updated = !plan || displacement != position
-        ? make_geometry(displacement,recovery,recovery_fallbacks) : nullptr;
+    auto updated = !plan || displacement != position || rotation.angle != rotor.angle
+        ? make_geometry(Pose(displacement,rotor),recovery,recovery_fallbacks) : nullptr;
     auto const& geometry_plan = updated ? *updated : *plan;
     if (geometry_plan.counts.solid == 0 || geometry_plan.counts.forced == 0) {
         throw std::invalid_argument("IBM surface does not resolve a solid and a forcing layer at this grid spacing");
@@ -644,7 +668,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
         report.newly_covered = 0;
     }
 
-    const auto wall_device = device_vector(wall);
+    const auto wall_device = wall_field(geometry,wall,rotor);
     const Real inlet = options.inlet_velocity;
     prepare_velocity(geometry_plan,recovery,wall_device);
     if (initialize) {
@@ -677,7 +701,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
 
     candidate.pressure.setVal(0);
     report.projection = project(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,wall,dt,
-                                options.projection_tolerance,options.projection_max_iterations);
+                                options.projection_tolerance,options.projection_max_iterations,rotor);
     reconstruct(geometry_plan,wall_device);
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     fill_pressure_halos(geometry,candidate.pressure);
@@ -690,6 +714,8 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Vec const& d
     if (updated) {
         plan = std::move(updated);
     }
+    rotation = rotor;
+    radius = tip;
     position = displacement;
     wall_velocity = wall;
     return report;
@@ -703,14 +729,14 @@ Advance::Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
 
 Advance::~Advance() = default;
 
-AdvanceReport Advance::initialize(double dt, Vec const& displacement, Vec const& wall_velocity)
+AdvanceReport Advance::initialize(double dt, Vec const& displacement, Vec const& wall_velocity, Rotor const& rotor)
 {
-    return impl_->step(true,dt,displacement,wall_velocity);
+    return impl_->step(true,dt,displacement,wall_velocity,rotor);
 }
 
-AdvanceReport Advance::advance(double dt, Vec const& displacement, Vec const& wall_velocity)
+AdvanceReport Advance::advance(double dt, Vec const& displacement, Vec const& wall_velocity, Rotor const& rotor)
 {
-    return impl_->step(false,dt,displacement,wall_velocity);
+    return impl_->step(false,dt,displacement,wall_velocity,rotor);
 }
 
 void detail::AdvanceImpl::require_initialized() const
@@ -748,6 +774,12 @@ Vec const& Advance::displacement() const
 {
     impl_->require_initialized();
     return impl_->position;
+}
+
+Rotor const& Advance::rotor() const
+{
+    impl_->require_initialized();
+    return impl_->rotation;
 }
 
 Vec const& Advance::wall_velocity() const

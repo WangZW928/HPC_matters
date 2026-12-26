@@ -1,5 +1,6 @@
 #include "AVWiSIBAdvance.H"
 #include "AVWiSIBLoads.H"
+#include "AVWiSIBShaft.H"
 #include "AVWiSIBSurface.H"
 
 #include <AMReX.H>
@@ -42,6 +43,9 @@ struct Config {
     int steps;
     double dt, reference_area;
     double motion_period = 1;
+    Rotor rotor{};
+    double inertia = 0;
+    double damping = 0;
 };
 
 template <typename T>
@@ -125,6 +129,23 @@ Config read_config()
     read_scalar(inputs,"viscosity",config.advance.viscosity,false);
     read_scalar(inputs,"projection_tolerance",config.advance.projection_tolerance,false);
     read_scalar(inputs,"projection_max_iterations",config.advance.projection_max_iterations,false);
+    if (inputs.contains("rotor_omega")) {
+        config.rotor.enabled = true;
+        config.rotor.center = config.moment_center;
+        read_scalar(inputs,"rotor_omega",config.rotor.omega);
+        read_scalar(inputs,"rotor_angle",config.rotor.angle,false);
+        config.rotor.validate();
+        if (has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
+            throw std::runtime_error("IBM rotor requires zero translation and moving-wall mode");
+        }
+        if (inputs.contains("rotor_inertia")) {
+            read_scalar(inputs,"rotor_inertia",config.inertia);
+            read_scalar(inputs,"generator_damping",config.damping,false);
+            if (!positive(config.inertia) || !std::isfinite(config.damping) || config.damping < 0) {
+                throw std::runtime_error("IBM rotor requires positive inertia and nonnegative damping");
+            }
+        }
+    }
     auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
     if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
 
@@ -133,6 +154,7 @@ Config read_config()
     if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
         config.max_grid_size <= 0 || !positive(config.dt) ||
         !std::isfinite(config.steps*config.dt) || !positive(config.reference_area) ||
+        (config.rotor.enabled && !positive(force_scale*inlet)) ||
         !positive(force_scale) || !positive(config.motion_period) ||
         !std::isfinite(config.advance.viscosity) || config.advance.viscosity < 0 ||
         !positive(config.advance.projection_tolerance) || config.advance.projection_max_iterations <= 0) {
@@ -158,6 +180,13 @@ SurfaceSearch load_surface(Config const& config)
     try {
         search.emplace(read_ucd(config.surface));
         if (!search->closed()) throw std::runtime_error("IBM body surface must be closed");
+        if (config.rotor.enabled) {
+            double const radius = config.rotor.radius(search->surface());
+            double const area = std::acos(-1.0)*radius*radius;
+            if (!positive(area) || std::abs(area-config.reference_area) > 1.e-6*area) {
+                throw std::runtime_error("IBM rotor reference_area must equal the swept disk area");
+            }
+        }
         for (auto const& point : search->surface().points) {
             for (int d = 0; d < 2; ++d) {
                 double const amplitude = std::abs(config.motion_amplitude[d]);
@@ -201,7 +230,7 @@ Motion motion_at(Config const& config, double time)
 
 class Csv {
 public:
-    explicit Csv(std::string const& path) : m_file(nullptr,std::fclose), m_path(path)
+    Csv(std::string const& path, bool rotating) : m_file(nullptr,std::fclose), m_path(path)
     {
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -209,16 +238,21 @@ public:
             if (!m_file) error = errno ? errno : EIO;
         }
         check_io(error,"create");
-        write("step,time,position_x,position_y,position_z,velocity_x,velocity_y,velocity_z,"
+        std::string header = "step,time,position_x,position_y,position_z,velocity_x,velocity_y,velocity_z,"
               "fluid,forced,solid,newly_revealed,newly_covered,fallback_stencils,"
               "projection_iterations,initial_divergence,divergence,wall_flux_error,inlet_flux,outlet_flux,wetted_area,"
               "pressure_force_x,pressure_force_y,pressure_force_z,viscous_force_x,viscous_force_y,viscous_force_z,"
               "pressure_moment_x,pressure_moment_y,pressure_moment_z,viscous_moment_x,viscous_moment_y,viscous_moment_z,"
-              "Cd,Cl\n");
+              "Cd,Cl";
+        if (rotating) {
+            header += ",rotor_angle,rotor_omega,torque_x,aero_power,torque_used,generator_power,tsr,Ct,Cp";
+        }
+        write(header+"\n");
     }
 
     void append(int step, double time, Motion const& motion, AdvanceReport const& state,
-                Loads const& loads, double force_scale)
+                Loads const& loads, double force_scale, double inlet, double radius,
+                ShaftStep const& shaft)
     {
         std::string row;
         if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -243,7 +277,15 @@ public:
             vector(loads.viscous_moment);
             double const drag = loads.pressure_force[0]+loads.viscous_force[0];
             double const lift = loads.pressure_force[1]+loads.viscous_force[1];
-            out << ',' << drag/force_scale << ',' << lift/force_scale << '\n';
+            out << ',' << drag/force_scale << ',' << lift/force_scale;
+            if (shaft.rotor.enabled) {
+                double const omega = shaft.rotor.omega;
+                double const torque = loads.pressure_moment[0]+loads.viscous_moment[0];
+                out << ',' << shaft.rotor.angle << ',' << omega << ',' << torque << ',' << torque*omega
+                    << ',' << shaft.torque_used << ',' << shaft.generator_power << ',' << omega*radius/inlet
+                    << ',' << drag/force_scale << ',' << torque*omega/(force_scale*inlet);
+            }
+            out << '\n';
             row = out.str();
         }
         write(row);
@@ -336,19 +378,30 @@ void run()
         create_plot_directory(config.plot_dir);
         plot.emplace(boxes,distribution,6,0);
     }
-    Csv output(config.output);
+    Csv output(config.output,config.rotor.enabled);
+    ShaftStep shaft{config.rotor};
+    std::optional<double> torque;
+    double const radius = std::sqrt(config.reference_area/std::acos(-1.0));
 
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
     for (int step = 0; ; ++step) {
         double const time = step*config.dt;
         auto const motion = motion_at(config,time);
+        if (step > 0 && config.rotor.enabled) {
+            shaft = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,torque);
+        }
         auto const state = step == 0
-            ? advance.initialize(config.dt,motion.displacement,motion.velocity)
-            : advance.advance(config.dt,motion.displacement,motion.velocity);
+            ? advance.initialize(config.dt,motion.displacement,motion.velocity,shaft.rotor)
+            : advance.advance(config.dt,motion.displacement,motion.velocity,shaft.rotor);
         auto const loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
-            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity,config.shear_scheme);
-        output.append(step,time,motion,state,loads,force_scale);
+            motion.position,advance.tags(),advance.velocity(),advance.pressure(),config.advance.viscosity,
+            config.shear_scheme,advance.rotor());
+        // Skip the impulse from the projection of the initial uniform flow.
+        if (config.inertia > 0 && step > 0) {
+            torque = loads.pressure_moment[0]+loads.viscous_moment[0];
+        }
+        output.append(step,time,motion,state,loads,force_scale,inlet,radius,shaft);
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);
         }

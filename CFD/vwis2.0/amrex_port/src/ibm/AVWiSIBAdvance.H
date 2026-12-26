@@ -34,12 +34,14 @@ struct AdvanceReport {
     amrex::Long fallback_stencils = 0;
 };
 
-// Single-level Cartesian incompressible flow with a translating no-slip body.
+// Single-level Cartesian incompressible flow with a translating or rotating no-slip body.
 // The surface search must outlive this object. It is queried in reference
 // coordinates. Displacement is absolute and changes by at most one cell
 // spacing per axis per step. Maintain at least one cell spacing to the x/y
 // boundaries. A surface spanning the periodic z interval must match across
 // the seam and keep its end caps outside the interval throughout motion.
+// A rotor has a fixed shaft, zero translation, and a swept disk interior
+// to y/z. Limit tip travel to one transverse grid spacing per step.
 class Advance {
 public:
     Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
@@ -52,9 +54,10 @@ public:
 
     // Project uniform inflow over the initialized body geometry.
     AdvanceReport initialize(double dt, Vec const& displacement = {0,0,0},
-                             Vec const& wall_velocity = {0,0,0});
+                             Vec const& wall_velocity = {0,0,0}, Rotor const& rotor = {});
     // A failed projection leaves all public state at the last accepted step.
-    AdvanceReport advance(double dt, Vec const& displacement, Vec const& wall_velocity);
+    AdvanceReport advance(double dt, Vec const& displacement, Vec const& wall_velocity,
+                          Rotor const& rotor = {});
 
     // Accessors require an accepted initialization and return borrowed state.
     // A successful step can invalidate references. Velocity is reconstructed from
@@ -67,6 +70,7 @@ public:
     amrex::Array<amrex::MultiFab,3> const& flux() const;
     Vec const& displacement() const;
     Vec const& wall_velocity() const;
+    Rotor const& rotor() const;
 
 private:
     std::unique_ptr<detail::AdvanceImpl> impl_;

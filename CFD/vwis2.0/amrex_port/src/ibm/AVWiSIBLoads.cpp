@@ -58,6 +58,7 @@ struct SampleValue {
 struct Contribution {
     Vec normal;
     Vec arm;
+    Vec rigid_velocity;
     double area;
     double pressure_weight;
     double shear_weight;
@@ -197,9 +198,15 @@ void validate_inputs(amrex::Geometry const& geometry, SurfaceSearch const& searc
 
 SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                         Vec const& displacement, Vec const& moment_center,
-                        amrex::MultiFab const& tags, ShearScheme shear_scheme)
+                        amrex::MultiFab const& tags, ShearScheme shear_scheme,
+                        Vec const& wall_velocity, Rotor const& rotor)
 {
+    detail::Pose const pose(displacement,rotor);
     std::vector<Vec> points = surface.points;
+    if (rotor.enabled) {
+        for (Vec& point : points) point = pose.world(point);
+    }
+    auto const& oriented = rotor.enabled ? points : surface.points;
     for (Vec& point : points) {
         for (int axis = 0; axis < 3; ++axis) {
             point[axis] += displacement[axis];
@@ -211,7 +218,7 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
     }
 
     auto const z_limits = std::minmax_element(
-        surface.points.begin(), surface.points.end(),
+        oriented.begin(), oriented.end(),
         [](Vec const& a, Vec const& b) { return a[2] < b[2]; });
     double const z_lo = geometry.ProbLo(2);
     double const z_hi = geometry.ProbHi(2);
@@ -235,9 +242,9 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
             continue;
         }
 
-        Vec const& origin = surface.points[face[0]];
-        auto const face_cross = cross(subtract(surface.points[face[1]], origin),
-                                      subtract(surface.points[face[2]], origin));
+        Vec const& origin = oriented[face[0]];
+        auto const face_cross = cross(subtract(oriented[face[1]], origin),
+                                      subtract(oriented[face[2]], origin));
         double const twice_area = std::sqrt(dot(face_cross, face_cross));
         if (!(twice_area > 0) || !std::isfinite(twice_area)) {
             throw std::runtime_error("Invalid IBM load face area");
@@ -298,7 +305,14 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
                             : sample_area * distance[sample] / norm_squared;
                         auto& requests = plan[box];
                         requests.stencils.push_back(stencil);
-                        requests.contributions.push_back({normal, arm, sample == 0 ? sample_area : 0,
+                        // A rigid rotation has zero strain. Subtract it at the sample
+                        // (not just the wall) before fitting the normal derivative.
+                        Vec rigid = wall_velocity;
+                        if (rotor.enabled) {
+                            rigid[1] -= rotor.omega * (location[2]-rotor.center[2]);
+                            rigid[2] += rotor.omega * (location[1]-rotor.center[1]);
+                        }
+                        requests.contributions.push_back({normal, arm, rigid, sample == 0 ? sample_area : 0,
                                                           sample_area * pressure_weight[sample],
                                                           derivative_weight});
                     }
@@ -310,11 +324,11 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, Surface const& surface,
 }
 
 void accumulate(std::array<double, 13>& sums, Contribution const& contribution,
-                SampleValue const& value, Vec const& wall_velocity, double viscosity)
+                SampleValue const& value, double viscosity)
 {
     auto const& normal = contribution.normal;
     Vec const relative = subtract({value.velocity[0], value.velocity[1], value.velocity[2]},
-                                  wall_velocity);
+                                  contribution.rigid_velocity);
     double const normal_velocity = dot(relative, normal);
     Vec pressure_force;
     Vec viscous_force;
@@ -341,18 +355,22 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme)
+                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor)
 {
     SamplePlan plan;
     std::string error;
     try {
+        rotor.validate();
+        if (rotor.enabled && (displacement != Vec{} || wall_velocity != Vec{})) {
+            throw std::invalid_argument("IBM rotor loads require zero translation");
+        }
         validate_inputs(geometry, search, displacement, wall_velocity, moment_center,
                         tags, velocity, pressure, viscosity);
         if (shear_scheme != ShearScheme::LinearFit && shear_scheme != ShearScheme::Quadratic) {
             throw std::invalid_argument("Unknown IBM shear reconstruction");
         }
         plan = plan_samples(geometry, search.surface(), displacement, moment_center, tags,
-                            shear_scheme);
+                            shear_scheme, wall_velocity, rotor);
     } catch (std::exception const& failure) {
         error = failure.what();
     }
@@ -405,7 +423,7 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                 failed = 1;
                 continue;
             }
-            accumulate(sums, requests.contributions[i], value, wall_velocity, viscosity);
+            accumulate(sums, requests.contributions[i], value, viscosity);
         }
     }
     amrex::ParallelDescriptor::ReduceIntMax(failed);

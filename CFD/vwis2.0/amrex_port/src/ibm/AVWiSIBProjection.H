@@ -1,6 +1,8 @@
 #ifndef AVWIS_IB_PROJECTION_H_
 #define AVWIS_IB_PROJECTION_H_
 
+#include "AVWiSIBRotor.H"
+
 #include <AMReX_Array.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
@@ -20,8 +22,8 @@ struct ProjectionReport {
 
 // Project integrated volume flux on a complete 3D Cartesian level at unit density. The x-low
 // flux is prescribed, x-high has zero pressure at the face, y is impermeable,
-// and z is periodic. The body has constant wall velocity and can cross the
-// periodic seam. Tags 0 and 1 are fluid; tag 3 is solid. Cell fields share one
+// and z is periodic. A translating body can cross the periodic seam.
+// A compact rotor adds a position-dependent wall velocity. Tags 0 and 1 are fluid; tag 3 is solid. Cell fields share one
 // layout, and face fields use its directional conversions. Each field has one
 // component and at least one ghost layer. Tags have fresh internal and periodic
 // halos. Tags and pressure must have disjoint storage. Physical tag halos are unused.
@@ -35,7 +37,7 @@ struct ProjectionReport {
 ProjectionReport project(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
                          amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& pressure,
                          std::array<double,3> const& wall_velocity, double dt,
-                         double tolerance, int max_iterations);
+                         double tolerance, int max_iterations, Rotor const& rotor = {});
 
 }
 

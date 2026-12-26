@@ -1,7 +1,7 @@
 #ifndef AVWIS_IB_LOADS_H_
 #define AVWIS_IB_LOADS_H_
 
-#include "AVWiSIBSurface.H"
+#include "AVWiSIBRotor.H"
 
 namespace amrex {
 class Geometry;
@@ -21,7 +21,8 @@ struct Loads {
 };
 
 /**
- * Integrate pressure and wall-normal shear on the translated closed surface.
+ * Integrate pressure and wall-normal shear on the moving closed surface.
+ * Remove rigid rotation at each sample so co-rotation has zero shear.
  * The moment center and surface quadrature remain in world coordinates.
  * A body whose Z extent is at least one period spans the Z slab and is clipped
  * at its ends. For a shorter body, only the sample coordinates wrap in Z.
@@ -39,7 +40,8 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit);
+                      double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit,
+                      Rotor const& rotor = {});
 
 } // namespace avwis::ibm
 

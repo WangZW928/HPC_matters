@@ -65,6 +65,14 @@ void check_stencils()
     check(single.method == ImageMethod::nearest_fluid,"Expected a single outward donor");
     check(std::abs(single.wall_ratio - 1.0/3.0) < tolerance,"Unexpected projected donor distance");
 
+    for (int sign : {-1,1}) {
+        auto const aligned = center + amrex::IntVect(0,0,sign);
+        tag(aligned) = regular_cell;
+        auto const tie = make_image_stencil(center,{1,1,1},{0.05,0,sign*0.1},{1,0,0},tags.const_array());
+        check(tie.method == ImageMethod::nearest_fluid && tie.donors[0] == aligned,
+              "Equal-distance fallback must prefer the outward ray in either direction");
+        tag(aligned) = solid_cell;
+    }
     tag(donor) = solid_cell;
     const auto empty = make_image_stencil(center,spacing,wall_to_cell,{1,0,0},tags.const_array());
     check(empty.method == ImageMethod::wall_value,"Expected the wall-value fallback");

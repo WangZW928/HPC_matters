@@ -232,8 +232,48 @@ void check_load_refinement()
     }
 }
 
+void check_rotor_loads()
+{
+    using namespace amrex;
+    Box const domain(IntVect(0,0,0),IntVect(31,31,31));
+    RealBox const bounds({-2,-2,-2},{2,2,2});
+    Geometry const geometry(domain,bounds,CoordSys::cartesian,{0,0,1});
+    BoxArray boxes(domain);
+    boxes.maxSize(8);
+    DistributionMapping const distribution(boxes);
+    MultiFab tags(boxes,distribution,1,1), velocity(boxes,distribution,3,1),
+             pressure(boxes,distribution,1,1);
+    tags.setVal(0);
+    // p = 4 - 2y. An off-axis body rotates by pi/2, carrying its
+    // centroid from (0,0,0.25) to (0,0,0) around (0,0.125,0.125).
+    avwis::ibm::Rotor const rotor{true,{0,0.125,0.125},std::acos(-1.0)/2,1.25};
+    for (MFIter mfi(tags); mfi.isValid(); ++mfi) {
+        auto const u = velocity.array(mfi);
+        auto const p = pressure.array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            double const y = (j+0.5)*0.125-2, z = (k+0.5)*0.125-2;
+            p(i,j,k) = 4-2*y;
+            u(i,j,k,0) = 0;
+            u(i,j,k,1) = -1.25*(z-0.125);
+            u(i,j,k,2) = 1.25*(y-0.125);
+        });
+    }
+    pressure.FillBoundary(geometry.periodicity());
+    velocity.FillBoundary(geometry.periodicity());
+    SurfaceSearch const surface(prism({0,0.5}));
+    for (auto scheme : {ShearScheme::LinearFit,ShearScheme::Quadratic}) {
+        auto const loads = integrate_loads(geometry,surface,{},{},rotor.center,tags,
+                                           velocity,pressure,0.2,scheme,rotor);
+        check_close(loads.pressure_force,{0,0.75,0},"rotated pressure force");
+        check_close(loads.pressure_moment,{0.09375,0,0},"rotated pressure lever");
+        check_close(loads.viscous_force,{0,0,0},"co-rotation shear");
+        check_close(loads.viscous_moment,{0,0,0},"co-rotation torque");
+    }
+}
+
 void run_test()
 {
+    check_rotor_loads();
     amrex::Box const domain(amrex::IntVect(0, 0, 0), amrex::IntVect(31, 31, 7));
     amrex::RealBox const bounds({-2, -2, 0}, {2, 2, 1});
     std::array<int, 3> const periodic{0, 0, 1};

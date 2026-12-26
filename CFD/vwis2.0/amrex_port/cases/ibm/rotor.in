@@ -1,0 +1,17 @@
+# Synthetic 3-blade rotor. Supply ibm.rotor_inertia for torque feedback.
+ibm.surface = rotor.ucd
+ibm.output = rotor.csv
+ibm.prob_lo = -1.4 -1.6 -1.6
+ibm.prob_hi = 2.2 1.6 1.6
+ibm.n_cell = 36 32 32
+ibm.max_grid_size = 16
+ibm.steps = 12
+ibm.dt = 0.01
+ibm.inlet_velocity = 1
+ibm.viscosity = 0.01
+ibm.projection_tolerance = 1.e-9
+ibm.projection_max_iterations = 1000
+ibm.reference_area = 3.141592653589793
+ibm.moment_center = 0 0 0
+ibm.rotor_angle = 0.07
+ibm.rotor_omega = 0.5
