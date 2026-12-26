@@ -1,9 +1,12 @@
 #ifndef AVWIS_IB_WALL_H_
 #define AVWIS_IB_WALL_H_
 
-#include "AVWiSIBRotor.H"
+#include "AVWiSIBProjection.H"
 
-#include <AMReX_Geometry.H>
+#include <AMReX_GpuContainers.H>
+#include <AMReX_iMultiFab.H>
+
+#include <vector>
 
 namespace avwis::ibm::detail {
 
@@ -37,6 +40,9 @@ struct WallField {
 inline WallField wall_field(amrex::Geometry const& geometry, Vec const& base, Rotor const& rotor)
 {
     rotor.validate();
+    for (double value : base) {
+        if (!std::isfinite(value)) throw std::runtime_error("Nonfinite IBM wall velocity");
+    }
     using amrex::Real;
     auto const origin = [&](int d) {
         return static_cast<Real>(geometry.ProbLo(d)-rotor.center[d] +
@@ -47,6 +53,57 @@ inline WallField wall_field(amrex::Geometry const& geometry, Vec const& base, Ro
             {geometry.CellSize(0),geometry.CellSize(1),geometry.CellSize(2)},
             Real(rotor.omega),rotor.first(),rotor.second()};
 }
+
+// The singleton path keeps the field inline. Multiple bodies share a
+// single level of cell owners and upload only one rigid field per body.
+struct WallView {
+    WallField first;
+    WallField const* fields;
+    amrex::Array4<int const> owner;
+
+    AMREX_GPU_HOST_DEVICE
+    WallField const& by_id(int body) const noexcept
+    {
+        return fields ? fields[body] : first;
+    }
+
+    template<class Index>
+    AMREX_GPU_HOST_DEVICE
+    WallField const& solid(Index const& cell) const noexcept
+    {
+        return fields ? fields[owner(cell[0],cell[1],cell[2])] : first;
+    }
+};
+
+struct WallTable {
+    explicit WallTable(std::vector<WallField> const& fields,
+                       amrex::iMultiFab const* owners = nullptr)
+        : host(fields), owner(owners)
+    {
+        if (host.empty() || (host.size() > 1) != (owner != nullptr)) {
+            throw std::logic_error("Invalid IBM wall table");
+        }
+        if (owner) {
+            device.resize(host.size());
+            amrex::Gpu::copy(amrex::Gpu::hostToDevice,host.begin(),host.end(),device.begin());
+        }
+    }
+
+    WallView view(amrex::MFIter const& mfi) const
+    {
+        if (!owner) return {host.front(),nullptr,{}};
+        return {host.front(),device.data(),owner->const_array(mfi)};
+    }
+
+    std::vector<WallField> host;
+    amrex::Gpu::DeviceVector<WallField> device;
+    amrex::iMultiFab const* owner;
+};
+
+ProjectionReport project_bodies(amrex::Geometry const& geometry, amrex::MultiFab const& tags,
+                                amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& pressure,
+                                WallTable const& walls, double dt, double tolerance,
+                                int max_iterations);
 
 } // namespace avwis::ibm::detail
 #endif

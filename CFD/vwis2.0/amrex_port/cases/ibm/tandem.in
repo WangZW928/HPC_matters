@@ -1,0 +1,36 @@
+# Rigid upstream cylinder and a downstream oscillator on one flow field.
+ibm.bodies = front rear
+ibm.prob_lo = -3 -2 0
+ibm.prob_hi = 5 2 0.5
+ibm.n_cell = 64 32 4
+ibm.max_grid_size = 16
+ibm.steps = 3
+ibm.dt = 0.005
+ibm.inlet_velocity = 1
+ibm.viscosity = 0.01
+ibm.projection_tolerance = 1.e-10
+ibm.projection_max_iterations = 1000
+ibm.str = 24
+ibm.str_tol = 1.e-9
+ibm.relaxation = 0.7
+ibm.aitken = 1
+
+ibm.front.surface = cylinder.ucd
+ibm.front.output = front.csv
+ibm.front.moment_center = 0 0 0.25
+ibm.front.offset = -1.25 0 0
+ibm.front.reference_area = 0.5
+
+ibm.rear.surface = cylinder.ucd
+ibm.rear.output = rear.csv
+ibm.rear.moment_center = 0 0 0.25
+ibm.rear.offset = 1.25 0 0
+ibm.rear.reference_area = 0.5
+ibm.rear.fsi = 1
+ibm.rear.dgf = 0 1 0
+ibm.rear.red_vel = 2
+ibm.rear.mu_s = 0.01
+ibm.rear.damp = 0.1
+ibm.rear.initial_displacement = 0 0.01 0
+ibm.rear.initial_velocity = 0 0.1 0
+ibm.rear.legacy_force_scaling = 1

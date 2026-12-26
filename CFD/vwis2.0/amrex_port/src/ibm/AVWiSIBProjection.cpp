@@ -27,14 +27,13 @@ using FaceValues = amrex::GpuArray<Values,3>;
 struct Grid {
     Index low, high;
     amrex::GpuArray<Real,3> conductance, area;
-    detail::WallField wall;
     Real inverse_volume;
 };
 
 Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
               Faces const& flux, MultiFab const& pressure,
-              std::array<double,3> const& wall_velocity, double dt,
-              double tolerance, int max_iterations, Rotor const& rotor)
+              detail::WallTable const& walls, double dt,
+              double tolerance, int max_iterations)
 {
     auto const& domain = geometry.Domain();
     if (geometry.Coord() != amrex::CoordSys::cartesian || !domain.ok() ||
@@ -64,10 +63,9 @@ Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
     if (aliases) throw std::runtime_error("IBM projection requires disjoint tag and pressure storage");
 
     Grid grid{};
-    grid.wall = detail::wall_field(geometry,wall_velocity,rotor);
     auto const h = geometry.CellSizeArray();
     for (int d = 0; d < 3; ++d) {
-        if (!std::isfinite(h[d]) || h[d] <= 0 || !std::isfinite(wall_velocity[d])) {
+        if (!std::isfinite(h[d]) || h[d] <= 0) {
             throw std::runtime_error("IBM projection has invalid cell spacing or wall velocity");
         }
         auto const face_boxes = amrex::convert(cells,amrex::IntVect::TheDimensionVector(d));
@@ -86,10 +84,14 @@ Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
         Real const area = h[(d+1)%3]*h[(d+2)%3];
         grid.conductance[d] = static_cast<Real>(dt)*area/h[d];
         grid.area[d] = area;
-        if (!std::isfinite(grid.conductance[d]) || grid.conductance[d] <= 0 ||
-            !std::isfinite(area*grid.wall.at(grid.low[0],grid.low[1],grid.low[2],d)) ||
-            !std::isfinite(area*grid.wall.at(grid.high[0],grid.high[1],grid.high[2],d))) {
+        if (!std::isfinite(grid.conductance[d]) || grid.conductance[d] <= 0) {
             throw std::runtime_error("IBM projection has unrepresentable face coefficients");
+        }
+        for (auto const& wall : walls.host) {
+            if (!std::isfinite(area*wall.at(grid.low[0],grid.low[1],grid.low[2],d)) ||
+                !std::isfinite(area*wall.at(grid.high[0],grid.high[1],grid.high[2],d))) {
+                throw std::runtime_error("IBM projection has unrepresentable wall flux");
+            }
         }
         stencil_bound += 3*grid.conductance[d];
     }
@@ -137,7 +139,8 @@ FaceValues face_values(Faces const& faces, amrex::MFIter const& mfi)
 // A zero conductance freezes a constrained face. The pressure correction
 // on the outlet sees a zero trace a half-cell away from the last center.
 void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
-                   amrex::Periodicity const& period, Faces& base, Faces& conductance)
+                   detail::WallTable const& walls, amrex::Periodicity const& period,
+                   Faces& base, Faces& conductance)
 {
     for (int d = 0; d < 3; ++d) {
         auto const& input = flux[d];
@@ -147,6 +150,7 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
         weight.define(input.boxArray(),input.DistributionMap(),1,0);
         for (amrex::MFIter mfi(q,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const mask = tags.const_array(mfi);
+            auto const wall = walls.view(mfi);
             auto const source = input.const_array(mfi);
             auto const face = q.array(mfi);
             auto const coefficient = weight.array(mfi);
@@ -161,7 +165,8 @@ void prepare_faces(MultiFab const& tags, Faces const& flux, Grid const& grid,
                     coefficient(i,j,k) = d == 0 && high ? 2*grid.conductance[d] : 0;
                 } else {
                     bool const solid = at(mask,left) == 3 || at(mask,right) == 3;
-                    face(i,j,k) = solid ? grid.area[d]*grid.wall.at(i,j,k,d) : source(i,j,k);
+                    auto const& side = at(mask,left) == 3 ? left : right;
+                    face(i,j,k) = solid ? grid.area[d]*wall.solid(side).at(i,j,k,d) : source(i,j,k);
                     coefficient(i,j,k) = solid ? 0 : grid.conductance[d];
                 }
             });
@@ -266,7 +271,8 @@ double set_residual(MultiFab const& tags, Faces const& flux, Grid const& grid, M
     return static_cast<double>(residual.norminf())*grid.inverse_volume;
 }
 
-void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid, ProjectionReport& report)
+void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid,
+                   detail::WallTable const& walls, ProjectionReport& report)
 {
     using namespace amrex;
     ReduceOps<ReduceOpSum,ReduceOpSum,ReduceOpMax> reduce;
@@ -275,6 +281,7 @@ void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid, Pr
     for (int d = 0; d < 3; ++d) {
         for (MFIter mfi(flux[d],TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const mask = tags.const_array(mfi);
+            auto const wall = walls.view(mfi);
             auto const q = flux[d].const_array(mfi);
             reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE (int i,int j,int k) noexcept -> Tuple {
                 Index const right{i,j,k};
@@ -287,7 +294,9 @@ void report_fluxes(MultiFab const& tags, Faces const& flux, Grid const& grid, Pr
                     return {0,d == 0 ? q(i,j,k) : 0,0};
                 }
                 bool const interface = (at(mask,left) == 3) != (at(mask,right) == 3);
-                double const error = interface ? std::abs(q(i,j,k)-grid.area[d]*grid.wall.at(i,j,k,d)) : 0;
+                auto const& side = at(mask,left) == 3 ? left : right;
+                double const error = interface
+                    ? std::abs(q(i,j,k)-grid.area[d]*wall.solid(side).at(i,j,k,d)) : 0;
                 return {0,0,error};
             });
         }
@@ -311,13 +320,21 @@ ProjectionReport project(amrex::Geometry const& geometry, MultiFab const& tags,
                          Faces& flux, MultiFab& pressure, std::array<double,3> const& wall_velocity,
                          double dt, double tolerance, int max_iterations, Rotor const& rotor)
 {
-    auto const grid = validate(geometry,tags,flux,pressure,wall_velocity,dt,tolerance,max_iterations,rotor);
+    detail::WallTable const walls({detail::wall_field(geometry,wall_velocity,rotor)});
+    return detail::project_bodies(geometry,tags,flux,pressure,walls,dt,tolerance,max_iterations);
+}
+
+ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFab const& tags,
+                                        Faces& flux, MultiFab& pressure, WallTable const& walls,
+                                        double dt, double tolerance, int max_iterations)
+{
+    auto const grid = validate(geometry,tags,flux,pressure,walls,dt,tolerance,max_iterations);
     auto const& cells = tags.boxArray();
     auto const& distribution = tags.DistributionMap();
     auto const period = geometry.periodicity();
 
     Faces base, conductance, corrected;
-    prepare_faces(tags,flux,grid,period,base,conductance);
+    prepare_faces(tags,flux,grid,walls,period,base,conductance);
     MultiFab p(cells,distribution,1,1);
     MultiFab residual(cells,distribution,1,0);
     p.setVal(0);
@@ -389,7 +406,7 @@ ProjectionReport project(amrex::Geometry const& geometry, MultiFab const& tags,
         accepted = &corrected;
     }
 
-    report_fluxes(tags,*accepted,grid,report);
+    report_fluxes(tags,*accepted,grid,walls,report);
     MultiFab::Copy(pressure,p,0,0,1,0);
     pressure.FillBoundary(period);
     for (int d = 0; d < 3; ++d) {

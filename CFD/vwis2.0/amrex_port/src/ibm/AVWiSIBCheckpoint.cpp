@@ -153,19 +153,26 @@ void publish(fs::path const& staged, fs::path const& path)
 #endif
 }
 
-std::string contract(amrex::Geometry const& grid, Surface const& surface,
+std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodies,
                      AdvanceOptions const& options, std::string const& signature)
 {
-    Checksum mesh;
-    for (auto const& p : surface.points) mesh.append(p.data(),p.size()*sizeof(double));
-    for (auto const& f : surface.faces) mesh.append(f.data(),f.size()*sizeof(int));
-
+    // Keep the original singleton byte layout. Version two identifies
+    // each mesh instance in order, even when two bodies share a search.
+    bool const singleton = bodies.size() == 1 && bodies.front().id == "body";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<double>::max_digits10)
-        << "avwis-ibm-checkpoint-v1 " << std::quoted(amrex::Version()) << ' '
-        << AMREX_SPACEDIM << ' ' << sizeof(Real) << '\n'
-        << surface.points.size() << ' ' << surface.faces.size() << ' ' << mesh.value << '\n';
+        << (singleton ? "avwis-ibm-checkpoint-v1 " : "avwis-ibm-checkpoint-v2 ")
+        << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real) << '\n';
+    if (!singleton) out << bodies.size() << '\n';
+    for (auto const& body : bodies) {
+        auto const& surface = body.surface->surface();
+        Checksum mesh;
+        for (auto const& p : surface.points) mesh.append(p.data(),p.size()*sizeof(double));
+        for (auto const& f : surface.faces) mesh.append(f.data(),f.size()*sizeof(int));
+        if (!singleton) out << std::quoted(body.id) << ' ';
+        out << surface.points.size() << ' ' << surface.faces.size() << ' ' << mesh.value << '\n';
+    }
     for (int d = 0; d < 3; ++d) {
         out << grid.Domain().smallEnd(d) << ' ' << grid.Domain().bigEnd(d) << ' '
             << grid.ProbLo(d) << ' ' << grid.ProbHi(d) << ' ' << grid.isPeriodic(d) << '\n';
@@ -177,35 +184,41 @@ std::string contract(amrex::Geometry const& grid, Surface const& surface,
     return out.str();
 }
 
-std::string encode(CheckpointMotion const& motion)
+std::string encode(CheckpointMotion const& state)
 {
-    auto const& rotor = motion.rotor;
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<double>::max_digits10);
-    for (double x : motion.displacement) out << x << ' ';
-    for (double x : motion.wall) out << x << ' ';
-    for (double x : rotor.center) out << x << ' ';
-    out << rotor.enabled << ' ' << rotor.axis << ' ' << rotor.angle << ' ' << rotor.omega << '\n'
-        << std::quoted(motion.extra) << '\n';
+    for (auto const& motion : state.motions) {
+        auto const& rotor = motion.rotor;
+        for (double x : motion.displacement) out << x << ' ';
+        for (double x : motion.wall_velocity) out << x << ' ';
+        for (double x : rotor.center) out << x << ' ';
+        out << rotor.enabled << ' ' << rotor.axis << ' ' << rotor.angle << ' ' << rotor.omega << '\n';
+    }
+    out << std::quoted(state.extra) << '\n';
     return out.str();
 }
 
-CheckpointMotion decode(std::string const& text)
+CheckpointMotion decode(std::string const& text, std::size_t count)
 {
     std::istringstream in(text);
     in.imbue(std::locale::classic());
-    CheckpointMotion motion{};
-    auto& rotor = motion.rotor;
-    for (double& x : motion.displacement) in >> x;
-    for (double& x : motion.wall) in >> x;
-    for (double& x : rotor.center) in >> x;
-    require(bool(in >> rotor.enabled >> rotor.axis >> rotor.angle >> rotor.omega
-                    >> std::quoted(motion.extra)),"invalid accepted motion");
+    CheckpointMotion state{};
+    state.motions.resize(count);
+    for (auto& motion : state.motions) {
+        auto& rotor = motion.rotor;
+        for (double& x : motion.displacement) in >> x;
+        for (double& x : motion.wall_velocity) in >> x;
+        for (double& x : rotor.center) in >> x;
+        require(bool(in >> rotor.enabled >> rotor.axis >> rotor.angle >> rotor.omega),
+                "invalid accepted motion");
+        rotor.validate();
+    }
+    require(bool(in >> std::quoted(state.extra)),"invalid structure history");
     in >> std::ws;
     require(in.eof(),"trailing motion data");
-    rotor.validate();
-    return motion;
+    return state;
 }
 
 void check_field(MultiFab const& field, amrex::Geometry const& grid, std::string const& name)
@@ -225,11 +238,11 @@ void check_field(MultiFab const& field, amrex::Geometry const& grid, std::string
 
 void write_checkpoint(std::string const& path, std::string const& signature,
                       CheckpointMotion const& motion, amrex::Geometry const& geometry,
-                      Surface const& surface, AdvanceOptions const& options,
+                      std::vector<Body> const& bodies, AdvanceOptions const& options,
                       MultiFab const& velocity, MultiFab const& pressure,
                       amrex::Array<MultiFab,3> const& flux)
 {
-    std::string const header = contract(geometry,surface,options,signature) + encode(motion);
+    std::string const header = contract(geometry,bodies,options,signature) + encode(motion);
     require_agreement(path);
     require_agreement(header);
     std::array<MultiFab const*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
@@ -265,11 +278,11 @@ void write_checkpoint(std::string const& path, std::string const& signature,
 }
 
 CheckpointMotion read_checkpoint(std::string const& path, std::string const& signature,
-                                 amrex::Geometry const& geometry, Surface const& surface,
+                                 amrex::Geometry const& geometry, std::vector<Body> const& bodies,
                                  AdvanceOptions const& options, MultiFab& velocity,
                                  MultiFab& pressure, amrex::Array<MultiFab,3>& flux)
 {
-    auto const expected = contract(geometry,surface,options,signature);
+    auto const expected = contract(geometry,bodies,options,signature);
     require_agreement(path);
     require_agreement(expected);
     fs::path const root(path);
@@ -283,7 +296,7 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
     });
     require(header.compare(0,expected.size(),expected) == 0,
             "incompatible format, geometry, surface or configuration");
-    auto metadata = decode(header.substr(expected.size()));
+    auto metadata = decode(header.substr(expected.size()),bodies.size());
 
     std::array<MultiFab*,5> fields{&velocity,&pressure,&flux[0],&flux[1],&flux[2]};
     auto const boxes = amrex::VisMF((root / names[0]).string()).boxArray();

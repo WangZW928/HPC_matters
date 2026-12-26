@@ -48,6 +48,13 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
+    avwis_ibm_test(avwis_ibm_multibody tests/ibm/MultiBodyTest.cpp)
+    avwis_ibm_test(avwis_ibm_seam tests/ibm/SeamTest.cpp)
+    avwis_ibm_test(avwis_ibm_multicoupling tests/ibm/MultiCouplingTest.cpp)
+    add_test(NAME avwis_ibm_tandem
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/tandem_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_tandem PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_transaction tests/ibm/TransactionTest.cpp)
     avwis_ibm_test(avwis_ibm_legacy_force tests/ibm/LegacyForceTest.cpp)
     add_test(NAME avwis_ibm_legacy_fsi

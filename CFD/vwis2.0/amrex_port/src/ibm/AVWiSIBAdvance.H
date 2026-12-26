@@ -1,17 +1,32 @@
 #ifndef AVWIS_IB_ADVANCE_H_
 #define AVWIS_IB_ADVANCE_H_
 
+#include "AVWiSIBLoads.H"
 #include "AVWiSIBProjection.H"
 #include "AVWiSIBSurface.H"
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace avwis::ibm {
 
 namespace detail {
 struct AdvanceImpl;
 }
+
+// Bodies may share one immutable search. A unique ID and stable order
+// identify each instance across steps, load vectors and checkpoints.
+struct Body {
+    std::string id;
+    SurfaceSearch const* surface = nullptr;
+};
+
+struct BodyMotion {
+    Vec displacement{};
+    Vec wall_velocity{};
+    Rotor rotor{};
+};
 
 struct AdvanceOptions {
     double inlet_velocity = 1;
@@ -35,7 +50,9 @@ struct AdvanceReport {
     amrex::Long fallback_stencils = 0;
 };
 
-// Single-level Cartesian incompressible flow with a translating or rotating no-slip body.
+// Single-level Cartesian incompressible flow with independent, closed,
+// non-contacting no-slip bodies. Each solid and its one-cell forcing
+// layer must be resolved and disjoint from every other body's layers.
 // The surface search must outlive this object. It is queried in reference
 // coordinates. Displacement is absolute and changes by at most one cell
 // spacing per axis per step. Maintain at least one cell spacing to the x/y
@@ -47,6 +64,9 @@ class Advance {
 public:
     Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
             amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
+            AdvanceOptions const& options);
+    Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
+            amrex::DistributionMapping const& mapping, std::vector<Body> const& bodies,
             AdvanceOptions const& options);
     ~Advance();
 
@@ -65,6 +85,11 @@ public:
     // on the next trial, accept or reject. All ranks make the same decision.
     AdvanceReport trial(double dt, Vec const& displacement, Vec const& wall_velocity,
                         Rotor const& rotor = {});
+    // A single transaction and one pressure solve cover the entire level.
+    // All ranks supply the same body definitions, motions and control data.
+    AdvanceReport initialize_bodies(double dt, std::vector<BodyMotion> const& motions);
+    AdvanceReport advance_bodies(double dt, std::vector<BodyMotion> const& motions);
+    AdvanceReport trial_bodies(double dt, std::vector<BodyMotion> const& motions);
     bool has_trial() const noexcept;
     amrex::MultiFab const& trial_tags() const;
     amrex::MultiFab const& trial_velocity() const;
@@ -89,6 +114,22 @@ public:
     amrex::MultiFab const& velocity() const;
     amrex::MultiFab const& pressure() const;
     amrex::Array<amrex::MultiFab,3> const& flux() const;
+    std::vector<BodyMotion> const& body_motions() const;
+    std::vector<BodyMotion> const& trial_body_motions() const;
+
+    // Collective. Each moment center is specified in the reference frame.
+    // Add only the corresponding translation, keeping rotor centers fixed.
+    std::vector<Loads> body_loads(std::vector<Vec> const& reference_centers,
+                                  ShearScheme scheme = ShearScheme::LinearFit) const;
+    std::vector<Loads> trial_body_loads(std::vector<Vec> const& reference_centers,
+                                        ShearScheme scheme = ShearScheme::LinearFit) const;
+
+    // Collective projected areas of the Cartesian forcing layer for
+    // legacy translation coefficients. Computed only when requested.
+    std::vector<Vec> body_projected_areas() const;
+    std::vector<Vec> trial_body_projected_areas() const;
+
+    // These three convenience accessors apply to single-body instances.
     Vec const& displacement() const;
     Vec const& wall_velocity() const;
     Rotor const& rotor() const;

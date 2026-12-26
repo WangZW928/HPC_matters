@@ -26,6 +26,11 @@ struct CouplingOptions {
         if (legacy_force_scaling && structure.rotation_axis != -1) {
             throw std::invalid_argument("Legacy FSI force scaling requires translation");
         }
+        validate_controls();
+    }
+
+    void validate_controls() const
+    {
         if (!detail::finite_structure_vector(center) || iterations <= 0 ||
             !std::isfinite(tolerance) || tolerance <= 0 ||
             !(relaxation > 0 && relaxation <= 1.2)) {

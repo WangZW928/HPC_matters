@@ -1,5 +1,5 @@
 #include "AVWiSIBAdvance.H"
-#include "AVWiSIBCoupling.H"
+#include "AVWiSIBMultiCoupling.H"
 #include "AVWiSIBLoads.H"
 #include "AVWiSIBShaft.H"
 #include "AVWiSIBSurface.H"
@@ -23,6 +23,7 @@
 #include <locale>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -34,7 +35,8 @@ namespace {
 using namespace avwis::ibm;
 
 struct Config {
-    std::string surface, output, plot_dir;
+    std::string surface, output, plot_dir, id;
+    Vec offset{};
     Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
     std::array<int,3> n_cell;
     AdvanceOptions advance;
@@ -89,51 +91,55 @@ double angular_frequency(Config const& config)
     return has_motion(config.motion_amplitude) ? 2*std::acos(-1.0)/config.motion_period : 0;
 }
 
-Config read_config()
+Config read_config(std::string const& name)
 {
-    amrex::ParmParse const inputs("ibm");
+    amrex::ParmParse const global("ibm");
+    amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
     Config config{};
+    config.id = name.empty() ? "body" : name;
+    if (inputs.contains("offset")) config.offset = read_vector<double>(inputs,"offset");
     read_scalar(inputs,"surface",config.surface);
     read_scalar(inputs,"output",config.output);
-    config.prob_lo = read_vector<double>(inputs,"prob_lo");
-    config.prob_hi = read_vector<double>(inputs,"prob_hi");
+    config.prob_lo = read_vector<double>(global,"prob_lo");
+    config.prob_hi = read_vector<double>(global,"prob_hi");
     config.moment_center = read_vector<double>(inputs,"moment_center");
-    config.n_cell = read_vector<int>(inputs,"n_cell");
+    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.offset[d];
+    config.n_cell = read_vector<int>(global,"n_cell");
     if (inputs.contains("motion_amplitude")) {
         config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
     }
     read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
-    read_scalar(inputs,"max_grid_size",config.max_grid_size,false);
-    read_scalar(inputs,"steps",config.steps);
-    read_scalar(inputs,"stationary_increment",config.advance.stationary_increment,false);
-    read_scalar(inputs,"persistent_increment",config.advance.persistent_increment,false);
+    read_scalar(global,"max_grid_size",config.max_grid_size,false);
+    read_scalar(global,"steps",config.steps);
+    read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
+    read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
     if (config.advance.stationary_increment && config.advance.persistent_increment) {
         throw std::runtime_error("IBM increment modes are mutually exclusive");
     }
     if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
         throw std::runtime_error("IBM stationary_increment requires a fixed body");
     }
-    read_scalar(inputs,"dt",config.dt);
+    read_scalar(global,"dt",config.dt);
     read_scalar(inputs,"reference_area",config.reference_area);
     std::string shear = "linear_fit";
-    read_scalar(inputs,"shear_scheme",shear,false);
+    read_scalar(global,"shear_scheme",shear,false);
     if (shear == "quadratic") {
         config.shear_scheme = ShearScheme::Quadratic;
     } else if (shear != "linear_fit") {
         throw std::runtime_error("ibm.shear_scheme requires linear_fit or quadratic");
     }
-    bool const plot_requested = inputs.contains("plot_interval") || inputs.contains("plot_dir");
+    bool const plot_requested = global.contains("plot_interval") || global.contains("plot_dir");
     if (plot_requested) {
-        read_scalar(inputs,"plot_interval",config.plot_interval);
-        read_scalar(inputs,"plot_dir",config.plot_dir);
+        read_scalar(global,"plot_interval",config.plot_interval);
+        read_scalar(global,"plot_dir",config.plot_dir);
         if (config.plot_interval <= 0 || config.plot_dir.empty()) {
             throw std::runtime_error("IBM plots require a positive interval and a new plot directory");
         }
     }
-    read_scalar(inputs,"inlet_velocity",config.advance.inlet_velocity,false);
-    read_scalar(inputs,"viscosity",config.advance.viscosity,false);
-    read_scalar(inputs,"projection_tolerance",config.advance.projection_tolerance,false);
-    read_scalar(inputs,"projection_max_iterations",config.advance.projection_max_iterations,false);
+    read_scalar(global,"inlet_velocity",config.advance.inlet_velocity,false);
+    read_scalar(global,"viscosity",config.advance.viscosity,false);
+    read_scalar(global,"projection_tolerance",config.advance.projection_tolerance,false);
+    read_scalar(global,"projection_max_iterations",config.advance.projection_max_iterations,false);
     if (inputs.contains("rotor_omega")) {
         config.rotor.enabled = true;
         config.rotor.center = config.moment_center;
@@ -177,10 +183,10 @@ Config read_config()
         read_scalar(inputs,"mu_s",structure.mu_s);
         read_scalar(inputs,"damp",structure.damp);
         read_scalar(inputs,"red_vel",structure.red_vel,fsi != 0);
-        read_scalar(inputs,"str",model.iterations,false);
-        read_scalar(inputs,"str_tol",model.tolerance,false);
-        read_scalar(inputs,"relaxation",model.relaxation,false);
-        read_scalar(inputs,"aitken",model.aitken,false);
+        read_scalar(global,"str",model.iterations,false);
+        read_scalar(global,"str_tol",model.tolerance,false);
+        read_scalar(global,"relaxation",model.relaxation,false);
+        read_scalar(global,"aitken",model.aitken,false);
         if (fsi) {
             structure.dgf = read_vector<int>(inputs,"dgf");
             if (inputs.contains("initial_displacement")) {
@@ -205,16 +211,13 @@ Config read_config()
         model.validate();
         if (!config.initial.finite()) throw std::invalid_argument("Non-finite FSI initial state");
     }
-    read_scalar(inputs,"restart",config.restart,false);
-    read_scalar(inputs,"checkpoint",config.checkpoint,false);
-    if ((inputs.contains("checkpoint") && config.checkpoint.empty()) ||
-        (inputs.contains("restart") && config.restart.empty()) ||
+    read_scalar(global,"restart",config.restart,false);
+    read_scalar(global,"checkpoint",config.checkpoint,false);
+    if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
+        (global.contains("restart") && config.restart.empty()) ||
         (!config.restart.empty() && config.restart == config.checkpoint)) {
         throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
     }
-    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
-    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
-
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
     if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
@@ -244,7 +247,11 @@ SurfaceSearch load_surface(Config const& config)
     std::optional<SurfaceSearch> search;
     std::string error;
     try {
-        search.emplace(read_ucd(config.surface));
+        auto mesh = read_ucd(config.surface);
+        for (auto& point : mesh.points) {
+            for (int d = 0; d < 3; ++d) point[d] += config.offset[d];
+        }
+        search.emplace(std::move(mesh));
         if (!search->closed()) throw std::runtime_error("IBM body surface must be closed");
         if (config.rotor.enabled) {
             double const radius = config.rotor.radius(search->surface());
@@ -349,8 +356,8 @@ std::string save_history(History const& h)
     return os.str();
 }
 
-History restore_history(std::string const& text, Config const& c, Advance const& fluid,
-                        amrex::Geometry const& geometry)
+History restore_history(std::string const& text, Config const& c, BodyMotion const& fluid,
+                        Vec const& area)
 {
     std::istringstream in(text);
     in.imbue(std::locale::classic());
@@ -377,14 +384,14 @@ History restore_history(std::string const& text, Config const& c, Advance const&
     }
     in >> std::ws;
     if (!in.eof()) throw std::runtime_error("Trailing IBM history data");
-    if (legacy && *h.load.projected_area != legacy_projected_area(geometry,fluid.tags())) {
+    if (legacy && *h.load.projected_area != area) {
         throw std::runtime_error("Legacy FSI projected area disagrees with checkpoint geometry");
     }
     if (c.coupling) {
         auto const& body = h.structure.accepted;
         auto const r = structure_rotor(*c.coupling,body);
-        auto const& f = fluid.rotor();
-        if (body.displacement != fluid.displacement() || body.velocity != fluid.wall_velocity() ||
+        auto const& f = fluid.rotor;
+        if (body.displacement != fluid.displacement || body.velocity != fluid.wall_velocity ||
             r.enabled != f.enabled || r.axis != f.axis || r.angle != f.angle ||
             r.omega != f.omega || r.center != f.center) {
             throw std::runtime_error("FSI and fluid checkpoint states disagree");
@@ -532,10 +539,92 @@ void write_plot(Config const& config, amrex::Geometry const& geometry, Advance c
     WriteSingleLevelPlotfile(filename.str(),plot,{"u","v","w","p","ib_tag","div"},geometry,time,step);
 }
 
+std::vector<Config> read_bodies()
+{
+    amrex::ParmParse const global("ibm");
+    std::vector<std::string> names;
+    if (global.contains("bodies")) {
+        global.getarr("bodies",names);
+        if (names.size() < 2) throw std::invalid_argument("ibm.bodies requires at least two names");
+    } else {
+        names.emplace_back();
+    }
+    std::vector<Config> result;
+    std::set<std::string> ids, paths;
+    for (auto const& name : names) {
+        if ((names.size() > 1 && name.empty()) || !ids.insert(name).second ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+                != std::string::npos) {
+            throw std::invalid_argument("IBM body names must be distinct identifiers");
+        }
+        auto c = read_config(name);
+        if (!paths.insert(c.output).second) throw std::invalid_argument("IBM bodies require distinct outputs");
+        result.push_back(std::move(c));
+    }
+    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
+    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
+    return result;
+}
+
+std::string pack(std::vector<std::string> const& parts)
+{
+    if (parts.size() == 1) return parts.front();
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << "bodies-v1";
+    for (auto const& entry : parts) text << ' ' << std::quoted(entry);
+    return text.str();
+}
+
+std::vector<std::string> unpack(std::string const& text, std::size_t count)
+{
+    if (count == 1) return {text};
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    std::string version;
+    input >> version;
+    std::vector<std::string> parts(count);
+    for (auto& entry : parts) input >> std::quoted(entry);
+    if (!input || version != "bodies-v1") throw std::runtime_error("Invalid IBM body histories");
+    input >> std::ws;
+    if (!input.eof()) throw std::runtime_error("Trailing IBM body histories");
+    return parts;
+}
+
 void run()
 {
-    Config const config = read_config();
-    SurfaceSearch const search = load_surface(config);
+    auto const configs = read_bodies();
+    auto const& config = configs.front();
+    auto const count = configs.size();
+    std::vector<SurfaceSearch> searches;
+    searches.reserve(count);
+    std::vector<Body> bodies;
+    std::vector<CouplingOptions> models;
+    std::vector<Vec> centers;
+    std::vector<std::string> signatures;
+    std::vector<ShaftStep> shafts;
+    std::vector<StructureHistory> history(count);
+    std::vector<BodyLoad> loads(count);
+    bool need_areas = false;
+    CouplingOptions controls;
+    for (auto const& c : configs) {
+        if (c.coupling) {
+            controls = *c.coupling;
+            controls.structure = {};
+            controls.legacy_force_scaling = false;
+            break;
+        }
+    }
+    for (auto const& c : configs) {
+        searches.emplace_back(load_surface(c));
+        bodies.push_back({c.id,&searches.back()});
+        models.push_back(c.coupling.value_or(controls));
+        models.back().center = c.moment_center;
+        need_areas = need_areas || models.back().legacy_force_scaling;
+        centers.push_back(c.moment_center);
+        signatures.push_back(signature(c));
+        shafts.push_back(ShaftStep{c.rotor});
+    }
     auto const& n = config.n_cell;
     amrex::Box const domain({0,0,0},{n[0]-1,n[1]-1,n[2]-1});
     auto const& lo = config.prob_lo;
@@ -547,75 +636,96 @@ void run()
     amrex::BoxArray boxes(domain);
     boxes.maxSize(config.max_grid_size);
     amrex::DistributionMapping const distribution(boxes);
-    Advance advance(geometry,boxes,distribution,search,config.advance);
+    Advance advance(geometry,boxes,distribution,bodies,config.advance);
     std::optional<amrex::MultiFab> plot;
     if (config.plot_interval > 0) {
         create_plot_directory(config.plot_dir);
         plot.emplace(boxes,distribution,6,0);
     }
-    History h;
-    h.structure.accepted = config.initial;
-    h.structure.previous = config.initial;
-    for (int d = 0; d < 3; ++d) {
-        h.structure.previous.displacement[d] -= config.dt*config.initial.velocity[d];
-    }
     int first = 0;
-    ShaftStep shaft{config.rotor};
+    auto const key = pack(signatures);
     if (!config.restart.empty()) {
-        auto const saved = advance.restart(config.restart,signature(config));
-        h = restore_history(saved,config,advance,geometry);
-        first = h.step+1;
-        if (config.rotor.enabled) shaft.rotor = advance.rotor();
+        auto const saved = unpack(advance.restart(config.restart,key),count);
+        auto const area = need_areas ? advance.body_projected_areas() : std::vector<Vec>{};
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& motion = advance.body_motions()[i];
+            auto const h = restore_history(saved[i],configs[i],motion,need_areas ? area[i] : Vec{});
+            if (i && first != h.step+1) throw std::runtime_error("Mismatched IBM restart steps");
+            first = h.step+1;
+            history[i] = h.structure;
+            loads[i] = h.load;
+            if (configs[i].rotor.enabled) shafts[i].rotor = motion.rotor;
+        }
+    } else {
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& initial = configs[i].initial;
+            history[i].accepted = initial;
+            history[i].previous = initial;
+            for (int d = 0; d < 3; ++d) {
+                history[i].previous.displacement[d] -= config.dt*initial.velocity[d];
+            }
+        }
     }
-    bool const legacy = config.coupling && config.coupling->legacy_force_scaling;
-    Csv output(config.output,config.rotor.enabled,config.coupling.has_value(),legacy);
-
+    std::vector<Csv> outputs;
+    outputs.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        auto const& c = configs[i];
+        outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),models[i].legacy_force_scaling);
+    }
     double const inlet = config.advance.inlet_velocity;
-    double const force_scale = 0.5*config.reference_area*inlet*inlet;
-    double const radius = std::sqrt(config.reference_area/std::acos(-1.0));
+    std::vector<BodyMotion> prescribed(count);
     for (int step = first; ; ++step) {
         double const time = step*config.dt;
-        auto motion = motion_at(config,time);
-        CouplingReport report;
-        if (config.coupling && step > 0) {
-            report = couple(advance,geometry,search,config.advance.viscosity,config.shear_scheme,
-                            *config.coupling,config.dt,h.structure,h.load);
-        } else {
-            Rotor rotor = shaft.rotor;
-            if (config.coupling) {
-                auto const& body = h.structure.accepted;
-                motion = {structure_center(*config.coupling,body),body.displacement,body.velocity};
-                rotor = structure_rotor(*config.coupling,body);
-            } else if (step > 0 && config.rotor.enabled) {
-                std::optional<double> torque;
-                if (config.inertia > 0 && h.step >= config.rotor_hold_steps) torque = h.load.moment[0];
-                shaft = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,torque);
-                rotor = shaft.rotor;
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& c = configs[i];
+            if (c.coupling) {
+                if (step == 0) prescribed[i] = {c.initial.displacement,c.initial.velocity,
+                                                structure_rotor(models[i],c.initial)};
+                continue;
             }
-            report.flow = step == 0
-                ? advance.initialize(config.dt,motion.displacement,motion.velocity,rotor)
-                : advance.advance(config.dt,motion.displacement,motion.velocity,rotor);
-            report.loads = integrate_loads(geometry,search,motion.displacement,motion.velocity,
-                motion.position,advance.tags(),advance.velocity(),advance.pressure(),
-                config.advance.viscosity,config.shear_scheme,advance.rotor());
-            h.load = BodyLoad::total(report.loads);
-            if (legacy) h.load.projected_area = legacy_projected_area(geometry,advance.tags());
+            if (step > 0 && c.rotor.enabled) {
+                std::optional<double> torque;
+                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) torque = loads[i].moment[0];
+                shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
+            }
+            auto const motion = motion_at(c,time);
+            prescribed[i] = {motion.displacement,motion.velocity,shafts[i].rotor};
         }
-        if (config.coupling) {
-            auto const& body = h.structure.accepted;
-            motion = {structure_center(*config.coupling,body),body.displacement,body.velocity};
+        MultiCouplingReport report;
+        if (step == 0) {
+            report.flow = advance.initialize_bodies(config.dt,prescribed);
+            report.loads = advance.body_loads(centers,config.shear_scheme);
+            auto const area = need_areas ? advance.body_projected_areas() : std::vector<Vec>{};
+            for (std::size_t i = 0; i < count; ++i) {
+                loads[i] = BodyLoad::total(report.loads[i]);
+                if (models[i].legacy_force_scaling) loads[i].projected_area = area[i];
+            }
+        } else {
+            report = couple_bodies(advance,config.shear_scheme,models,prescribed,config.dt,history,loads);
         }
-        h.step = step;
-        output.append(step,time,motion,report,force_scale,inlet,radius,shaft,
-                      config.coupling ? &h.structure.accepted : nullptr,h.load.projected_area);
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& c = configs[i];
+            auto const& state = advance.body_motions()[i];
+            Motion motion{c.moment_center,state.displacement,state.wall_velocity};
+            for (int d = 0; d < 3; ++d) motion.position[d] += state.displacement[d];
+            CouplingReport const one{report.flow,report.loads[i],report.iterations,report.residual};
+            double const scale = 0.5*c.reference_area*inlet*inlet;
+            double const radius = std::sqrt(c.reference_area/std::acos(-1.0));
+            outputs[i].append(step,time,motion,one,scale,inlet,radius,shafts[i],
+                              c.coupling ? &history[i].accepted : nullptr,loads[i].projected_area);
+        }
         if (plot && (step%config.plot_interval == 0 || step == config.steps)) {
             write_plot(config,geometry,advance,step,time,*plot);
         }
         if (step == config.steps) break;
     }
-    output.close();
+    for (auto& output : outputs) output.close();
     if (!config.checkpoint.empty()) {
-        advance.checkpoint(config.checkpoint,signature(config),save_history(h));
+        std::vector<std::string> saved;
+        for (std::size_t i = 0; i < count; ++i) {
+            saved.push_back(save_history({config.steps,history[i],loads[i]}));
+        }
+        advance.checkpoint(config.checkpoint,key,pack(saved));
     }
 }
 
