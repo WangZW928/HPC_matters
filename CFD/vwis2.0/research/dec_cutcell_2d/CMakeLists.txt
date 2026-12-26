@@ -15,6 +15,7 @@ add_executable(remap remap.cpp)
 target_compile_features(remap PRIVATE cxx_std_17)
 target_link_libraries(remap PRIVATE AMReX::amrex_2d)
 add_test(NAME remap COMMAND remap)
+add_test(NAME remap_clipping COMMAND remap compare=1)
 
 option(DEC_HYBRID_TESTS "Run Python hybrid projection tests with NumPy and SciPy" OFF)
 if(DEC_HYBRID_TESTS)

@@ -2,6 +2,7 @@
 // test: the in-plane velocity is prescribed and the third component is advected.
 #include <AMReX.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_ParmParse.H>
 #include "geometry.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 
 namespace dec {
 namespace {
@@ -98,10 +100,13 @@ std::array<Point,4> reconstruct(const std::vector<Piece>& parts, int id, int n)
 struct Diagnostics {
     int entered=0, retired=0;
     double volume_error=0, momentum_error=0, affine_error=0, constant_error=0;
+    double relative_error=0, worst_fraction=0;
+    int worst_step=0, worst_cell=-1;
+    double fitted=0, flat=0;
 };
 
 void transfer(const std::vector<Piece>& old, std::vector<Piece>& next, int n,
-              Point shift, Diagnostics& stats)
+              Point shift, int step, bool clip_smaller, Diagnostics& stats)
 {
     require(std::max(std::abs(shift.x),std::abs(shift.y))*n<1.,"step exceeds remap stencil");
     std::vector<double> received(next.size());
@@ -111,10 +116,17 @@ void transfer(const std::vector<Piece>& old, std::vector<Piece>& next, int n,
         auto slopes=reconstruct(old,i,n);
         Polygon moved=p.shape;
         for (Point& x:moved) x=x+shift;
+        // Both boxes and both polygons below are in end-of-step coordinates.
+        Cell const source{Point{double(i%n)/n,double(i/n)/n}+shift,1./n};
         double sent=0;
         neighbors(i,n,1,[&](int j, int x, int y) {
             Cell target{{double(x)/n,double(y)/n},1./n};
-            auto overlap=target.intersect(moved);
+            // Intersect from the smaller wet side. In particular, a tiny
+            // receiver contained in one source then keeps its original
+            // vertices instead of recomputing them from a long donor edge.
+            auto const& q=next[j];
+            bool const from_target=clip_smaller && q.volume>0 && q.volume<p.volume;
+            auto overlap=from_target ? source.intersect(q.shape) : target.intersect(moved);
             double w=area(overlap);
             if (!w) return;
             require(next[j].volume>0,"momentum sent into dry cell");
@@ -131,7 +143,14 @@ void transfer(const std::vector<Piece>& old, std::vector<Piece>& next, int n,
         stats.entered+=!old[i].volume && q.volume>0;
         stats.retired+=old[i].volume>0 && !q.volume;
         require(!q.volume || received[i]>0,"new wet cell without donor");
-        stats.volume_error=std::max(stats.volume_error,n*n*std::abs(received[i]-q.volume));
+        double const mismatch=std::abs(received[i]-q.volume);
+        stats.volume_error=std::max(stats.volume_error,n*n*mismatch);
+        if (q.volume>0 && mismatch/q.volume>stats.relative_error) {
+            stats.relative_error=mismatch/q.volume;
+            stats.worst_fraction=n*n*q.volume;
+            stats.worst_step=step;
+            stats.worst_cell=i;
+        }
     }
 }
 
@@ -143,7 +162,7 @@ std::array<double,4> totals(const std::vector<Piece>& pieces)
     return sum;
 }
 
-double round_trip(int n)
+Diagnostics round_trip(int n, bool clip_smaller)
 {
     Point const start{.503,.497}, speed{.71,.34};
     int const leg=n/8;
@@ -157,7 +176,7 @@ double round_trip(int n)
         double t=.05*std::min(step,2*leg-step)/leg;
         Point center=start+speed*t;
         auto next=geometry(n,center);
-        transfer(state,next,n,center-current,stats);
+        transfer(state,next,n,center-current,step,clip_smaller,stats);
         auto const sum=totals(next);
         for (int k=0; k<4; ++k)
             stats.momentum_error=std::max(stats.momentum_error,std::abs(sum[k]-initial[k]));
@@ -178,14 +197,20 @@ double round_trip(int n)
     }
     fitted=std::sqrt(fitted/initial[0]);
     flat=std::sqrt(flat/initial[0]);
-    std::cout<<n<<','<<2*leg<<','<<stats.entered<<','<<stats.retired<<','<<stats.volume_error
-             <<','<<stats.momentum_error<<','<<stats.constant_error<<','<<stats.affine_error
-             <<','<<fitted<<','<<flat<<'\n';
+    stats.fitted=fitted;
+    stats.flat=flat;
     require(stats.entered==stats.retired && stats.entered>0,"missing wet/dry transitions");
     require(stats.volume_error<1.e-11 && stats.momentum_error<1.e-12,"conservative overlap");
     require(stats.constant_error<1.e-8 && stats.affine_error<1.e-8,"linear reproduction");
     require(fitted>0 && fitted<flat && std::isfinite(flat),"quadratic reconstruction control");
-    return fitted;
+    return stats;
+}
+
+void print_result(int n, Diagnostics const& stats)
+{
+    std::cout<<n<<','<<n/4<<','<<stats.entered<<','<<stats.retired<<','<<stats.volume_error
+             <<','<<stats.momentum_error<<','<<stats.constant_error<<','<<stats.affine_error
+             <<','<<stats.fitted<<','<<stats.flat;
 }
 } // namespace
 } // namespace dec
@@ -196,13 +221,38 @@ int main(int argc, char** argv)
     int status=0;
     try {
         dec::require(amrex::ParallelDescriptor::NProcs()==1,"single rank only");
-        std::cout<<std::setprecision(15)
-                 <<"n,steps,entered,retired,volume_error,momentum_error,constant_max,affine_max,quadratic_rms,flat_rms\n";
-        double previous=dec::round_trip(16);
-        for (int n:{32,64}) {
-            double error=dec::round_trip(n);
-            dec::require(error<previous,"quadratic refinement");
-            previous=error;
+        bool compare=false;
+        amrex::ParmParse().query("compare",compare);
+        std::cout<<std::setprecision(15);
+        if (compare) std::cout<<"clipping,";
+        std::cout<<"n,steps,entered,retired,volume_error,momentum_error,constant_max,affine_max,quadratic_rms,flat_rms";
+        if (compare) std::cout<<",relative_area,worst_fraction,step,i,j";
+        std::cout<<'\n';
+        double previous=std::numeric_limits<double>::infinity();
+        double previous_smaller=previous;
+        for (int n=16; n<=(compare ? 128 : 64); n*=2) {
+            auto print=[&](char const* method, dec::Diagnostics const& stats) {
+                if (compare) std::cout<<method<<',';
+                dec::print_result(n,stats);
+                if (compare) std::cout<<','<<stats.relative_error<<','<<stats.worst_fraction
+                                      <<','<<stats.worst_step<<','<<stats.worst_cell%n<<','<<stats.worst_cell/n;
+                std::cout<<'\n';
+            };
+            auto const original=dec::round_trip(n,false);
+            print("source",original);
+            dec::require(original.fitted<previous,"quadratic refinement");
+            previous=original.fitted;
+            if (compare) {
+                auto const smaller=dec::round_trip(n,true);
+                print("smaller",smaller);
+                dec::require(smaller.fitted<previous_smaller && smaller.entered==original.entered &&
+                             smaller.retired==original.retired,"paired refinement");
+                dec::require(smaller.relative_error<1.e-11 && smaller.constant_error<1.e-11 &&
+                             smaller.affine_error<1.e-11,"small wet cell accuracy");
+                dec::require(std::abs(smaller.fitted-original.fitted)<1.e-12 &&
+                             std::abs(smaller.flat-original.flat)<1.e-12,"changed quadratic solution");
+                previous_smaller=smaller.fitted;
+            }
         }
     } catch (std::exception const& error) {
         std::cerr<<error.what()<<'\n';
