@@ -165,15 +165,15 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 
 | `ibm.` 参数 | 含义 |
 | --- | --- |
-| `moment_center`、`reference_area` | 轴心和扫掠面积 $\pi R^2$。半径取顶点至轴线的最大距离。输入面积的相对误差须在 $10^{-6}$ 内 |
+| `moment_center`、`reference_area` | 对 x 轴转子，给出轴心和扫掠面积 $\pi R^2$。半径取顶点至轴线的最大距离。输入面积的相对误差须在 $10^{-6}$ 内 |
 | `rotor_omega`、`rotor_angle` | 指定角速度即启用旋转，零值也有效。角速度用 rad/时间单位，初始转角用 rad，默认转角为零。不可同时平移或使用 `stationary_increment` |
 | `rotor_inertia` | 省略时保持给定转速。指定正转动惯量时，流体转矩反馈给转轴。密度取 1，惯量和阻尼须与流体单位一致 |
 | `generator_damping` | 需同时指定转动惯量。非负线性阻尼，默认零。仅模拟转轴上的阻力矩 |
 | `rotor_hold_steps` | 有惯量时先按初速运行的步数，默认 1，最小 1。设为 $m$ 时，首次在第 $m+1$ 步用第 $m$ 步的流体转矩改变转速。第 0 步投影载荷不反馈 |
 
-叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
+x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
 
-转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的旧转矩和按中点转速计算的阻尼耗功。前者与本行瞬时转矩相差一个时间层。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的旧转矩和按中点转速计算的阻尼耗功。前者与本行瞬时转矩相差一个时间层。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
 
 短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
 
@@ -183,6 +183,14 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_study.py" \
 ~~~
 
 [风力机开发计划](../../../_Docs/风力机开发计划.md)列出起转对照、尚未通过的物理验收和下一步工作。
+
+## 绕其他坐标轴规定转速
+
+`ibm.rotor_omega` 与 `ibm.rotdir=0/1/2` 组合，分别绕通过 `moment_center` 的 x、y、z 轴按右手规则转动。省略 `rotdir` 时沿用 x 轴。网格、来流和几何文件的坐标系保持不变，换轴时需检查扫掠半径和边界距离。原版 VWiS 两组轴心的区别见[节点转动复演](../../tests/legacy_replay/ROTATION_REPLAY.md)。
+
+绕 y、z 轴规定转速时，`reference_area` 取正值，供世界坐标系下的阻力与升力系数使用。CSV 在常规载荷列后追加 `rotor_angle`、`rotor_omega` 和 `torque_y` 或 `torque_z`。这两种模式不计算风机专用的尖速比、推力系数和功率系数，也不接受转子惯量、发电机阻尼或锁轴步数。需要由力矩解出角速度时，使用[结构转动](#受力平移与重启)的 `ibm.rfsi=1`。
+
+[换轴检查](../../tests/ibm/prescribed_axis_audit.py)比较非轴对称几何在初始角和预先旋转 UCD 下的受力。更换分块可以续算，更换转轴或中心需要重新启动。
 
 ## 圆柱输入和几何
 
@@ -214,6 +222,34 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_study.py" \
 python3 -B "$AVWIS_SOURCE/tests/ibm/thin_audit.py" \
     --exe "$AVWIS_BUILD/avwis_ibm_flow" --work-root "$AVWIS_RUN_ROOT"
 ~~~
+
+## 从 VWiS 导入 UCD 坐标
+
+[UCD 读取器](../../src/ibm/AVWiSIBSurface.cpp)按原版 `ImmersedBoundary::ReadUCD` 的顺序，先将文件中的顶点坐标除以正的特征长度，再加上物体的初始偏移。三轴均按 x、y、z 排列。设文件坐标为 $\mathbf X$，读入后参考位置为 $\mathbf x_0$，则
+
+$$
+\mathbf x_0=\mathbf X/L+\mathbf b.
+$$
+
+| VWiS 参数 | 当前输入 | 单位与取值 |
+| --- | --- | --- |
+| `-char_length_ibm` | `ibm.char_length_ibm` | $L$ 与 UCD 坐标同单位，默认 1。须为有限正数 |
+| `-CMx_c -CMy_c -CMz_c` | `ibm.offset` | $\mathbf b$ 按网格单位给出，默认三个分量均为零 |
+| `-x_c -y_c -z_c` 或旋转轴心 `-x_r -y_r -z_r` | `ibm.moment_center` | 以网格单位填写加偏移前的中心。若原版给的是世界坐标 $\mathbf c$，此处填 $\mathbf c-\mathbf b$ |
+
+读取器不自动旋转坐标轴。[圆柱复演](../../tests/legacy_replay/IBM_REPLAY.md)中，原版入口沿 K 轴，当前驱动的入口沿 x 轴。若沿用该复演的坐标约定，先将原版的 $(X,Y,Z)$ 变换为 $(Z,Y,-X)$，再按上表读入。偏移、中心和运动向量采用同一旋转。例如原版轴心 $(-0.25,0,0)$ 对应当前坐标 $(0,0,0.25)$。此旋转保持右手系，三角形连接顺序不变。
+
+若 UCD 采用毫米、网格采用米，原点平移至 $(2,0,0.5)$ 米，目标轴心为 $(2,0,1.5)$ 米，输入如下。
+
+~~~text
+ibm.char_length_ibm = 1000
+ibm.offset = 2 0 0.5
+ibm.moment_center = 0 0 1
+~~~
+
+多体算例分别写入各物体的前缀，如 `ibm.front.char_length_ibm` 和 `ibm.rear.offset`。原版的这组 UCD 换算参数作用于所有物体，复现时按体填写同一组数值。各体也可以使用不同的文件单位。原版 `CurvGrid::ReadGrid` 另用 `-chact_leng` 换算流体网格。本程序的 `prob_lo`、`prob_hi`、平移和结构位移均直接采用网格单位，`reference_area` 应按网格长度的平方给出。
+
+几何检查和包围盒树构建使用换算后的坐标。若换算产生无穷大、重复点或退化三角形，读入阶段即报错。重启校验使用换算后的顶点、定向连接关系和最终力矩中心。换用预处理文件时，这些数据须逐位一致，并保持其余续算参数匹配。[应用测试](../../tests/ibm/ucd_transform_audit.py)核对单体换算后跨分块续算、几何不匹配拒绝及双体独立单位下的流固耦合响应。
 
 ## 可选的载荷与面通量更新
 

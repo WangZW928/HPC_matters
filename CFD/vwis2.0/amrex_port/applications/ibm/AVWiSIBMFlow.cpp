@@ -38,7 +38,7 @@ using namespace avwis::ibm;
 
 struct Config {
     std::string surface, output, plot_dir, id;
-    Vec offset{};
+    UcdTransform transform;
     bool thin = false;
     Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
     std::array<int,3> n_cell;
@@ -132,7 +132,8 @@ Config read_config(std::string const& name)
     amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
     Config config{};
     config.id = name.empty() ? "body" : name;
-    if (inputs.contains("offset")) config.offset = read_vector<double>(inputs,"offset");
+    read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);
+    if (inputs.contains("offset")) config.transform.offset = read_vector<double>(inputs,"offset");
     read_scalar(inputs,"surface",config.surface);
     int thin = 0;
     read_scalar(inputs,"thin",thin,false);
@@ -142,7 +143,8 @@ Config read_config(std::string const& name)
     config.prob_lo = read_vector<double>(global,"prob_lo");
     config.prob_hi = read_vector<double>(global,"prob_hi");
     config.moment_center = read_vector<double>(inputs,"moment_center");
-    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.offset[d];
+    // The center is already in grid units and shares the body's translation.
+    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.transform.offset[d];
     config.n_cell = read_vector<int>(global,"n_cell");
     if (inputs.contains("motion_amplitude")) {
         config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
@@ -212,7 +214,14 @@ Config read_config(std::string const& name)
         config.rotor.center = config.moment_center;
         read_scalar(inputs,"rotor_omega",config.rotor.omega);
         read_scalar(inputs,"rotor_angle",config.rotor.angle,false);
+        // The same right-handed axis convention is used for rfsi below.
+        // The prescribed shaft defaults to the streamwise x direction.
+        read_scalar(inputs,"rotdir",config.rotor.axis,false);
         config.rotor.validate();
+        if (config.rotor.axis != 0 && (inputs.contains("rotor_inertia") ||
+            inputs.contains("generator_damping") || inputs.contains("rotor_hold_steps"))) {
+            throw std::invalid_argument("IBM generator and inertia options require the x-axis rotor");
+        }
         if (has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
             throw std::runtime_error("IBM rotor requires zero translation and moving-wall mode");
         }
@@ -360,7 +369,7 @@ Config read_config(std::string const& name)
     if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
         config.max_grid_size <= 0 || !positive(config.dt) ||
         !std::isfinite(config.steps*config.dt) || !positive(config.reference_area) ||
-        (config.rotor.enabled && !positive(force_scale*inlet)) ||
+        (config.rotor.enabled && config.rotor.axis == 0 && !positive(force_scale*inlet)) ||
         !positive(force_scale) || !positive(config.motion_period) ||
         !std::isfinite(config.advance.viscosity) || config.advance.viscosity < 0 ||
         !positive(config.advance.projection_tolerance) || config.advance.projection_max_iterations <= 0) {
@@ -385,20 +394,21 @@ SurfaceSearch load_surface(Config const& config)
     std::optional<SurfaceSearch> search;
     std::string error;
     try {
-        auto mesh = read_ucd(config.surface);
-        for (auto& point : mesh.points) {
-            for (int d = 0; d < 3; ++d) point[d] += config.offset[d];
-        }
-        search.emplace(std::move(mesh));
+        search.emplace(read_ucd(config.surface,config.transform));
         if (!search->closed() && !config.thin) throw std::runtime_error("IBM body surface must be closed");
         if (!search->closed() && !search->planar_sheet()) {
             throw std::runtime_error("An open thin IBM body must be planar");
         }
         if (config.rotor.enabled) {
             double const radius = config.rotor.radius(search->surface());
-            double const area = std::acos(-1.0)*radius*radius;
-            if (!positive(area) || std::abs(area-config.reference_area) > 1.e-6*area) {
-                throw std::runtime_error("IBM rotor reference_area must equal the swept disk area");
+            if (!positive(radius)) throw std::runtime_error("IBM rotor requires a positive swept radius");
+            // Only the x-axis turbine model normalizes thrust and power by
+            // a swept disk perpendicular to the imposed inlet velocity.
+            if (config.rotor.axis == 0) {
+                double const area = std::acos(-1.0)*radius*radius;
+                if (!positive(area) || std::abs(area-config.reference_area) > 1.e-6*area) {
+                    throw std::runtime_error("IBM rotor reference_area must equal the swept disk area");
+                }
             }
         }
         for (auto const& point : search->surface().points) {
@@ -467,6 +477,8 @@ std::string signature(Config const& c)
        << ' ' << c.rotor.omega << ' ' << c.inertia << ' ' << c.damping << ' ' << c.rotor_hold_steps;
     for (double x : c.moment_center) os << ' ' << x;
     for (double x : c.motion_amplitude) os << ' ' << x;
+    // Older prescribed rotors always used x. Preserve their signature.
+    if (c.rotor.enabled && c.rotor.axis != 0) os << " prescribed-axis-v1 " << c.rotor.axis;
     if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
     if (c.coupling) {
         auto const& m = *c.coupling;
@@ -529,6 +541,13 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
     if (legacy && *h.load.projected_area != area) {
         throw std::runtime_error("Legacy FSI projected area disagrees with checkpoint geometry");
     }
+    if (c.rotor.enabled) {
+        auto const& saved = fluid.rotor;
+        if (!saved.enabled || saved.axis != c.rotor.axis || saved.center != c.rotor.center ||
+            (c.inertia == 0 && saved.omega != c.rotor.omega)) {
+            throw std::runtime_error("IBM checkpoint shaft disagrees with configured rotor");
+        }
+    }
     if (c.coupling) {
         auto const& body = h.structure.accepted;
         auto const r = structure_rotor(*c.coupling,body);
@@ -544,7 +563,7 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
 
 class Csv {
 public:
-    Csv(std::string const& path, bool rotating, bool fsi, bool legacy, bool thin, LoadScheme method,
+    Csv(std::string const& path, Rotor const& rotor, bool fsi, bool legacy, bool thin, LoadScheme method,
         bool regular, bool cn, RegularTranslation translation)
         : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
           m_faces(method == LoadScheme::LegacyFaces), m_regular(regular), m_cn(cn),
@@ -562,8 +581,10 @@ public:
               "pressure_force_x,pressure_force_y,pressure_force_z,viscous_force_x,viscous_force_y,viscous_force_z,"
               "pressure_moment_x,pressure_moment_y,pressure_moment_z,viscous_moment_x,viscous_moment_y,viscous_moment_z,"
               "Cd,Cl";
-        if (rotating) {
-            header += ",rotor_angle,rotor_omega,torque_x,aero_power,torque_used,generator_power,tsr,Ct,Cp";
+        if (rotor.enabled) {
+            header += ",rotor_angle,rotor_omega,torque_";
+            header += "xyz"[rotor.axis];
+            if (rotor.axis == 0) header += ",aero_power,torque_used,generator_power,tsr,Ct,Cp";
         }
         if (fsi) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
         if (legacy) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
@@ -610,10 +631,14 @@ public:
             out << ',' << drag/force_scale << ',' << lift/force_scale;
             if (shaft.rotor.enabled) {
                 double const omega = shaft.rotor.omega;
-                double const torque = loads.pressure_moment[0]+loads.viscous_moment[0];
-                out << ',' << shaft.rotor.angle << ',' << omega << ',' << torque << ',' << torque*omega
-                    << ',' << shaft.torque_used << ',' << shaft.generator_power << ',' << omega*radius/inlet
-                    << ',' << drag/force_scale << ',' << torque*omega/(force_scale*inlet);
+                int const axis = shaft.rotor.axis;
+                double const torque = loads.pressure_moment[axis]+loads.viscous_moment[axis];
+                out << ',' << shaft.rotor.angle << ',' << omega << ',' << torque;
+                if (axis == 0) {
+                    out << ',' << torque*omega << ',' << shaft.torque_used << ',' << shaft.generator_power
+                        << ',' << omega*radius/inlet << ',' << drag/force_scale
+                        << ',' << torque*omega/(force_scale*inlet);
+                }
             }
             if (body) {
                 out << ',' << report.iterations << ',' << report.residual
@@ -870,7 +895,7 @@ void run()
     outputs.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto const& c = configs[i];
-        outputs.emplace_back(c.output,c.rotor.enabled,c.coupling.has_value(),
+        outputs.emplace_back(c.output,c.rotor,c.coupling.has_value(),
                              models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular,
                              c.advance.legacy_cn,c.advance.regular_translation);
     }
@@ -887,7 +912,7 @@ void run()
             }
             if (step > 0 && c.rotor.enabled) {
                 std::optional<double> torque;
-                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) torque = loads[i].moment[0];
+                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) torque = loads[i].moment[c.rotor.axis];
                 shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
             }
             auto const motion = motion_at(c,time);

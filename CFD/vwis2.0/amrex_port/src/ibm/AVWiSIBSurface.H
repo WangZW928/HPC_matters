@@ -24,8 +24,16 @@ struct Hit {
     int face;
 };
 
-/** Read ASCII AVS UCD triangle records, including the legacy VWiS preamble. */
-Surface read_ucd(std::string const& path);
+// ReadUCD uses grid_xyz = file_xyz / char_length + offset, without an
+// axis permutation. Apply the translation in grid units after scaling.
+struct UcdTransform {
+    double char_length = 1;
+    Vec offset{};
+};
+
+/** Read ASCII AVS UCD triangle records, including the legacy VWiS preamble.
+ *  SurfaceSearch checks the resulting geometry before building the BVH. */
+Surface read_ucd(std::string const& path, UcdTransform const& transform = {});
 
 class SurfaceSearch {
 public:

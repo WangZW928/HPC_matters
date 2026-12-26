@@ -65,7 +65,7 @@ centroid, velocity at the nodes and startup velocity history.
 | --- | --- |
 | `-rfsi`, `-rfsi_noIBsearch` | The legacy step returns before moving any nodes unless the first flag is enabled and the second is disabled. The AMReX rotor updates its search geometry. |
 | `-body`, `-rbody` | The legacy loop clears both masks, selects body 0 even when the rotating count is zero and selects subsequent bodies by index. The AMReX application configures each body separately. |
-| `-rotdir` | VWiS defaults to 1. AMReX `ibm.rfsi=1` requires `ibm.rotdir=0/1/2` for x/y/z. The prescribed `ibm.rotor_omega` driver uses x. |
+| `-rotdir` | VWiS defaults to 1. AMReX `ibm.rfsi=1` requires `ibm.rotdir=0/1/2` for x/y/z. The prescribed `ibm.rotor_omega` driver accepts the same selector and defaults to x. |
 | `-x_c,-y_c,-z_c` and `-x_r,-y_r,-z_r` | The fresh native geometry uses the first triplet. Restart switches to the second. The native force routine uses the second for moments. Set both equal to `ibm.moment_center` in a paired run. |
 | `-d_prescribed_rotation,-angvel,-ti_lastsave,-rs_fsi` | Prescribing the rate is on by default and `angvel` defaults to zero. The time offset enters the geometry even for torque-driven runs. AMReX `rfsi` advances both pose and wall speed using the solved angular state. |
 | `-Mx_a,-My_a,-Mz_a` | The equation uses all three correct components. The legacy `ang_rfsi.dat` z column adds `Mx_applied`. For this fixture it prints 1.1 while the equation uses 1.6. |
@@ -75,3 +75,54 @@ The harness calls the original functions directly. Its search counter
 does not test actual IBM interpolation, and the three-body dispatch cases
 use empty meshes. Agreement of the isolated methods does not establish
 a coupled rotating-flow or turbine validation.
+
+## AMReX prescribed speed
+
+The prescribed shaft and load-driven FSI modes share one rigid pose and
+wall field. Set `ibm.rotor_omega` for a prescribed angular speed. The
+alternative `ibm.rfsi=1` takes `ibm.initial_omega` and advances it with
+the measured and applied moments. The two inputs are mutually exclusive.
+
+In a new working directory, rotate the non-axisymmetric blade mesh about
+a fixed y-axis with a nonzero pivot.
+
+```sh
+python3 -B "$port/cases/ibm/make_rotor.py" rotor.ucd
+"$build/avwis_ibm_flow" "$port/cases/ibm/rotor.in" \
+  ibm.rotdir=1 ibm.rotor_omega=0.5 ibm.rotor_angle=0.07 \
+  "ibm.moment_center=0.035 -0.023 0.017" ibm.reference_area=1.7 \
+  ibm.steps=3 ibm.output=y.csv
+```
+
+The reference surface and pivot translate together by `ibm.offset`. At
+physical time t the pose uses the right-handed angle
+`rotor_angle + t * rotor_omega`. The wall field uses the signed
+analytical angular velocity. The torque is the selected component of the
+pressure plus viscous moment about the shifted pivot. The initial angle
+is measured in radians and the speed in radians per unit time.
+
+* Axis 0 retains the former x-axis convention, including the swept disk
+  area check, x-axis turbine columns, generator options and old checkpoint
+  signature. Both the omitted selector and explicit `ibm.rotdir=0` select
+  this path.
+* Axes 1 and 2 add only `rotor_angle`, `rotor_omega` and respectively
+  `torque_y` or `torque_z` to the ordinary load report. The input
+  `reference_area` must be positive and normalizes Cartesian x drag and y
+  lift. It need not equal the swept disk area. These runs still enforce a
+  positive swept radius, transverse clearance and tip motion of at most
+  one cell per step. The driver rejects `rotor_inertia`,
+  `generator_damping` and `rotor_hold_steps` for these axes. The inlet is
+  along x, so the shaft is transverse to the inflow and turbine efficiency
+  coefficients are omitted.
+
+The `avwis_ibm_prescribed_axis` test compares rotation of the original
+mesh with independently pre-rotated UCD nodes, exercises different block
+layouts on restart and checks incompatible axes, pivots and options.
+To test old x-axis checkpoints in both directions, use a build that
+predates the new selector.
+
+```sh
+python3 -B "$port/tests/ibm/prescribed_axis_audit.py" \
+  --exe "$build/avwis_ibm_flow" --legacy-x-exe "$old/avwis_ibm_flow" \
+  --work-root "$job"
+```

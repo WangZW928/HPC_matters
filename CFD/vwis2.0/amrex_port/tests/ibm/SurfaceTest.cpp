@@ -245,13 +245,13 @@ public:
         ::rmdir(m_directory);
     }
 
-    Surface read(std::string const& data) const
+    Surface read(std::string const& data, avwis::ibm::UcdTransform const& transform = {}) const
     {
         std::ofstream output(m_path);
         output << data;
         output.close();
         check(static_cast<bool>(output), "write UCD fixture");
-        return read_ucd(m_path);
+        return read_ucd(m_path,transform);
     }
 
 private:
@@ -274,6 +274,26 @@ void test_ucd()
           "VWiS UCD preamble");
 
     std::string const header = "4 2 0 0 0\n";
+    auto const data = header + nodes + cells;
+    auto const scaled = fixture.read(data,{2,{1,-3,0.25}});
+    check(scaled.faces == standard.faces && scaled.points.front() == Vec{1,-3,0.25} &&
+          scaled.points[2] == Vec{1.5,-2.5,0.25},"UCD scale then world translation");
+    SurfaceSearch const indexed(scaled);
+    auto const hit = indexed.nearest({1.25,-2.75,2});
+    check(close(hit.point,{1.25,-2.75,0.25}) && close(hit.distance,1.75) &&
+          close(std::abs(hit.normal[2]),1),"BVH did not use transformed UCD coordinates");
+    auto const inf = std::numeric_limits<double>::infinity();
+    for (double length : {0.,-1.,inf,std::numeric_limits<double>::quiet_NaN()}) {
+        check_throws<std::invalid_argument>([&] { fixture.read(data,{length,{}}); },
+                                            "UCD accepted invalid characteristic length");
+    }
+    check_throws<std::invalid_argument>([&] { fixture.read(data,{1,{0,inf,0}}); },
+                                        "UCD accepted nonfinite offset");
+    check_throws<std::runtime_error>([&] { fixture.read(data,{1.e-307,{1.79e308,0,0}}); },
+                                     "UCD accepted overflow after translation");
+    check_throws<std::invalid_argument>(
+        [&] { SurfaceSearch invalid(fixture.read(data,{1.e20,{1,1,1}})); },
+        "UCD accepted points that collapse after scaling");
     check_throws<std::runtime_error>([&] { fixture.read("4 -2 0 0 0\n" + nodes + cells); },
                                      "UCD accepted negative face count");
     check_throws<std::runtime_error>([&] { fixture.read(header + nodes); },

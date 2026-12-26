@@ -56,6 +56,10 @@ if (BUILD_TESTING)
     endif()
 
     avwis_ibm_test(avwis_ibm_surface tests/ibm/SurfaceTest.cpp)
+    add_test(NAME avwis_ibm_ucd_transform
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/ucd_transform_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_ucd_transform PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_surface_stats tests/ibm/SurfaceStatsTest.cpp)
     avwis_ibm_test(avwis_ibm_surface_output tests/ibm/SurfaceOutputTest.cpp
         ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/surface_output_audit.py"
@@ -163,6 +167,10 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_rotor PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_ibm_prescribed_axis
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/prescribed_axis_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_prescribed_axis PROPERTIES TIMEOUT 600)
     add_test(NAME avwis_ibm_cylinder
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/cylinder_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --quick)

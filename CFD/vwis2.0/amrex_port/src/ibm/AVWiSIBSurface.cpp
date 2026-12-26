@@ -54,7 +54,7 @@ bool read_record(std::istream& input, std::string& line)
     return false;
 }
 
-Surface parse_ucd(std::istream& input, std::string const& path)
+Surface parse_ucd(std::istream& input, std::string const& path, UcdTransform const& transform)
 {
     auto invalid = [&path](std::string const& message) {
         return std::runtime_error("UCD " + path + ": " + message);
@@ -100,6 +100,12 @@ Surface parse_ucd(std::istream& input, std::string const& path)
         }
         if (!point_ids.emplace(id, point).second) {
             throw invalid("duplicate node ID " + std::to_string(id));
+        }
+        for (int d = 0; d < 3; ++d) {
+            position[d] = position[d]/transform.char_length + transform.offset[d];
+        }
+        if (!finite(position)) {
+            throw invalid("non-finite transformed node " + std::to_string(id));
         }
         surface.points.push_back(position);
     }
@@ -411,13 +417,16 @@ Vec narrow(WideVec const& point)
 
 } // namespace
 
-Surface read_ucd(std::string const& path)
+Surface read_ucd(std::string const& path, UcdTransform const& transform)
 {
+    if (!std::isfinite(transform.char_length) || transform.char_length <= 0 || !finite(transform.offset)) {
+        throw std::invalid_argument("UCD requires finite positive char_length_ibm and finite offset");
+    }
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error("Cannot open UCD surface " + path);
     }
-    return parse_ucd(input, path);
+    return parse_ucd(input, path, transform);
 }
 
 SurfaceSearch::SurfaceSearch(Surface surface)
