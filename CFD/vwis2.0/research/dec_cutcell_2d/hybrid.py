@@ -188,7 +188,7 @@ def recover_velocity(end_cells, cells, faces, flux, dt):
 
 def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
                predictor=None, potential_scale=1., reference_flux=None,
-               return_velocity=False):
+               return_velocity=False, return_correction=False):
     check(order in (1, 2) and degree in (2, 3) and dt > 0, "invalid case")
     check(potential_scale > 0, "invalid potential scale")
     cells, faces, ndof, donors, end_cells = read_geometry(exe, n, center, shift)
@@ -321,4 +321,7 @@ def experiment(exe, n, center, shift, degree, dt=1.0, order=2, *,
     if return_velocity:
         accepted = {k: predicted[k]+v[0] for k, v in shared.items()}
         result['velocity'] = recover_velocity(end_cells, cells, faces, accepted, dt)
+    if return_correction:
+        flux = {k: v[0] for k, v in shared.items()}
+        result['correction'] = recover_velocity(end_cells, cells, faces, flux, dt)
     return result
