@@ -1,5 +1,7 @@
 # Original VWiS periodic Taylor–Green replay
 
+For the cylinder with IBM enabled, use the [IBM and structure replay guide](IBM_REPLAY.md).
+
 [Build guide](../../../_Docs/04_编译与运行.md) · [Time integration](../../../_Docs/verification/原生时间推进.md) · [Bump channel results](../../../_Docs/07_算例与计算结果.md#凸起通道的压力与出口) · [LES replay](#native-les-and-sgs-traction-replay)
 
 This fixture supplies analytic initial fields in the original PETSc restart format. The executable runs the original `main.C`, including `FlowSolver::Solve`, the PETSc SNES momentum solve, HYPRE pressure correction, projection, and native field output. The initial fields were generated for this test. No archived run was supplied.
@@ -25,7 +27,7 @@ The file with index zero contains the initial state. The legacy writer skips out
 
 ## Compatibility and acceptance
 
-The driver compiles legacy sources at `-O0` because several functions fall through without returning their declared error values. The compatibility header forwards PETSc 3.4 interfaces to PETSc 3.15.5. Its observers record SNES status and form the pressure residual directly from the HYPRE-assembled matrix and vectors. Build-only copies initialize dormant wall-function and LES handles and move the MPI-IO setter after the PETSc viewer type selection. The pressure and momentum discretizations remain in their original files.
+The driver compiles legacy sources at `-O0` because several functions fall through without returning their declared error values. The compatibility header forwards PETSc 3.4 interfaces to PETSc 3.15.5. Its observers record SNES status and form the pressure residual directly from the HYPRE-assembled matrix and vectors. Build-only copies initialize dormant wall-function, point-probe and LES handles and move the MPI-IO setter after the PETSc viewer type selection. The pressure and momentum discretizations remain in their original files.
 
 The fixture selects original AMG coarsening type 10. The AMG preconditioner performs its configured single cycle, with its internal tolerance set to zero so that the fixed cycle produces no erroneous convergence status. The outer GMRES tolerance remains (10^{-11}). If GMRES returns success above the independently recomputed threshold, a bounded retry centers the pressure iterate and solves the same matrix and right-hand side again. Up to 14 centered retries share the configured 300-iteration budget. The log records the uncorrected first residual, the accepted true residual, restart count, and all library status codes. Any nonzero status or unresolved relative residual fails the audit, including when the original executable still writes output. The audit exercises this behavior with a one-iteration pressure limit.
 

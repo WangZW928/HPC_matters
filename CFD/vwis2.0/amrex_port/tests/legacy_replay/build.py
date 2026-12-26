@@ -22,6 +22,9 @@ UNITS = (
 )
 
 PATCHES = {
+    "PointProbe.C": (
+        ("    d_npoints = 0;\n", "    d_npoints = 0;\n    d_savecoor = nullptr;\n    d_saveindx = nullptr;\n"),
+    ),
     "WallFunctions.C": (
         ("    d_object_name(object_name)\n",
          "    d_object_name(object_name), d_integration_buffer(nullptr), d_integration_buffer_rough(nullptr)\n"),

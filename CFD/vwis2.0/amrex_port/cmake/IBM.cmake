@@ -9,6 +9,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBInterpolation.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
+    src/ibm/AVWiSIBLegacyFaceLoads.cpp
     src/ibm/AVWiSIBLoads.cpp)
 add_library(avwis_ibm STATIC ${AVWIS_IBM_SOURCES})
 target_include_directories(avwis_ibm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ibm)
@@ -48,6 +49,7 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_interpolation tests/ibm/InterpolationTest.cpp)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
+    avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_multibody tests/ibm/MultiBodyTest.cpp)
     avwis_ibm_test(avwis_ibm_seam tests/ibm/SeamTest.cpp)
     avwis_ibm_test(avwis_ibm_multicoupling tests/ibm/MultiCouplingTest.cpp)
