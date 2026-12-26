@@ -8,6 +8,8 @@
 
 #include <vector>
 
+class MetricData;
+
 namespace avwis::ibm::detail {
 
 // Evaluate the same rigid field on the surface, cell centers and face centers.
@@ -121,7 +123,8 @@ ProjectionReport project_bodies(amrex::Geometry const& geometry, amrex::MultiFab
                                 amrex::Array<amrex::MultiFab,3>& flux, amrex::MultiFab& pressure,
                                 WallTable const& walls, double dt, double tolerance,
                                 int max_iterations, amrex::iMultiFab const* cuts = nullptr,
-                                amrex::Array<amrex::MultiFab,3> const* mobility = nullptr);
+                                amrex::Array<amrex::MultiFab,3> const* mobility = nullptr,
+                                MetricData const* stationary_metric = nullptr);
 
 } // namespace avwis::ibm::detail
 #endif
