@@ -41,7 +41,7 @@ def mask(n):
     return tuple(v*(n//2) for v in counts), faces*(n//2)/n**2
 
 
-def inspect(path, n, steps, scheme):
+def inspect(path, n, steps, scheme, *, refresh=False):
     rows = read(path, 0, steps, True)
     cn = scheme == "legacy_cn"
     extra = {"momentum_iterations", "momentum_residual"} if cn else set()
@@ -58,12 +58,17 @@ def inspect(path, n, steps, scheme):
               context+" changed mask or mirror fallback")
         close(r["wetted_area"], area, 1.e-12, context+" exposed Cartesian area")
         close(r["regular_projected"], int(k > 0), 0, context+" projection flag")
-        check(0 <= r["regular_rejected_stencils"] <= (counts[1] if k == 0 else 0),
-              context+" rejected triangles")
+        if refresh and k:
+            close(r["regular_rejected_stencils"], rows[0]["regular_rejected_stencils"],
+                  0, context+" fixed triangle count")
+        else:
+            check(0 <= r["regular_rejected_stencils"] <= (counts[1] if k == 0 else 0),
+                  context+" rejected triangles")
         close(r["inlet_flux"], 2., 1.e-13, context+" inlet")
         close(r["outlet_flux"], r["inlet_flux"], MASS_BALANCE_TOLERANCE, context+" outlet")
         check(r["wall_flux_error"] >= 0, context+" negative wall error")
-        close(r["wall_flux_error"], rows[0]["wall_flux_error"], 1.e-14, context+" inner flux drift")
+        if not refresh:
+            close(r["wall_flux_error"], rows[0]["wall_flux_error"], 1.e-14, context+" inner flux drift")
         if k:
             check(0 <= r["divergence"] <= EPS_DIVERGENCE and
                   r["initial_divergence"] >= r["divergence"] and

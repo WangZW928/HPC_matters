@@ -66,6 +66,9 @@ struct AdvanceOptions {
     int momentum_max_iterations = 40;
     RegularTranslation regular_translation = RegularTranslation::Disabled;
     bool surface_statistics = false; // Fixed single-body, uniform fluid projection only.
+    // Experimental static -fsi 0 control: resample the accepted velocity
+    // and refresh forced faces once per CN trial, with a fixed stencil.
+    bool regular_refresh = false;
 };
 
 struct AdvanceReport {
@@ -168,7 +171,7 @@ public:
     // Physical halos use prescribed inflow, extrapolated outflow velocity and
     // slip at y. The default pressure halo is odd about the zero-pressure
     // outlet. With legacy_regular, the outlet pressure has zero normal
-    // gradient. Except in MovingWall mode, forced velocities retain the
+    // gradient. Unless MovingWall or regular_refresh is selected, retain the
     // initial IBM interpolation. Both translation modes use the uniform
     // solid seed at startup. NativeReplay retains it throughout the run.
     amrex::MultiFab const& tags() const;

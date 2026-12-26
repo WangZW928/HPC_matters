@@ -189,6 +189,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     if (options.legacy_cn) {
         out << " legacy-cn-v1 " << options.momentum_tolerance << ' ' << options.momentum_max_iterations;
     }
+    if (options.regular_refresh) out << " regular-refresh-v1";
     if (options.regular_translation == RegularTranslation::MovingWall) out << " regular-moving-wall-v1";
     if (options.regular_translation == RegularTranslation::NativeReplay) out << " regular-native-replay-v1";
     if (options.legacy_regular) {

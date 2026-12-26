@@ -322,6 +322,11 @@ Config read_config(std::string const& name)
     } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
         throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
     }
+    int refresh = 0;
+    read_scalar(global,"regular_refresh",refresh,false);
+    if (refresh != 0 && refresh != 1) throw std::invalid_argument("ibm.regular_refresh requires 0 or 1");
+    config.advance.regular_refresh = refresh != 0;
+    if (refresh && fsi) throw std::invalid_argument("ibm.regular_refresh requires a stationary body");
     if (config.advance.legacy_regular && fsi) {
         if (!config.advance.legacy_cn || config.advance.projected_regular_start) {
             throw std::invalid_argument("regular translation requires legacy_cn and uniform startup");

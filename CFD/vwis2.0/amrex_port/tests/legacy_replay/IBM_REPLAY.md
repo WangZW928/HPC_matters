@@ -165,7 +165,7 @@ and makes no claim about the physical accuracy of either solution.
 
 ## Structure replay
 
-See the [native structure table](LEGACY_STRUCTURE.md), [time-level replay](HISTORY_REPLAY.md), [cylinder collision diagnostic](LEGACY_COLLISION.md), [rotation comparison](ROTATION_REPLAY.md), [translating cylinder](REGULAR_PROJECTION.md#translating-cylinder-with-a-fixed-mask) and [surface stresses](SURFACE_STATS.md) for separate checks of state, geometry and output.
+See the [native structure table](LEGACY_STRUCTURE.md), [time-level replay](HISTORY_REPLAY.md), [cylinder collision diagnostic](LEGACY_COLLISION.md), [rotation comparison](ROTATION_REPLAY.md), [translating cylinder](REGULAR_PROJECTION.md#translating-cylinder-with-a-fixed-mask), [independent coupling solve](REGULAR_ROOT.md) and [surface stresses](SURFACE_STATS.md) for separate checks of state, geometry and output.
 
 The structure test extracts five original C++ methods and the original
 `FSInfo` declaration into the work directory. A small host supplies scalar

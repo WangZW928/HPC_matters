@@ -80,10 +80,22 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_momentum_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_cn PROPERTIES TIMEOUT 300)
+    if (avwis_numpy_import_result STREQUAL "0")
+        add_test(NAME avwis_ibm_regular_refresh
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_refresh_audit.py"
+                --exe $<TARGET_FILE:avwis_ibm_flow> --controls-only --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_regular_refresh PROPERTIES TIMEOUT 300)
+    endif()
     add_test(NAME avwis_ibm_regular_fsi
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_fsi_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_regular_fsi PROPERTIES TIMEOUT 600)
+    avwis_ibm_test(avwis_ibm_regular_root tests/ibm/RegularRootTest.cpp
+        ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/regular_root_audit.py"
+        --probe $<TARGET_FILE:avwis_ibm_regular_root> --exe $<TARGET_FILE:avwis_ibm_flow>
+        --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(avwis_ibm_regular_root avwis_ibm_flow)
+    set_tests_properties(avwis_ibm_regular_root PROPERTIES TIMEOUT 600)
     avwis_ibm_test(avwis_ibm_mapped tests/ibm/MappedTest.cpp)
     avwis_ibm_test(avwis_ibm_stretch tests/ibm/StretchTest.cpp)
     avwis_ibm_test(avwis_ibm_mapped_loads tests/ibm/MappedLoadsTest.cpp)
