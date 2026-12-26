@@ -81,8 +81,9 @@ void validate_mapping_operator_config(MappingOperatorConfig const& config,
             throw std::runtime_error("M2 face_authoritative requires pressure_contract=instantaneous_pressure or incremental_pressure; time-converged physical pressure remain open");
         if (config.mapping_type == "analytic_shear" &&
             (config.shear_epsilon == 0.0 ||
-             config.analytic_parameters.stretch != amrex::Array<amrex::Real,3>{0,0,0}))
-            throw std::runtime_error("M2 face_authoritative currently requires nonzero affine analytic_shear (stretch=0 0 0)");
+             (config.pressure_contract == "instantaneous_pressure" &&
+              config.analytic_parameters.stretch != amrex::Array<amrex::Real,3>{0,0,0})))
+            throw std::runtime_error("M2 instantaneous pressure requires nonzero affine analytic_shear; incremental shear must be nonzero");
         if (config.mapping_type != "analytic_shear" && config.pressure_contract != "incremental_pressure")
             throw std::runtime_error("M2 Cartesian/orthogonal face_authoritative requires incremental_pressure");
         for (int d=0;d<3;++d)
@@ -285,7 +286,7 @@ void sync_metric_ucont_from_ucat(
         throw std::runtime_error("AVWiS orthogonal Ucat-to-Ucont requires one velocity ghost layer");
     }
     bool const conservative_interpolation = config.pressure_contract == "incremental_pressure" &&
-        config.mapping_type == "analytic_orthogonal" &&
+        (config.mapping_type == "analytic_orthogonal" || config.mapping_type == "analytic_shear") &&
         config.analytic_parameters.stretch != amrex::Array<amrex::Real,3>{0,0,0};
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         if (ucont[dir] == nullptr) throw std::runtime_error("AVWiS null Ucont destination");
@@ -303,7 +304,9 @@ void sync_metric_ucont_from_ucat(
                     for (int c=0;c<3;++c) {
                         // R uses a pair average. Its global volume weights on
                         // a face are (V_left+V_right)/2. This matching I ensures
-                        // sum(V R(I(a)))=sum(V a) on separable orthogonal grids.
+                        // sum(V R(I(a)))=sum(V a) on separable grids. A fixed
+                        // shear acts by the same triangular map on every cell,
+                        // so it cancels between the face and cell transforms.
                         auto const average=(vl*u(il,jl,kl,c)+vr*u(i,j,k,c))/(vl+vr);
                         value+=average*area(i,j,k,c);
                     }

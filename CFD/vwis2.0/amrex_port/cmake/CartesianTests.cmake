@@ -55,6 +55,11 @@ if (NOT AMReX_MPI AND NOT AMReX_CUDA)
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/mapped_pressure_wave.in
         --work ${CMAKE_CURRENT_BINARY_DIR}/mapped_pressure_wave --timeout 120)
     set_tests_properties(avwis_mapped_pressure_wave_audit PROPERTIES TIMEOUT 1200)
+    avwis_add_python_test(avwis_stretched_pressure_wave stretched_wave_audit.py
+        --exe $<TARGET_FILE:avwis>
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/stretched_pressure_wave.in
+        --work ${CMAKE_CURRENT_BINARY_DIR}/stretched_pressure_wave)
+    set_tests_properties(avwis_stretched_pressure_wave PROPERTIES TIMEOUT 600)
 endif()
 if (AMReX_CUDA)
     set(AVWIS_C7_BACKEND CUDA)

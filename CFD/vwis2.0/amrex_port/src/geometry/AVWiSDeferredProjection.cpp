@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -181,14 +182,19 @@ DeferredProjectionResult solve_deferred_metric_poisson(
     op.setBCoeffs(0, coefficient_view);
     op.setLevelBC(0, &boundary_values);
     amrex::MLMG mlmg(op);
-    // Dampen modes along weakly coupled directions before and after
-    // coarse correction on elongated cells of the affine shear grid.
-    if (config.state_contract == "experimental_dual_state" &&
-        config.mapping_type == "analytic_shear" && config.shear_epsilon != 0 &&
-        config.analytic_parameters.stretch == amrex::Array<amrex::Real,3>{0,0,0}) {
-        auto const scale = config.analytic_parameters.scale;
-        auto const lo = std::min({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
-        auto const hi = std::max({h[0]*scale[0], h[1]*scale[1], h[2]*scale[2]});
+    // Keep the existing dual-state affine setting. For stretched M2
+    // cells bound the widths with the extrema of the map derivative.
+    bool const stretched = config.analytic_parameters.stretch != amrex::Array<amrex::Real,3>{0,0,0};
+    if (config.mapping_type == "analytic_shear" && config.shear_epsilon != 0 &&
+        ((config.state_contract == "experimental_dual_state" && !stretched) ||
+         (config.pressure_contract == "incremental_pressure" && stretched))) {
+        amrex::Real lo = std::numeric_limits<amrex::Real>::max(), hi = 0;
+        for (int d = 0; d < 3; ++d) {
+            auto const width = h[d]*config.analytic_parameters.scale[d];
+            auto const stretch = std::abs(config.analytic_parameters.stretch[d]);
+            lo = std::min(lo, width*(1-stretch));
+            hi = std::max(hi, width*(1+stretch));
+        }
         if (hi >= 4*lo) {
             mlmg.setPreSmooth(8);
             mlmg.setPostSmooth(8);

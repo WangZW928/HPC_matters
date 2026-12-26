@@ -20,6 +20,31 @@ constexpr amrex::Real two_pi = 6.283185307179586476925286766559;
 constexpr amrex::Real velocity_amplitude = 0.25;
 constexpr amrex::Real pressure_amplitude = 0.2;
 
+// Phase at vertices is analytic, independent of the discrete metric.
+// A stretched cell is a parallelepiped, centered halfway between vertices.
+struct WaveAxis {
+    amrex::Real increment, stretch;
+
+    AMREX_GPU_HOST_DEVICE
+    amrex::Real node(int i) const noexcept {
+        auto const x = i*increment;
+        return x + stretch*std::sin(x);
+    }
+    AMREX_GPU_HOST_DEVICE
+    amrex::Real center(int i) const noexcept {
+        return stretch == 0 ? (i+0.5)*increment : 0.5*(node(i)+node(i+1));
+    }
+    AMREX_GPU_HOST_DEVICE
+    amrex::Real width(int i) const noexcept {
+        return stretch == 0 ? increment : node(i+1)-node(i);
+    }
+    AMREX_GPU_HOST_DEVICE
+    amrex::Real average(int i) const noexcept {
+        auto const half = 0.5*width(i);
+        return std::sin(half)/half;
+    }
+};
+
 amrex::Real global_sum(amrex::Real x) {
     amrex::ParallelDescriptor::ReduceRealSum(x);
     return x;
@@ -38,11 +63,12 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
     std::string const& field_path)
 {
     auto const& cfg = solver.m_mapping_operator;
-    if (cfg.analytic_parameters.stretch != amrex::Array<amrex::Real,3>{0,0,0} ||
-        cfg.state_contract != "face_authoritative" ||
+    auto const stretch = cfg.analytic_parameters.stretch;
+    bool const stretched = stretch != amrex::Array<amrex::Real,3>{0,0,0};
+    if (cfg.state_contract != "face_authoritative" ||
         cfg.pressure_contract != "incremental_pressure") {
         throw std::runtime_error(
-            "pressure wave requires an affine periodic mapping, face_authoritative and incremental_pressure");
+            "pressure wave requires a periodic mapping, face_authoritative and incremental_pressure");
     }
     if (!std::isfinite(dt) || dt <= 0 || !std::isfinite(final_time) ||
         final_time <= 0 || !std::isfinite(viscosity) || viscosity <= 0 || report_path.empty()) {
@@ -64,22 +90,69 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
     auto const h = metric.logical_grid().spacing;
     auto const wx = two_pi / solver.m_geom.ProbLength(0);
     auto const wy = two_pi / solver.m_geom.ProbLength(1);
-    // x=sx*xi+epsilon*sy*eta, y=sy*eta. For theta=wx*xi+wy*eta,
-    // grad(theta)=K and B perpendicular to K give div(u)=u.grad(u)=0.
+    // In physical coordinates theta=K.x up to a constant. The stretch
+    // changes sample locations, but neither K nor the transverse direction.
+    WaveAxis const xphase{wx*h[0],stretch[0]}, yphase{wy*h[1],stretch[1]};
+    WaveAxis const zphase{two_pi*h[2]/solver.m_geom.ProbLength(2),stretch[2]};
     bool const identity = cfg.mapping_type == "identity";
     auto const kx = wx / (identity ? 1.0 : cfg.analytic_parameters.scale[0]);
     auto const ky = wy / (identity ? 1.0 : cfg.analytic_parameters.scale[1]) - cfg.shear_epsilon * kx;
     auto const k2 = kx*kx + ky*ky;
     auto const bx = ky / std::sqrt(k2);
     auto const by = -kx / std::sqrt(k2);
-    auto const ilo = domain.smallEnd(0), jlo = domain.smallEnd(1);
+    auto const ilo = domain.smallEnd(0), jlo = domain.smallEnd(1), klo = domain.smallEnd(2);
     auto const periodicity = solver.m_geom.periodicity();
+    // Exercise the actual volume-weighted interpolation and reconstruction
+    // before replacing the test state by the analytic wave.
+    amrex::Real uniform_error = 0, uniform_divergence = 0, transfer_error = 0;
+    if (stretched) {
+        amrex::Array<amrex::Real,3> const free_stream{.35,-.19,.07};
+        for (int d=0; d<3; ++d) solver.m_ucat.setVal(free_stream[d],d,1,solver.m_nghost);
+        solver.sync_ucont_from_ucat();
+        solver.sync_ucat_from_ucont();
+        for (int d=0; d<3; ++d) {
+            solver.m_ucat.plus(-free_stream[d],d,1,0);
+            uniform_error = std::max(uniform_error, solver.m_ucat.norm0(d,0,true));
+        }
+        amrex::Array<amrex::MultiFab const*,3> const uniform{
+            &solver.m_ucont[0], &solver.m_ucont[1], &solver.m_ucont[2]};
+        compute_metric_divergence(uniform,metric,epoch,cfg,solver.m_projection_rhs);
+        uniform_divergence = solver.m_projection_rhs.norm0(0,0,true);
+        amrex::ParallelDescriptor::ReduceRealMax(uniform_error);
+        amrex::ParallelDescriptor::ReduceRealMax(uniform_divergence);
+        if (!(uniform_error <= 1.e-12 && uniform_divergence <= 1.e-10))
+            throw std::runtime_error("stretched free-stream reconstruction failed");
+
+        // A constant cannot distinguish arithmetic and volume-weighted
+        // interpolation. Use a variable field with a nonzero weighted mean.
+        for (amrex::MFIter mfi(solver.m_ucat, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            auto const u = solver.m_ucat.array(mfi);
+            amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                u(i,j,k,0) = std::cos((i-ilo+0.5)*xphase.increment);
+                u(i,j,k,1) = std::cos((j-jlo+0.5)*yphase.increment);
+                u(i,j,k,2) = std::cos((k-klo+0.5)*zphase.increment);
+            });
+        }
+        auto integral = [&](int c) {
+            auto& work = solver.m_projection_rhs;
+            amrex::MultiFab::Copy(work, solver.m_ucat, c, 0, 1, 0);
+            amrex::MultiFab::Multiply(work, metric.cell_volume_cc(), 0, 0, 1, 0);
+            return global_sum(work.sum(0,true));
+        };
+        amrex::Array<amrex::Real,3> const before{integral(0),integral(1),integral(2)};
+        solver.sync_ucont_from_ucat();
+        solver.sync_ucat_from_ucont();
+        auto const total_volume = global_sum(metric.cell_volume_cc().sum(0,true));
+        for (int c=0; c<3; ++c) {
+            auto const drift = std::abs(integral(c)-before[c])/total_volume;
+            if (!(drift <= 1.e-12)) throw std::runtime_error("stretched transfer lost momentum");
+            transfer_error = std::max(transfer_error, drift);
+        }
+    }
     // Exact fields: u=.25 exp(-nu |K|^2 t) B sin(theta),
     // p=.2 exp(-t) cos(theta), f=grad(p). Thus u_t=nu Laplacian(u)
     // and the pressure/body-force pair cancels in the continuum momentum PDE.
     // The forcing below is analytic, never manufactured with a discrete G/D.
-    auto const sinc_x = std::sin(0.5*wx*h[0]) / (0.5*wx*h[0]);
-    auto const sinc_y = std::sin(0.5*wy*h[1]) / (0.5*wy*h[1]);
     amrex::Array<amrex::MultiFab const*, 3> faces{};
     for (int d=0; d<3; ++d) {
         auto const& area = metric.face_area_vector_fc(d);
@@ -87,9 +160,10 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
             auto const f = solver.m_ucont[d].array(mfi);
             auto const s = area.const_array(mfi);
             amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                auto const theta = wx*(i-ilo+(d==0 ? 0.0 : 0.5))*h[0]
-                                 + wy*(j-jlo+(d==1 ? 0.0 : 0.5))*h[1];
-                auto const average = (d==0 ? sinc_y : d==1 ? sinc_x : sinc_x*sinc_y);
+                auto const theta = (d==0 ? xphase.node(i-ilo) : xphase.center(i-ilo))
+                                 + (d==1 ? yphase.node(j-jlo) : yphase.center(j-jlo));
+                auto const average = (d==0 ? 1. : xphase.average(i-ilo)) *
+                                     (d==1 ? 1. : yphase.average(j-jlo));
                 f(i,j,k) = velocity_amplitude*(bx*s(i,j,k,0)+by*s(i,j,k,1))
                     *std::sin(theta)*average;
             });
@@ -104,7 +178,7 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
     for (amrex::MFIter mfi(solver.m_p, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const p = solver.m_p.array(mfi);
         amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            auto const theta = wx*(i-ilo+0.5)*h[0] + wy*(j-jlo+0.5)*h[1];
+            auto const theta = xphase.center(i-ilo) + yphase.center(j-jlo);
             p(i,j,k) = pressure_amplitude*std::cos(theta);
         });
     }
@@ -145,7 +219,11 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
                << "\"coordinates\":\"" << coordinate_system_mode_name(cfg.coordinates) << "\","
                << "\"mapping_type\":\"" << cfg.mapping_type << "\","
                << "\"pressure_solver\":\"" << projection_operator_mode_name(cfg.projection) << "\","
-               << "\"wave_vector\":[" << kx << ',' << ky << ",0],"
+               << "\"stretch\":[" << stretch[0] << ',' << stretch[1] << ',' << stretch[2] << "],";
+        if (stretched)
+            report << "\"uniform_error\":" << uniform_error << ",\"uniform_divergence\":" << uniform_divergence
+                   << ",\"transfer_error\":" << transfer_error << ',';
+        report << "\"wave_vector\":[" << kx << ',' << ky << ",0],"
                << "\"ranks\":" << amrex::ParallelDescriptor::NProcs()
                << ",\"n_cell\":[" << domain.length(0) << ',' << domain.length(1) << ',' << domain.length(2)
                << "],\"epsilon\":" << cfg.shear_epsilon << ",\"dt\":" << dt
@@ -164,7 +242,7 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
         for (amrex::MFIter mfi(forcing, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const f = forcing.array(mfi);
             amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                auto const theta = wx*(i-ilo+0.5)*h[0] + wy*(j-jlo+0.5)*h[1];
+                auto const theta = xphase.center(i-ilo) + yphase.center(j-jlo);
                 auto const value = -pa*std::sin(theta);
                 f(i,j,k,0) = kx*value;
                 f(i,j,k,1) = ky*value;
@@ -183,7 +261,7 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
             auto const f = forcing.const_array(mfi);
             auto const v = metric.cell_volume_cc().const_array(mfi);
             amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                auto const theta = wx*(i-ilo+0.5)*h[0] + wy*(j-jlo+0.5)*h[1];
+                auto const theta = xphase.center(i-ilo) + yphase.center(j-jlo);
                 auto const sine = std::sin(theta), cosine = std::cos(theta);
                 amrex::Real ue=0, ge=0, balance=0;
                 for (int c=0; c<3; ++c) {
@@ -232,15 +310,14 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
     auto const sz = identity ? amrex::Real(1) : cfg.analytic_parameters.scale[2];
     auto const shear = cfg.shear_epsilon;
     // Positive logical face normals, including the physical area of a face.
-    // Form the affine cofactors independently of the solver's metric arrays.
+    // Scale the reference cofactors by each tangential phase width below.
     amrex::Array<amrex::Real, 3> const area_scale{
         sy*sz*h[1]*h[2], sx*sz*h[0]*h[2], sx*sy*h[0]*h[1]};
     amrex::Array<amrex::Real, 3> const face_area{
         area_scale[0]*std::sqrt(1+shear*shear), area_scale[1], area_scale[2]};
     amrex::Array<amrex::Real, 3> const wave_dot_area{
         area_scale[0]*(kx-shear*ky), area_scale[1]*ky, 0};
-    amrex::Array<amrex::Real, 3> const face_average{sinc_y, sinc_x, sinc_x*sinc_y};
-    amrex::MultiFab face_samples(solver.m_ba, solver.m_dm, 3, 0);
+    amrex::MultiFab face_samples(solver.m_ba, solver.m_dm, 4, 0);
     auto const io_rank = amrex::ParallelDescriptor::IOProcessor();
     if (io_rank)
         report << "],\"max_divergence\":" << max_divergence
@@ -253,7 +330,8 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
         compute_metric_face_gradient_flux(solver.m_p, d, metric, epoch, cfg, flux);
         if (!flux.is_finite(0, 1, 0))
             throw std::runtime_error("mapped pressure wave produced nonfinite face flux");
-        auto const reference_amplitude = -pressure_at_end*wave_dot_area[d]*face_average[d];
+        auto const reference_amplitude = -pressure_at_end*wave_dot_area[d];
+        auto const base_area = face_area[d];
         amrex::Long unique_faces = 0;
         for (amrex::MFIter mfi(face_samples, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             // Each cell owns its low face. This visits every periodic face once
@@ -263,21 +341,28 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
             auto const samples = face_samples.array(mfi);
             auto const numerical = flux.const_array(mfi);
             amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                auto const theta = wx*(i-ilo+(d==0 ? 0.0 : 0.5))*h[0]
-                                 + wy*(j-jlo+(d==1 ? 0.0 : 0.5))*h[1];
-                auto const exact = reference_amplitude*std::sin(theta);
+                auto const theta = (d==0 ? xphase.node(i-ilo) : xphase.center(i-ilo))
+                                 + (d==1 ? yphase.node(j-jlo) : yphase.center(j-jlo));
+                auto const average = (d==0 ? 1. : xphase.average(i-ilo)) *
+                                     (d==1 ? 1. : yphase.average(j-jlo));
+                auto const ratio = (d==0 ? 1. : xphase.width(i-ilo)/xphase.increment) *
+                                   (d==1 ? 1. : yphase.width(j-jlo)/yphase.increment) *
+                                   (d==2 ? 1. : zphase.width(k-klo)/zphase.increment);
+                auto const exact = reference_amplitude*ratio*average*std::sin(theta);
                 auto const value = numerical(i,j,k);
                 auto const error = value-exact;
                 samples(i,j,k,0) = exact*exact;
                 samples(i,j,k,1) = value*value;
                 samples(i,j,k,2) = error*error;
+                auto const normal_error = error/(base_area*ratio);
+                samples(i,j,k,3) = normal_error*normal_error;
             });
         }
         amrex::ParallelDescriptor::ReduceLongSum(unique_faces);
         if (unique_faces != domain.numPts())
             throw std::runtime_error("mapped pressure wave face samples must cover the periodic mesh once");
-        amrex::Array<amrex::Real, 3> face_norms{};
-        for (int c=0; c<3; ++c) {
+        amrex::Array<amrex::Real, 4> face_norms{};
+        for (int c=0; c<4; ++c) {
             face_norms[c] = std::sqrt(global_sum(face_samples.sum(c, true))/unique_faces);
             if (!std::isfinite(face_norms[c]))
                 throw std::runtime_error("mapped pressure wave produced a nonfinite face norm");
@@ -286,11 +371,11 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
             if (d) report << ',';
             report << "{\"direction\":" << d << ",\"unique_faces\":" << unique_faces
                    << ",\"raw_face_entries\":" << flux.boxArray().numPts()
-                   << ",\"area\":" << face_area[d]
+                   << (stretched ? ",\"mean_area\":" : ",\"area\":") << face_area[d]
                    << ",\"reference_flux_l2\":" << face_norms[0]
                    << ",\"numerical_flux_l2\":" << face_norms[1]
                    << ",\"flux_error_l2\":" << face_norms[2]
-                   << ",\"normal_gradient_error_l2\":" << face_norms[2]/face_area[d] << '}';
+                   << ",\"normal_gradient_error_l2\":" << face_norms[3] << '}';
         }
     }
     if (io_rank) report << "]}}\n";
@@ -308,7 +393,7 @@ void AVWiSCaseRunnerAccess::run_mapped_pressure_wave_case_impl(
             amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 for (int c=0; c<3; ++c) { a(i,j,k,c)=xyz(i,j,k,c); a(i,j,k,3+c)=u(i,j,k,c); }
                 a(i,j,k,6)=p(i,j,k); a(i,j,k,7)=phi(i,j,k);
-                a(i,j,k,8)=pa*std::cos(wx*(i-ilo+0.5)*h[0]+wy*(j-jlo+0.5)*h[1]);
+                a(i,j,k,8)=pa*std::cos(xphase.center(i-ilo)+yphase.center(j-jlo));
             });
         }
         amrex::DistributionMapping io(amrex::Vector<int>{amrex::ParallelDescriptor::IOProcessorNumber()});
