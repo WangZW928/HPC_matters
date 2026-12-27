@@ -13,7 +13,8 @@ cmake --build "$AVWIS_BUILD" --parallel 4 --target avwis_ibm_flow
 case_dir="$AVWIS_SOURCE/cases/ibm"
 exe="$AVWIS_BUILD/avwis_ibm_flow"
 out=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-cylinder.XXXXXXXX")
-cd "$out"
+cd "$out" || exit 1
+"$exe" --help
 python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 "$exe" "$case_dir/static_cylinder.in"
 "$exe" "$case_dir/oscillating_cylinder.in" ibm.plot_interval=16 ibm.plot_dir=cycle
@@ -21,7 +22,9 @@ tail -n 1 static_cylinder.csv
 tail -n 1 oscillating_cylinder.csv
 ~~~
 
-路径相对于运行目录解析。生成器、CSV 和绘图目录均拒绝覆盖已有结果。每次重跑使用新目录或更换输出名。MPI 构建可在分配的资源内给命令加 `mpirun -n 3`。CUDA 多进程要求每个本地进程绑定一张不同的可见卡。先核实调度器的设备映射，再选择进程数。
+相对路径以运行目录为准。程序在计算前检查所有物体的输出路径。CSV、绘图、面元统计和检查点须使用新路径，父目录要已存在。即使通过符号链接指定，也不能让这些路径相同、互相包含或与输入表面和重启目录重叠。重跑时换新目录即可。
+
+MPI 构建可在分配的资源内给命令加 `mpirun -n 3`。CUDA 多进程要求每个本地进程绑定一张不同的可见卡。先核实调度器的设备映射，再选择进程数。
 
 ## 固定正交拉伸网格上的静止长方体
 
@@ -52,9 +55,14 @@ $s>0$ 时网格在域中心加密，$s<0$ 时在两端加密。程序按相邻�
 
 ## 按原版约定复算静止圆柱
 
-在上节的工作目录中运行下列命令。两组都采用原版近壁模板、普通流体压力方程和网格面积分。第一组从与 VWiS 一致的均匀来流启动，第二组在第 0 步额外投影。默认配置仍在普通流体与近壁流体上共同求压。
+新建运行目录并生成圆柱。两组都采用原版近壁模板、普通流体压力方程和网格面积分。第一组从与 VWiS 一致的均匀来流启动，第二组在第 0 步额外投影。默认配置仍在普通流体与近壁流体上共同求压。
 
 ~~~bash
+case_dir="$AVWIS_SOURCE/cases/ibm"
+exe="$AVWIS_BUILD/avwis_ibm_flow"
+work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-regular.XXXXXXXX")
+cd "$work" || exit 1
+python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 for mode in uniform projected; do
     "$exe" "$case_dir/static_cylinder.in" ibm.steps=4 ibm.output="$mode.csv" \
         ibm.load_scheme=legacy_faces ibm.projection_scheme=legacy_regular \
@@ -110,9 +118,11 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 
 ## 受力平移与重启
 
-[受力圆柱](fsi_cylinder.in)沿 y 轴运动。以下命令在新目录中先算一步，换分块续算到第 3 步，再做一次连续计算。使用上节定义的 `case_dir` 和 `exe`。
+[受力圆柱](fsi_cylinder.in)沿 y 轴运动。以下命令在新目录中先算一步，换分块续算到第 3 步，再做一次连续计算。
 
 ~~~bash
+case_dir="$AVWIS_SOURCE/cases/ibm"
+exe="$AVWIS_BUILD/avwis_ibm_flow"
 work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-fsi.XXXXXXXX")
 cd "$work" || exit 1
 python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
@@ -124,9 +134,12 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 `ibm.steps` 指最终绝对步号。`a.csv` 含第 0、1 步，`b.csv` 从第 2 步开始。检查点只在最后一个已接受步写出。输出文件和检查点目录须使用新路径。续算时保持物理参数、时间步、表面和求解选项相同，允许改变分块。完整检查见 [fsi_audit.py](../../tests/ibm/fsi_audit.py)。
 
 - `ibm.fsi=1` 时，`dgf` 控制 x、y、z 三轴。初始位移相对 UCD 参考面，初始速度在禁用方向须为零。弹簧项取 `red_vel` 的平方，阻尼项系数为 `2*damp*red_vel`，`mu_s` 乘以总积分力。若需按原版的平移受力约定换算，设置 `ibm.legacy_force_scaling=1`。
-- `ibm.rfsi=1` 时，`rotdir=0/1/2` 分别选 x、y、z，`moment_center` 给出固定轴心，`initial_angle` 用弧度，`initial_omega` 为有符号角速度。`applied_moment` 给出三分量外力矩。此模式和 `rotor_omega` 转轴输入互斥。
-- `ibm.str=1` 用上次接受的载荷做一次弱耦合。`str>1` 限定同一物理步的子迭代次数，`str_tol` 限定松弛前的最大结构残差。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。耗尽次数即报错，拒绝步不写入 CSV。
-- 新增列 `fsi_iterations`、`fsi_residual`、`fsi_angle`、`fsi_omega` 分别给出本步迭代次数、结构残差、转角和角速度。第 0 行为初始化。弱耦合也记录残差，但不据此拒绝时间步。
+- `ibm.rfsi=1` 时，`rotdir=0/1/2` 分别选 x、y、z，`moment_center` 给出固定轴心，`initial_angle` 用弧度，`initial_omega` 为有符号角速度。`applied_moment` 给出三分量外力矩。沿用[原版转动方程](../../src/ibm/AVWiSIBStructure.H)，`damp` 只作用于 x 轴。此模式和 `rotor_omega` 转轴输入互斥。
+- `ibm.str=1` 用上次接受的载荷做一次弱耦合。`ibm.str>1` 限定同一物理步的强耦合子迭代次数。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。耗尽次数即报错，拒绝步不写入 CSV。
+- 平移默认采用 `ibm.structure_solve=checked23`。先做原版 23 次更新，代回方程后若余量超过舍入误差范围，直接解二元线性方程。`direct` 每次都直接解。两种方式都要核对方程。
+- 默认 `ibm.fsi_startup=projected` 保留初始化时积分的总力。仅在 `fluid` 投影的弱耦合平移中，可用 `viscous_only` 评估[启动压力冲量](../../../_Docs/verification/IBM与FSI移植记录.md#弱耦合第一步用了哪一次力)。它只让结构第一步取初始黏性力，原流场、CSV 中的原始载荷及后续总力取法不变。改变启动选项或平移求解方式需从头算。多体时按物体设置，例如 `ibm.rear.structure_solve=direct`。
+
+读 CSV 时先看 `fsi_iterations`、`fsi_angle` 和 `fsi_omega`，它们分别是迭代次数、转角和角速度。第 0 行为初始化。`fsi_residual` 是所有活动刚体松弛前迭代差的最大绝对值，各体记录相同。平移另有每个刚体自己的 `fsi_q_residual_*` 和 `fsi_v_residual_*`，分别为按 `2Δt/3` 缩放的[位移和速度方程残差](../../../_Docs/verification/IBM与FSI移植记录.md#强耦合退出时还要检查哪些方程)。强耦合要求三类最大绝对值均不超过 `ibm.str_tol`。弱耦合不以外层迭代差拒绝步。
 
 ### 原版平移载荷的换算
 
@@ -189,7 +202,7 @@ x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delt
 
 x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的旧转矩和按中点转速计算的阻尼耗功。前者与本行瞬时转矩相差一个时间层。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
 
-短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
+短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --no-tests=error --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
 
 ~~~bash
 python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_study.py" \
@@ -269,7 +282,8 @@ ibm.moment_center = 0 0 1
 
 - `ibm.wallfunction=1` 从第一步起应用[原版光滑或粗糙壁函数](../../../_Docs/verification/浸入边界壁函数.md)，初始化仍采用无滑移线性插值。黏度须为正。`ibm.roughness_size` 与坐标同单位，零表示光滑壁面。关闭壁函数时粗糙度须为零。
 - `ibm.load_scheme=legacy_faces` 在普通流体和近壁流体之间的网格面上积分。默认值为 `triangles`。网格面积分不能与 `thin=1` 或显式指定的 `ibm.shear_scheme` 合用。输出的 `native_raw_moment_x` 等三列沿用原版力矩符号，转动方程仍用右手系力矩。此选项和[逐轴面积换算](#原版平移载荷的换算)分别控制积分与结构输入。重启时须保留原配置。
-
+- 短物体平移或绕 z 轴旋转时，`legacy_faces` 先将积分面移回[物体所在的周期像](../../../_Docs/09_浸入边界法.md#周期力臂与近距离采样)，再计算力臂。贯穿周期的圆柱沿用域内坐标。
+- `ibm.momentum_budget=1` 要求开启 `mirror_remap`。`momentum_budget_recorded=1` 的行给出六个阶段各方向的流体动量，依次为 `start`、`predicted`、`carried`、`contracted`、`implicit`、`projected`。例如 `momentum_projected_y` 是投影后重构的横向动量。此项默认关闭，核算方法见[平移圆柱动量与功](../../../_Docs/verification/平移圆柱动量与功.md)。
 - `ibm.shear_scheme=quadratic` 用壁速和两层流体速度拟合二次多项式。默认 `linear_fit` 保持原剪切力算法。此项只改变载荷计算。
 - `ibm.mirror_remap=1` 在近壁一格内隐式施加镜像速度，并在流体面趋于关闭时修正原有相对通量。该试验限单体、正黏度，与薄体、壁函数及以下两个增量模式互斥。[六周期对照](../../../_Docs/verification/镜像重映射与几何冲量.md)列出步长影响和平均载荷偏差。默认关闭。
 - `ibm.open_sweep=1` 要求同时设置 `ibm.mirror_remap=1`。单个闭合体平移时，在单元由固体转回流体或被固体覆盖时转移相对动量，并平滑开闭面的相对通量。周围没有保持流体状态的共面邻格时拒绝本步。默认关闭。旋转体不支持此选项，续算不得切换。详见[局部缺口和全振幅压力对照](../../../_Docs/verification/平移物体的开闭面处理.md)。
@@ -283,7 +297,7 @@ ibm.moment_center = 0 0 1
 - `step,time` 给出初始化及每个接受步。`position_*` 是当前力矩参考点，`velocity_*` 是物体速度。振荡初始位移为零，此时横向速度最大。
 - `fluid,forced,solid` 分别计数普通流体、近壁流体和固体，三者之和为 6144。`newly_covered,newly_revealed` 是相邻步的转换次数。`fallback_stencils` 汇总镜像点和露出恢复中未使用三点模板的次数。
 - `projection_iterations,initial_divergence,divergence` 记录迭代数和投影前后的最大流体散度。`wall_flux_error` 是流固交界网格面上相对壁速的最大绝对体积通量误差。`inlet_flux,outlet_flux` 同取正 x 方向。
-- `pressure_force_*`、`viscous_force_*` 和两组 `*_moment_*` 为流体施加给物体的力和力矩。`Cd,Cl` 用总力的 x、y 分量除以 `0.5 * inlet_velocity² * reference_area`。`wetted_area` 是实际参与积分的三角面面积。
+- `pressure_force_*`、`viscous_force_*` 和两组 `*_moment_*` 为流体施加给物体的力和力矩。`Cd,Cl` 用总力的 x、y 分量除以 `0.5 * inlet_velocity² * reference_area`。`wetted_area` 是参与积分的面积，默认累计三角面，`legacy_faces` 累计近壁流体和普通流体之间的网格面。
 - `cycle/plt00000` 到 `cycle/plt00064` 是五个 AMReX 单层 Plotfile，依次包含 `u,v,w,p,ib_tag,div`。始终包括初态与末态。`ib_tag=3` 为固体，可在查看流体散度时屏蔽。绘图文件不含续算历史。
 
 ## 静止体面元统计
@@ -314,6 +328,7 @@ out=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-stats.XXXXXXXX")
 启用 `BUILD_TESTING=ON`，按构建指南编译测试目标后运行短测。以下完整检查使用 Python 3 标准库和实际可执行程序，输出独立目录。短测只跑 3 步静止和 16 步振荡，完整检查跑 12 步和 64 步。
 
 ~~~bash
+cmake --build "$AVWIS_BUILD" --parallel 4 --target avwis_ibm_checks
 ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_' --no-tests=error --output-on-failure
 audit="$AVWIS_SOURCE/tests/ibm/cylinder_audit.py"
 work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-audit.XXXXXXXX")

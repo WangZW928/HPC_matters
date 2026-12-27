@@ -14,11 +14,11 @@ AVWiS 在单层结构网格上求解单相、常密度不可压缩流动。一�
 | --- | --- | --- |
 | 一般三维非正交网格上的流动 | [`avwis_general_flow`](amrex_port/applications/flow/AVWiSGeneralFlow.cpp) | 内置扭曲通道或导入外部网格。支持全压力联合推进、VWiS 增量投影、CN、CN 启动的 BDF2，以及常系数和动态 LES |
 | 笛卡尔或正交拉伸网格上的基准 | [`avwis`](amrex_port/applications/cartesian/) | 选择 `solve`、`case_*` 或 `benchmark_*`。可用周期边界、部分物理边界和特定弱剪切映射，组合受算例限制 |
-| 静止或给定平移的浸入物体 | [`avwis_ibm_flow`](amrex_port/applications/ibm/AVWiSIBMFlow.cpp) | 单层均匀笛卡尔网格、三角面镜像点插值、压力投影及表面载荷。[静止与振荡圆柱](amrex_port/cases/ibm/README.md) |
+| 浸入物体与刚体流固耦合 | [`avwis_ibm_flow`](amrex_port/applications/ibm/AVWiSIBMFlow.cpp) | 单层均匀网格上可规定运动、受力平移或定轴转动。支持多体、弱耦合、强耦合和联合重启。[圆柱](amrex_port/cases/ibm/README.md#受力平移与重启) · [简化三叶片转子](amrex_port/cases/ibm/README.md#三叶片转子) |
 | 从三维扰动计算充分发展的平板湍流 | [`avwis_turbulent_channel`](amrex_port/applications/channel/mac/) | 交错网格（MAC）、三级 Runge–Kutta、周期平面 Fourier 投影。支持 MPI 多卡、跨节点与换卡续算 |
 | 比较原 VWiS 时间积分、闭合和壁面处理 | [`avwis_vwis_turbulent_channel`](amrex_port/applications/channel/native/) | 从已发展的 MAC 场导入初值，再用原生增量投影推进。当前为单进程，可分多个 AMReX 盒 |
 
-通用驱动和专用通道有各自的参数、压力时间层及检查点格式。`avwis_contracts` 和 NASA 凸起通道等验证程序需要 `BUILD_TESTING=ON`。非共形接口、曲线网格浸入边界、双向流固耦合和多层自适应加密仍待移植。详见[支持范围](_Docs/00_整体架构.md#哪些组合可用)。
+通用流动、浸入边界和专用通道分别定义输入与检查点格式。`avwis_contracts` 和 NASA 凸起通道等验证程序需要 `BUILD_TESTING=ON`。IBM 另支持正交拉伸网格上的单个静止闭合体。[刚体耦合](_Docs/verification/VWiS移植计划审核.md)仍待载荷、守恒与响应的联合验收。一般非正交网格 IBM、柔性结构、非共形接口和多层自适应加密尚未完成。详见[支持范围](_Docs/00_整体架构.md#哪些组合可用)。
 
 原版 VWiS 和 AVWiS 都能在固定网格上局部加密。整面壁层可沿法向拉伸。若只想加密凸起附近或跟踪移动尾迹，见[正交非均匀网格与 AMR 的图解和单元数对比](_Docs/08_局部加密与AMR.md)。
 

@@ -15,6 +15,8 @@
 | `avwis_vwis_turbulent_channel` | 使用原 VWiS 面模板和原生增量投影的单进程通道 | [原生通道](applications/channel/native/) |
 | `avwis_contracts` | 测试构建提供。接受 `contract_*`，也能处理旧脚本混用的生产模式 | [契约分派](tests/contracts/ContractMain.cpp)、[回归索引](tests/README.md) |
 
+运行 IBM 或 FSI 时，先用 `avwis_ibm_flow --help` 查看参数写法，再按[受力圆柱三步示例](../_Docs/04_编译与运行.md#运行受力圆柱)生成表面、检查载荷和写入重启目录。`ibm.*` 输入只交给 `avwis_ibm_flow`。应用读取相对于运行目录的几何与重启路径。
+
 两个通道的推进器、压力时间层和检查点语义各自独立。共用的闭合关系和路径检查在 [src/common](src/common/)。统计对比先看[双壁通道与 DNS](../_Docs/06_湍流通道与DNS验证.md)。
 
 ## 构建与首次运行

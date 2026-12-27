@@ -26,10 +26,25 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 
 ## 浸入边界回归
 
-`ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_' --output-on-failure --no-tests=error` 运行几何、插值、投影、推进、载荷和圆柱短测。CPU 的 EB 构建另测截断单元。短测为静止 3 步和振荡 16 步。跨后端或完整周期检查按[圆柱说明](../cases/ibm/README.md)运行 [cylinder_audit.py](ibm/cylinder_audit.py)。
+日常回归和物理验收分开进行。[三端复测](../../_Docs/verification/IBM与FSI移植记录.md#12-月-27-日修复与复测)列出后端和进程数。另可复算[等比网格阻力](../../_Docs/verification/浸入边界载荷加密.md#扩大加密范围后阻力差是否下降)、[换向步六阶段动量](../../_Docs/verification/平移圆柱动量与功.md#如何复算)和[六周期振子](../../_Docs/verification/IBM与FSI移植记录.md#受力圆柱的六周期响应)。
+
+`avwis_ibm_checks` 负责构建可执行文件。下面先列出本次配置已注册的用例，再用 CTest 运行。只看最短的入门验证时，可把最后一行的正则改成 `^avwis_ibm_(cylinder|fsi|rotor|structure)$`。
+
+~~~bash
+cmake --build "$AVWIS_BUILD" --parallel 4 --target avwis_ibm_checks
+ctest --test-dir "$AVWIS_BUILD" -N -R '^avwis_ibm_'
+ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_' --output-on-failure --no-tests=error
+~~~
+
+CPU 的 EB 构建另测截断单元。圆柱短测含静止 3 步和振荡 16 步。完整周期和跨后端试验见[圆柱说明](../cases/ibm/README.md#圆柱完整回归)。四进程核对可在已分配的节点上用 `mpiexec -n 4 "$AVWIS_BUILD/avwis_ibm_loads"`。Python 入口如 `fsi_audit.py` 由脚本接收 `--ranks 4`，脚本自身只启动一次。
+
+CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`swept_volume`、`swept_projection`、`swept_history` 和依赖数组计算的其他 IBM 检查不注册。要补跑这部分，指定有 NumPy 的解释器后重新配置。`--no-tests=error` 只防止筛选结果为空，核对具体覆盖范围要看 `-N` 清单。
 
 | 目的 | CTest 名称 | 复测范围 |
 | --- | --- | --- |
+| 线性压力与力矩 | `avwis_ibm_pressure_loads` | 同一三棱柱的连续体、网格阶梯体和实际取压位置。三档网格各测两种压力零点 |
+| 批量采样和遮挡 | `avwis_ibm_loads`、`avwis_ibm_multibody` | 两个完整批次与尾段、同体与独立物体的遮挡、周期像和多进程空采样 |
+| [启动与重启](ibm/fsi_audit.py) | `avwis_ibm_fsi`、`avwis_ibm_tandem` | 检查默认和直接解、初始载荷、两条方程的有符号残差、策略不匹配和输出路径冲突 |
 | [面元历史恢复](legacy_replay/SURFACE_STATS.md#从静止体联合检查点续算) | `avwis_ibm_surface_restart` | 检查第 0 和第 2 步接续、损坏输入、同分块与换分块结果。跨后端另传 `--resume-exe` |
 | [轴向剪切解析力](../../_Docs/verification/轴向剪切载荷与功.md) | `avwis_ibm_exact_load_fast` | 有 NumPy 的串行 CPU 构建检查两档。完整三档从头运行 `exact_load.py`，省略 `--quick` |
 | [运动圆柱的动量与功](../../_Docs/verification/平移圆柱动量与功.md) | `avwis_ibm_step_budget` | 有 NumPy 的串行 CPU 构建重算 64 步档。可用 `--fields` 复查 MPI 或 GPU 保留的 128 步档 |
