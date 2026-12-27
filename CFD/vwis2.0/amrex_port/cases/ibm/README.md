@@ -221,13 +221,15 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 | `rotor_omega`、`rotor_angle` | 指定角速度即启用旋转，零值也有效。角速度用 rad/时间单位，初始转角用 rad，默认转角为零。不可同时平移或使用 `stationary_increment` |
 | `rotor_inertia` | 省略时保持给定转速。指定正转动惯量时，流体转矩反馈给转轴。密度取 1，惯量和阻尼须与流体单位一致 |
 | `generator_damping` | 需同时指定转动惯量。非负线性阻尼，默认零。仅模拟转轴上的阻力矩 |
-| `rotor_hold_steps` | 有惯量时先按初速运行的步数，默认 1，最小 1。设为 $m$ 时，首次在第 $m+1$ 步用第 $m$ 步的流体转矩改变转速。第 0 步投影载荷不反馈 |
+| `rotor_hold_steps` | 有惯量时先按初速运行的步数，默认 1，最小 1。设为 $m$ 时，第 $m+1$ 步首次更新转速。第 0 步投影载荷不反馈 |
 | `rotor_reaction` | 默认 0。设为 1 时记录正时间步的流体角动量、各项角冲量和离散反力矩，不改变载荷来源 |
 | `shaft_torque` | 默认 `surface`。选 `reaction` 时须指定正惯量，程序自动记录反力矩，不能同时显式设置 `rotor_reaction=0` |
+| `shaft_iterations` | 有惯量的单体 x 轴转子每步最多试算几次。默认 1，直接使用上一步的流体转矩。取 2 或更大值时，在本步内迭代 |
+| `shaft_tolerance`、`shaft_relaxation` | 只在迭代时指定。前者为绝对力矩容差，默认 $10^{-9}$，须为有限正数。后者为松弛系数，默认 0.5，取值 $(0,1]$ |
 
 x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
 
-x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的旧转矩和按中点转速计算的阻尼耗功。前者与本行瞬时转矩相差一个时间层。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的转矩和按中点转速计算的阻尼耗功。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
 
 短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --no-tests=error --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
 
@@ -252,11 +254,28 @@ do
 done
 ~~~
 
-只支持均匀直角网格上的单个闭合非薄壁刚体，轴心固定，沿 x 轴旋转，表面载荷采用三角面积分。请使用 `rotor.in` 的默认推进方法。多体列表、结构振子、壁函数、拉伸网格、镜像重映射、面通量增量和原版常规单元投影均不在适用范围内。
+反力矩观测与转轴强耦合均限均匀直角网格上的单个闭合非薄壁刚体。轴心固定，沿 x 轴旋转，表面载荷采用三角面积分。面通量可用默认方法或 `ibm.persistent_increment=1`。多体列表、结构振子、壁函数、拉伸网格、镜像重映射和原版常规单元投影均不在适用范围内。
 
 - `torque_x`、`aero_power`、`Cp` 始终按表面应力计算。`rotor_reaction_torque` 是刚结束这一步的离散平均反力矩。第 0 步 `rotor_reaction_recorded=0`，新增各列为零。
-- `torque_used` 记录实际送入转轴的上一步力矩。起转后用它乘本步转角增量得到轴输入功，再扣除 `generator_power` 乘步长，结果应等于转轴动能增量。
-- 重启可增减纯观测列。启用反力矩反馈时，联合检查点保存最后接受的反力矩，续算必须保持反馈来源不变。
+- `rotor_reaction_constraint` 为面约束对流体的角冲量。后缀 `_wall`、`_opened`、`_persistent` 对应当前固壁面、本步新开的流体面和两步均连通的流体面。三项相加应等于总量。
+- `torque_used` 乘本步转角增量得到轴输入功，再扣除 `generator_power` 乘步长，结果应等于转轴动能增量。默认使用上一步的力矩。
+- 重启可增减纯观测列。启用反力矩反馈时，联合检查点保存最后接受的反力矩，续算必须保持反馈来源不变。面通量方法、迭代上限、容差和松弛系数也须保持一致。
+
+### 在同一步内迭代转轴和流场
+
+在生成过 `rotor.ucd` 的工作目录里运行。下面从静止保持到 $t=0.10$，用反力矩驱动转轴至 $t=0.12$。将 `ibm.shaft_torque` 改为 `surface`，同时更换输出文件名，即可对照表面力矩反馈。
+
+~~~bash
+"$exe" "$case_dir/rotor.in" ibm.output=coupled.csv \
+  ibm.rotor_omega=0 ibm.rotor_inertia=0.2 ibm.generator_damping=0.02 \
+  ibm.steps=48 ibm.dt=0.0025 ibm.rotor_hold_steps=40 \
+  ibm.persistent_increment=1 ibm.rotor_reaction=1 ibm.shaft_torque=reaction \
+  ibm.shaft_iterations=64 ibm.shaft_tolerance=1.e-9 ibm.shaft_relaxation=0.65
+~~~
+
+释放后先以上一步流体力矩估计当前转速和转角。每次试算均从上一步已接受的流场出发。`shaft_iterations` 输出本步实际试算次数，`shaft_residual` 输出所选流体力矩与 `torque_used` 的绝对差。程序在松弛前判断收敛，锁轴阶段两列均为零。耗尽试算次数时，程序报告残差并退出，CSV 和流场图只保留已接受的步，终点检查点不会写出。
+
+[转轴强耦合与面约束分解](../../../_Docs/verification/转轴强耦合与面约束分解.md)给出独立求根、整圈轴功和步长对照。
 
 [逐项定义与试验结果](../../../_Docs/verification/转子角冲量与轴功.md)给出两种转矩的差异。反力矩可用于检查离散守恒，当前加密试验尚未给出可信的风轮功率。
 
@@ -337,7 +356,7 @@ ibm.moment_center = 0 0 1
 - `ibm.mirror_remap=1` 在近壁一格内隐式施加镜像速度，并在流体面趋于关闭时修正原有相对通量。该试验限单体、正黏度，与薄体、壁函数及以下两个增量模式互斥。[六周期对照](../../../_Docs/verification/镜像重映射与几何冲量.md)列出步长影响和平均载荷偏差。默认关闭。
 - `ibm.open_sweep=1` 要求同时设置 `ibm.mirror_remap=1`。单个闭合体平移时，在单元由固体转回流体或被固体覆盖时转移相对动量，并平滑开闭面的相对通量。周围没有保持流体状态的共面邻格时拒绝本步。默认关闭。旋转体不支持此选项，续算不得切换。详见[局部缺口和全振幅压力对照](../../../_Docs/verification/平移物体的开闭面处理.md)。
 - `ibm.stationary_increment=1` 在固定几何上按镜像速度增量更新强制层面通量，并按流向单元通过时间松弛。默认关闭。此项会改变流场，不能用于运动算例。
-- `ibm.persistent_increment=1` 可用于规定平移，也用于[转子表面力矩对照](../../../_Docs/verification/转子角冲量与轴功.md#只改变近壁面通量的更新方法)。它只对前后两步均连通流体的面传递通量增量。新打开的面从当前预测速度插值。默认关闭，与 `ibm.stationary_increment` 互斥。此项用于定位运动载荷误差，[首次切换试验](../../../_Docs/verification/浸入边界载荷加密.md#运动强制层的面通量与压力采样)中细步长的升力差反而增大。
+- `ibm.persistent_increment=1` 可用于规定平移，也可用于转子定速和[两种力矩反馈](#在同一步内迭代转轴和流场)。它只对前后两步均连通流体的面传递通量增量。新打开的面从当前预测速度插值。默认关闭，与 `ibm.stationary_increment` 互斥。此项用于定位运动载荷误差，[首次切换试验](../../../_Docs/verification/浸入边界载荷加密.md#运动强制层的面通量与压力采样)中细步长的升力差反而增大。
 
 [载荷加密与长时对照](../../../_Docs/verification/浸入边界载荷加密.md)列出复测命令及适用范围。实验选项尚未通过真实圆柱载荷的空间收敛检查。
 
