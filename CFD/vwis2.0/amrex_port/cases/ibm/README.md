@@ -141,6 +141,31 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 
 读 CSV 时先看 `fsi_iterations`、`fsi_angle` 和 `fsi_omega`，它们分别是迭代次数、转角和角速度。第 0 行为初始化。`fsi_residual` 是所有活动刚体松弛前迭代差的最大绝对值，各体记录相同。平移另有每个刚体自己的 `fsi_q_residual_*` 和 `fsi_v_residual_*`，分别为按 `2Δt/3` 缩放的[位移和速度方程残差](../../../_Docs/verification/IBM与FSI移植记录.md#强耦合退出时还要检查哪些方程)。强耦合要求三类最大绝对值均不超过 `ibm.str_tol`。弱耦合不以外层迭代差拒绝步。
 
+### 用离散反力驱动平移振子
+
+默认 `ibm.fsi_force=surface` 使用积分载荷。若要单独检查动量传递，给单体平移算例加 `ibm.mirror_remap=1 ibm.interface_reaction=1`。这时 CSV 同时记录表面力和离散反力，结构仍用表面力。把 `ibm.fsi_force` 设为 `reaction` 后，程序自动记录反力并用它驱动平移。两次计算可以用同一份圆柱网格。
+
+~~~bash
+case_dir="$AVWIS_SOURCE/cases/ibm"
+exe="$AVWIS_BUILD/avwis_ibm_flow"
+work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-reaction.XXXXXXXX")
+cd "$work" || exit 1
+python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
+for force in surface reaction; do
+    "$exe" "$case_dir/fsi_cylinder.in" ibm.steps=5 ibm.mirror_remap=1 \
+        ibm.open_sweep=1 "ibm.initial_displacement=0 0.0245 0" \
+        ibm.interface_reaction=1 ibm.fsi_force="$force" ibm.output="$force.csv"
+done
+~~~
+
+第 3 步应有 8 个单元重新露出。先对照两份文件的 `velocity_y` 和 `fsi_v_residual_y`。`reaction_force_y` 是该步流体对物体的平均反力。`pressure_force_y`、`viscous_force_y`、`Cd`、`Cl` 和力矩仍按表面载荷输出。其余 `reaction_*_[xyz]` 是流体冲量，`reaction_boundary_*` 单列外边界贡献。
+
+第 0 步 `reaction_recorded=0`，反力各列填零。此时结构以初投影后的表面力起步。弱耦合用上一步接受的力，强耦合按当前试步的反力校正。续算时可以开关观测，必须保持原有的反馈选择。反力反馈限单个闭合刚体、正黏度、均匀笛卡尔网格和 `ibm.fsi=1`，使用 `projected` 启动和未按旧版面积缩放的 `triangles` 载荷。`open_sweep` 可选。旋转、多体、薄片和壁函数均不支持此模式。
+
+要复算壁面外推，在上面两次调用中都加 `ibm.wall_extrapolation=1`，换新目录保存结果。此选项同样要求 `mirror_remap=1` 和无转动的单个闭合物体。它用壁面与反向流体邻点外推黏性差分的固侧值，平流仍用实际壁速。可以单独启用，续算时不能改变。
+
+[反力与功的核算](../../../_Docs/verification/平移反力与结构反馈.md)给出误差和适用范围。该选项用于验证，转子的轴功仍从力矩计算。
+
 ### 原版平移载荷的换算
 
 开启 `legacy_force_scaling` 后，按每个方向分别数近壁流体与普通流体的相邻面。将正负两侧的面积之和除以 2，得到 CSV 中的 `fsi_area_x`、`fsi_area_y`、`fsi_area_z`。面积超过 $10^{-6}$ 的分量用 $2F_d/A_d$ 驱动结构，其他分量保持积分力。沿周期方向贯穿的圆柱没有端面贡献，因此 z 向面积为零。受力和力矩的原始输出、升阻力系数的参考面积以及转动方程均不改变。

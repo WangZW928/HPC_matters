@@ -46,9 +46,13 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 | 批量采样和遮挡 | `avwis_ibm_loads`、`avwis_ibm_multibody` | 两个完整批次与尾段、同体与独立物体的遮挡、多周期平移、超长路径、不可分辨的位移和多进程空采样 |
 | [启动与重启](ibm/fsi_audit.py) | `avwis_ibm_fsi`、`avwis_ibm_tandem` | 检查两种结构解法、初始载荷、逐体参考面积与列顺序、方程余量、拒绝续算后未创建输出及路径冲突 |
 | [面元历史恢复](legacy_replay/SURFACE_STATS.md#从静止体联合检查点续算) | `avwis_ibm_surface_restart` | 检查第 0 和第 2 步接续、损坏输入、同分块与换分块结果。跨后端另传 `--resume-exe` |
+| [反力反馈](ibm/reaction_fsi_audit.py) | `avwis_ibm_reaction_fsi` | 检查强弱耦合用力时刻、BDF2 功、八格切换、初步与中途续算及冲突选项 |
+| [轴向离散反力](ibm/axial_reaction.py) | `avwis_ibm_axial_reaction` | 有 NumPy 的串行 CPU 构建只测 32 格的静止、正反向与冲量。全窗误差趋势需另跑三档 |
 | [轴向剪切解析力](../../_Docs/verification/轴向剪切载荷与功.md) | `avwis_ibm_exact_load_fast` | 有 NumPy 的串行 CPU 构建检查两档。完整三档从头运行 `exact_load.py`，省略 `--quick` |
 | [运动圆柱的动量与功](../../_Docs/verification/平移圆柱动量与功.md) | `avwis_ibm_step_budget` | 有 NumPy 的串行 CPU 构建重算 64 步档。可用 `--fields` 复查 MPI 或 GPU 保留的 128 步档 |
 | [静止体涡黏度和壁应力](legacy_replay/REGULAR_WALL_CN.md) | `avwis_ibm_regular_wall_restart` | 检查摩擦速度、换分块、配置及损坏文件。原版四步轨迹需另备 PETSc 观测数据 |
+
+[反力的完整复算](../../_Docs/verification/平移反力与结构反馈.md#复算)包括两档掩码切换、检查点反算、三档解析剪切和六周期振子响应。`step_budget_audit.py --require-reaction` 拒绝缺少反力列的归档。早期只含面元载荷的文件可以省略此参数回放。`fsi_switch_restart.py --reaction --open-sweep` 需要 NumPy，先在 CPU 保存第 2 步，再在 MPI 经过切换步，最后在 CUDA 续算到第 6 步。
 
 ## MAC 通道的分布式验收
 
