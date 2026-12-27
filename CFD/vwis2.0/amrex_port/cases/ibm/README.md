@@ -239,6 +239,19 @@ x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delt
 
 x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的流体转矩和按中点转速计算的阻尼耗功。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
 
+### 厚叶片的叶尖涡
+
+使用上文的几何文件，带初速锁轴四步，再让压力矩、黏性矩和阻尼共同改变转速。使用新目录接收 AMReX 场和 NumPy 计算结果。
+
+~~~bash
+"$exe" "$case_dir/rotor.in" ibm.output=wake.csv ibm.steps=120 ibm.dt=0.01 \
+    "ibm.n_cell=54 48 48" ibm.max_grid_size=64 ibm.rotor_hold_steps=4 \
+    ibm.rotor_inertia=0.2 ibm.generator_damping=0.02 ibm.plot_dir=wake ibm.plot_interval=60
+python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_vortex.py" --plot wake/plt00120 --out tip120
+~~~
+
+只在中心和六个相邻格都属于普通流体时计算中心差分。x、y 边界最外层略过，z 方向跨周期缝。`tip120/fields.npz` 保存物理格心坐标、有效掩码、涡量和 Q。无效处为 NaN，数组下标顺序为 z、y、x。`summary.json` 给出以原点为轴心、单位半径的[叶尖环带统计](../../../_Docs/verification/叶尖涡与变转速反馈.md#有厚度的叶片)。
+
 ### 按 VWiS 的定速节点运动计算
 
 在已生成 `rotor.ucd` 的目录中运行。算例文件带有初相位，须显式覆盖。下面从原版逻辑步 7 的位置开始，写到物理步 12。

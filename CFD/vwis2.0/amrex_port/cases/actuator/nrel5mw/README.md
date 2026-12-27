@@ -1,6 +1,6 @@
 # 用三种致动模型计算 NREL 5 MW 风轮
 
-[程序与输入](../README.md) · [载荷、近尾流与文献对照](../../../../_Docs/verification/NREL五兆瓦风轮与叶尖修正.md)
+[程序与输入](../README.md) · [载荷与文献对照](../../../../_Docs/verification/NREL五兆瓦风轮与叶尖修正.md) · [叶尖涡与变转速反馈](../../../../_Docs/verification/叶尖涡与变转速反馈.md)
 
 这组算例用同一副叶片计算致动线、致动面和带旋流的致动盘。风轮直径 126 m，轮毂半径 1.5 m，三片叶片，桨距 0°。来流沿轴向，速度 8 m/s。风轮以 9.1552 rpm 旋转，叶尖速比约 7.55。工况取自[Selvatici 与 Stevens（2025）](https://doi.org/10.1016/j.renene.2024.122265)第 2 节。5 MW 是参考机型的额定功率，本工况在额定风速以下。
 
@@ -25,12 +25,29 @@ cat tip16/turns.csv
 | `--tip` | 用两次叶素动量（BEM）计算得到的速度比修正气动载荷。去掉该项并换输出目录可做对照 |
 | `--cells-per-diameter N` | 默认 12。默认计算域沿 x 从 −1.5D 到 2.5D，横向各 3D，共 4N × 3N × 3N 个单元。D 为风轮直径 |
 | `--wide` | 计算域各向加倍，保持格距不变。单元数增至八倍 |
+| `--focus` | 近尾流小域，沿 x 从 −D 到 2D，横向各 2D。与 `--wide` 互斥。外边界更近，只用于灵敏度试验 |
+| `--subdivisions M` | 每段均分为 M 份，默认 1。子段中点单独取样和算力，沿用原段的翼型、弦长、扭角和修正倍率 |
+| `--advection mc` | 用单调中心差分（MC）限制迎风重构的斜率。默认 `upwind` |
+| `--vortex`、`--plot-interval J` | 前者在速度、压力和源项之后写三个涡量分量及 Q。后者每 J 步加写一帧。任一选项均保留初末两帧 |
 | `--kernel-width S` | 指定三次样条的物理尺度，单位 m，至少一个格距。默认 0 表示随格距改变。每个方向的支撑半宽为 2S |
 | `--steps-per-turn K` | 默认 96。时间步为 60/(9.1552 K) 秒。线和面的叶尖每步最多走一格。每直径 32 格可用 120 步 |
 | `--coupling explicit` | 每步只用起点载荷。算例默认 `predict_correct`，同时采用起点和预测终点的载荷 |
 | `--ranks M`、`--max-grid-size L` | MPI 进程数和各分块最大边长，默认 1 和 24。多卡时在启动环境把每个本地进程绑定到不同的卡 |
 
 三个模型都沿展向使用 17 个不等宽的叶素。线每片取 17 点。面每个叶素在弦向取 5 点，平均速度后算一次升阻力，沿弦等分。盘固定 64 个方位，在每个方位用局部流速和转速算叶素力，乘以 3/64 后累加。因此即使转轴转动，盘也没有逐片扫过的周期。直接运行求解器时盘的方位数默认 24，复算本例需加 `actuator.azimuthal=64`。
+
+## 观察叶尖涡
+
+沿用上文的 `case_dir`、`exe` 和工作目录。每直径 48 格、每圈 216 步，第三圈末两帧相隔 36 步，风轮转过 60°。读取 AMReX 场和统计方位信号需 NumPy 与 SciPy。
+
+~~~bash
+python3 -B "$case_dir/run.py" --exe "$exe" --out near48 --model line \
+    --focus --cells-per-diameter 48 --max-grid-size 192 --turns 3 --steps-per-turn 216 \
+    --subdivisions 3 --tip --advection mc --vortex --plot-interval 612
+python3 -B "$AVWIS_SOURCE/tests/ibm/actuator_vortex.py" --run L48 near48 --out profiles
+~~~
+
+`near48/line-fields/plt00648` 保存第三圈末的三维场。`profiles/stations.csv` 按下游距离列出叶尖环带的正 Q 峰值、三阶方位幅值和相位。`profiles/summary.csv` 汇总下游 0.125D 至 0.5D 内的结果。改变网格时同步检查时间步和核宽。[对照试验](../../../../_Docs/verification/叶尖涡与变转速反馈.md)给出同一色标下的线、面、盘结果及相位判据。
 
 ## 检查叶尖修正
 
@@ -46,14 +63,19 @@ cat bem/summary.csv
 
 ## 让转轴受力加速
 
-下面用同一副叶片，先定速两步，再按气动力矩、外矩和阻尼更新转速。转轴参数仅供测试。变速时省去单工况的速度比表，换成线或面时也要去掉 `actuator.azimuthal`。
+下面用同一副叶片，先定速两步，再按气动力矩、外矩和阻尼更新转速。转轴参数仅供测试。换成线或面时去掉 `actuator.azimuthal`。
 
 ~~~bash
+python3 -B "$case_dir/bem.py" --case "$case_dir" --out curve \
+    --tsr-grid 6 7 7.550001128813134 8 9 10
 "$exe" "$case_dir/rotor.in" "actuator.elements=$case_dir/elements.dat" \
     "actuator.airfoils=$case_dir/airfoils.dat" actuator.model=disk actuator.azimuthal=64 \
+    actuator.tip_curve=curve/tip_curve.dat actuator.subdivisions=3 actuator.advection=mc \
     actuator.inertia=4e7 actuator.hold_steps=2 actuator.generator_damping=1e6 \
     actuator.applied_torque=-12345 actuator.output=free.csv actuator.checkpoint=free12
 ~~~
+
+`curve_summary.csv` 列出每档有无叶尖损失的 BEM 结果。`tip_curve.dat` 沿用六列格式，按叶尖速比严格递增分组，每组都要按叶素表顺序列全 17 行。程序按风轮瞬时转速、半径和入口速度计算叶尖速比，逐段线性插值。预测转速与接受转速分别查表。超出范围会停止计算，应先选取覆盖预期转速的有效工况。若要从零起转，可省去 `actuator.tip_curve`。续算须保持原表内容、对流格式和每段采样数。
 
 `rotor.in` 使用单位密度、运动黏度 1.5 × 10⁻⁵ m²/s。力、转矩、功率和惯量按密度归一，比较无量纲系数时直接读 `ct` 和 `cp`。转轴功核算用 `torque_used`、角度增量以及同一步的阻尼和外矩功率。模型只处理刚性风轮和单根轴，尚未计入机舱、塔架、叶片弹性或变桨控制。
 

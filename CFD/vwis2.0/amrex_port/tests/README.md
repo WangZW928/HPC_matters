@@ -26,7 +26,9 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 
 ## 浸入边界回归
 
-[致动模型](../cases/actuator/README.md)有六项检查。构建 `avwis_ibm_checks` 后，用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_actuator_' --output-on-failure --no-tests=error` 单独核对气动力、网格传力、体力推进、应用、叶素动量和 NREL 风轮。带 NumPy 的[逐格验证和跨后端续算](../../_Docs/verification/三种致动模型与转轴反馈.md#复算方法)另行执行。用 [actuator_reference.py](ibm/actuator_reference.py) 的 `--fields` 核对物理尺度下的网格合力、轴矩及功，用 [actuator_restart.py](ibm/actuator_restart.py) 的 `--nrel` 验证载荷预测校正与跨后端续算。五圈平均和[文献对照](../../_Docs/verification/NREL五兆瓦风轮与叶尖修正.md)单独计算。
+[致动模型](../cases/actuator/README.md)有八项检查。构建 `avwis_ibm_checks` 后，用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_actuator_' --output-on-failure --no-tests=error` 单独核对气动力、网格传力、体力推进、应用、叶素动量、NREL 风轮、涡量和变转速叶尖修正。
+
+带 NumPy 的[逐格验证和跨后端续算](../../_Docs/verification/三种致动模型与转轴反馈.md#复算方法)另行执行。[actuator_reference.py](ibm/actuator_reference.py) 的 `--fields` 核对网格合力、轴矩及功，[actuator_tip_audit.py](ibm/actuator_tip_audit.py) 的 `--fields` 从速度重算涡量与 Q。[actuator_restart.py](ibm/actuator_restart.py) 选 `--nrel --wake` 可同时检查限幅输运、展向细分、随转速变动的叶尖修正与跨后端续算。[厚叶片场](ibm/rotor_vortex.py)和[致动模型环带分析](ibm/actuator_vortex.py)各自支持 `--self-test`。参见[叶尖涡与变转速反馈](../../_Docs/verification/叶尖涡与变转速反馈.md)和[文献对照](../../_Docs/verification/NREL五兆瓦风轮与叶尖修正.md)。
 
 日常回归和物理验收分开进行。[设计复核](../../_Docs/verification/IBM设计与代码风格复核.md)列出后端、进程数和旧版检查点对照。另可复算[等比网格阻力](../../_Docs/verification/浸入边界载荷加密.md#扩大加密范围后阻力差是否下降)、[换向步六阶段动量](../../_Docs/verification/平移圆柱动量与功.md#如何复算)和[六周期振子](../../_Docs/verification/IBM与FSI移植记录.md#受力圆柱的六周期响应)。
 

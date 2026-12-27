@@ -74,10 +74,14 @@ tail -n 1 rest.csv
 | `chord`、`sections`、`polar` | 线和面共用一张极线时使用。默认弦长 0.15，`sections` 替代常弦长，不能同时指定 `chord`。`polar` 替代内置解析极线 |
 | `elements`、`airfoils` | [非均匀叶素和多组翼型](nrel5mw/README.md#几何与翼型数据)成对给出。按表内的径向宽度、弦长和翼型积分。不能再用 `radial`、`chord`、`sections`、`polar` 或盘系数 |
 | `tip_ratios` | 仅用于指定转速并给出叶素与翼型表的工况。按[速度比](nrel5mw/README.md#检查叶尖修正)修正升阻力计算中的速度，流体做功仍用原采样速度 |
+| `tip_curve` | [多档叶尖速比表](nrel5mw/README.md#让转轴受力加速)，适用于有叶素表的定速或受力转轴。与 `tip_ratios` 互斥，不外推 |
+| `subdivisions` | 每个表列叶素的径向积分点数，正整数，默认 1。弦向点数和方位数不变 |
+| `advection` | 默认 `upwind`。全流体笛卡尔推进可选 `mc` 限幅重构，两种格式的检查点须各自续算 |
 | `chordwise` | 面的弦向点数，至少 2，默认 5 |
 | `azimuthal`、`disk_ct`、`disk_cq`、`disk_curve` | 盘的方位数、推力与转矩系数，默认 24、0.8、0.06。选用曲线时不能再给常数系数 |
 | `checkpoint`、`restart` | 最终步的新检查点目录、要读取的已有检查点目录 |
 | `plot_interval`、`plot_dir` | 同时指定正间隔和新目录。输出初始步、间隔步及末步的 AMReX plotfile，续算时略过起始检查点。含 `u v w p ax ay az`，后三项是该行状态算出的流体加速度源 |
+| `plot_vortex` | 默认为 0。设为 1 并开启场输出后，追加 `omega_x omega_y omega_z`（s⁻¹）和 `Q`（s⁻²）。见[叶尖涡示例](nrel5mw/README.md#观察叶尖涡) |
 
 时间步需满足来流与显式黏性的初始稳定性检查。线和面每步的叶尖行程还须不超过较小的横向网格间距，面按含半弦长的包络半径检查。转轴加速后也会检查。局部流速与载荷可能继续增长，计算前还要做步长敏感性试验。
 

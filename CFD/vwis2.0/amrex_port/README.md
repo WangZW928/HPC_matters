@@ -11,7 +11,7 @@
 | `avwis_general_flow` | `avwis.*` 参数。一般曲线网格、动量和压力联合推进、CN 与 BDF2、LES | [流动算子](src/flow/)、[几何度量](src/geometry/) |
 | `avwis` | `inputs/*.in`。支持 `solve`、`case_*` 和 `benchmark_*`，用于笛卡尔、正交映射与特定弱剪切算例 | [驱动](applications/cartesian/)、[求解器](src/cartesian/)、[算例](cases/)、[基准](benchmarks/) |
 | `avwis_ibm_flow` | `ibm.*` 参数。单层笛卡尔 IBM，固定体和运动体共存，支持受力平移、定轴转动、强弱耦合和联合重启 | [驱动](applications/ibm/)、[算法](src/ibm/)、[圆柱和转子算例](cases/ibm/README.md) |
-| `avwis_actuator_flow` | `actuator.*` 参数。线、面、盘共用叶素与翼型，支持定速叶尖修正、显式或预测校正转轴反馈、续算 | [驱动](applications/actuator/)、[气动与网格传力](src/actuator/)、[三个短算例](cases/actuator/README.md)、[NREL 5 MW](cases/actuator/nrel5mw/README.md) |
+| `avwis_actuator_flow` | `actuator.*` 参数。线、面、盘共用叶素与翼型，支持定速或变速叶尖修正、转轴反馈、涡量与 Q 输出、续算 | [驱动](applications/actuator/)、[气动与网格传力](src/actuator/)、[三个短算例](cases/actuator/README.md)、[NREL 5 MW 叶尖涡](cases/actuator/nrel5mw/README.md#观察叶尖涡) |
 | `avwis_turbulent_channel` | 平板交错网格、三级 RK 与 Fourier 投影。MPI 按壁法向分层，CUDA 每进程一张卡，支持跨节点 | [驱动](applications/channel/mac/)、[计算与通信](src/channel/mac/)、[full512](cases/full512/) |
 | `avwis_vwis_turbulent_channel` | 使用原 VWiS 面模板和原生增量投影的单进程通道 | [原生通道](applications/channel/native/) |
 | `avwis_contracts` | 测试构建提供。接受 `contract_*`，也能处理旧脚本混用的生产模式 | [契约分派](tests/contracts/ContractMain.cpp)、[回归索引](tests/README.md) |
