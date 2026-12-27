@@ -26,7 +26,7 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 
 ## 浸入边界回归
 
-日常回归和物理验收分开进行。[三端复测](../../_Docs/verification/IBM与FSI移植记录.md#12-月-27-日修复与复测)列出后端和进程数。另可复算[等比网格阻力](../../_Docs/verification/浸入边界载荷加密.md#扩大加密范围后阻力差是否下降)、[换向步六阶段动量](../../_Docs/verification/平移圆柱动量与功.md#如何复算)和[六周期振子](../../_Docs/verification/IBM与FSI移植记录.md#受力圆柱的六周期响应)。
+日常回归和物理验收分开进行。[设计复核](../../_Docs/verification/IBM设计与代码风格复核.md)列出后端、进程数和旧版检查点对照。另可复算[等比网格阻力](../../_Docs/verification/浸入边界载荷加密.md#扩大加密范围后阻力差是否下降)、[换向步六阶段动量](../../_Docs/verification/平移圆柱动量与功.md#如何复算)和[六周期振子](../../_Docs/verification/IBM与FSI移植记录.md#受力圆柱的六周期响应)。
 
 `avwis_ibm_checks` 负责构建可执行文件。下面先列出本次配置已注册的用例，再用 CTest 运行。只看最短的入门验证时，可把最后一行的正则改成 `^avwis_ibm_(cylinder|fsi|rotor|structure)$`。
 
@@ -43,8 +43,8 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 | 目的 | CTest 名称 | 复测范围 |
 | --- | --- | --- |
 | 线性压力与力矩 | `avwis_ibm_pressure_loads` | 同一三棱柱的连续体、网格阶梯体和实际取压位置。三档网格各测两种压力零点 |
-| 批量采样和遮挡 | `avwis_ibm_loads`、`avwis_ibm_multibody` | 两个完整批次与尾段、同体与独立物体的遮挡、周期像和多进程空采样 |
-| [启动与重启](ibm/fsi_audit.py) | `avwis_ibm_fsi`、`avwis_ibm_tandem` | 检查默认和直接解、初始载荷、两条方程的有符号残差、策略不匹配和输出路径冲突 |
+| 批量采样和遮挡 | `avwis_ibm_loads`、`avwis_ibm_multibody` | 两个完整批次与尾段、同体与独立物体的遮挡、多周期平移、超长路径、不可分辨的位移和多进程空采样 |
+| [启动与重启](ibm/fsi_audit.py) | `avwis_ibm_fsi`、`avwis_ibm_tandem` | 检查两种结构解法、初始载荷、逐体参考面积与列顺序、方程余量、拒绝续算后未创建输出及路径冲突 |
 | [面元历史恢复](legacy_replay/SURFACE_STATS.md#从静止体联合检查点续算) | `avwis_ibm_surface_restart` | 检查第 0 和第 2 步接续、损坏输入、同分块与换分块结果。跨后端另传 `--resume-exe` |
 | [轴向剪切解析力](../../_Docs/verification/轴向剪切载荷与功.md) | `avwis_ibm_exact_load_fast` | 有 NumPy 的串行 CPU 构建检查两档。完整三档从头运行 `exact_load.py`，省略 `--quick` |
 | [运动圆柱的动量与功](../../_Docs/verification/平移圆柱动量与功.md) | `avwis_ibm_step_budget` | 有 NumPy 的串行 CPU 构建重算 64 步档。可用 `--fields` 复查 MPI 或 GPU 保留的 128 步档 |

@@ -131,11 +131,11 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 "$exe" "$case_dir/fsi_cylinder.in"
 ~~~
 
-`ibm.steps` 指最终绝对步号。`a.csv` 含第 0、1 步，`b.csv` 从第 2 步开始。检查点只在最后一个已接受步写出。输出文件和检查点目录须使用新路径。续算时保持物理参数、时间步、表面和求解选项相同，允许改变分块。完整检查见 [fsi_audit.py](../../tests/ibm/fsi_audit.py)。
+`ibm.steps` 指最终绝对步号。`a.csv` 含第 0、1 步，`b.csv` 从第 2 步开始。检查点只在最后一个已接受步写出。输出文件和检查点目录须使用新路径。续算时保持物理参数、时间步、表面和求解选项相同，允许改变分块。若重启参数不匹配，或 `ibm.steps` 不大于保存的步号，程序会在创建 CSV 和绘图目录前退出。修正输入后可沿用这次未创建的路径。完整检查见 [fsi_audit.py](../../tests/ibm/fsi_audit.py)。
 
 - `ibm.fsi=1` 时，`dgf` 控制 x、y、z 三轴。初始位移相对 UCD 参考面，初始速度在禁用方向须为零。弹簧项取 `red_vel` 的平方，阻尼项系数为 `2*damp*red_vel`，`mu_s` 乘以总积分力。若需按原版的平移受力约定换算，设置 `ibm.legacy_force_scaling=1`。
 - `ibm.rfsi=1` 时，`rotdir=0/1/2` 分别选 x、y、z，`moment_center` 给出固定轴心，`initial_angle` 用弧度，`initial_omega` 为有符号角速度。`applied_moment` 给出三分量外力矩。沿用[原版转动方程](../../src/ibm/AVWiSIBStructure.H)，`damp` 只作用于 x 轴。此模式和 `rotor_omega` 转轴输入互斥。
-- `ibm.str=1` 用上次接受的载荷做一次弱耦合。`ibm.str>1` 限定同一物理步的强耦合子迭代次数。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。耗尽次数即报错，拒绝步不写入 CSV。
+- `ibm.str=1` 用上次接受的载荷做一次弱耦合。`ibm.str>1` 限定同一物理步的强耦合子迭代次数。`relaxation` 为固定权重或 Aitken 初值，`aitken=1` 开启动态松弛。达到上限仍未收敛时，错误信息会给出迭代差、平移方程余量和容差。拒绝步不写入 CSV。
 - 平移默认采用 `ibm.structure_solve=checked23`。先做原版 23 次更新，代回方程后若余量超过舍入误差范围，直接解二元线性方程。`direct` 每次都直接解。两种方式都要核对方程。
 - 默认 `ibm.fsi_startup=projected` 保留初始化时积分的总力。仅在 `fluid` 投影的弱耦合平移中，可用 `viscous_only` 评估[启动压力冲量](../../../_Docs/verification/IBM与FSI移植记录.md#弱耦合第一步用了哪一次力)。它只让结构第一步取初始黏性力，原流场、CSV 中的原始载荷及后续总力取法不变。改变启动选项或平移求解方式需从头算。多体时按物体设置，例如 `ibm.rear.structure_solve=direct`。
 
@@ -159,13 +159,13 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 "$AVWIS_BUILD/avwis_ibm_flow" "$case_dir/tandem.in"
 ~~~
 
-`ibm.bodies = front rear` 声明物体顺序。每个名称只能使用字母、数字和下划线，且不得重名。下列参数的作用范围不同。
+`ibm.bodies = front rear` 声明物体顺序。每个名称只能使用字母、数字和下划线，且不得重名。例如，后体的平移方向写作 `ibm.rear.dgf = 0 1 0`。若只给两个数，报错会指向 `ibm.rear.dgf`。同一物体只能选择受力平移或绕固定轴转动。
 
 | 范围 | 输入和结果 |
 | --- | --- |
 | 整个流场 | `ibm.n_cell`、时间步、黏度、投影、剪切格式、子迭代上限和容差等仍放在 `ibm` 下。所有刚体经过同一次流场求解，全体残差取最大值 |
 | 单个物体 | 以 `ibm.rear.` 为例，分别指定 `surface`、`output`、`moment_center`、`reference_area` 及该体的运动或结构参数。`offset` 同时平移参考三角面和力矩中心，结构位移在此基础上叠加 |
-| 逐体记录 | `front.csv` 与 `rear.csv` 分别给出位姿、力、力矩和系数。单元数、散度、入口和出口通量是共用流场的统计量，不能逐体相加 |
+| 逐体记录 | `front.csv` 与 `rear.csv` 分别给出位姿、力、力矩和系数。两份文件中的 `Cd` 和 `Cl` 各用本体的 `reference_area`，只有启用 FSI 的物体才写结构列。单元数、散度、入口和出口通量是共用流场的统计量，不能逐体相加 |
 | 续算 | `ibm.checkpoint` 保存所有物体和流体。重启时须保持物体名称、次序和几何一致。允许改变分块和并行后端 |
 
 目前要求实体和强制层能够分别辨认。重叠或共用近壁单元会导致试步拒绝。载荷采样点还需避开其他物体的内部。程序不求碰撞和接触力。[串列检查](../../tests/ibm/tandem_audit.py)验证输入次序、重启与下游受力方程。[跨后端续算](../../tests/ibm/backend_restart.py)用 `--cpu`、`--mpi`、`--cuda` 指定三个可执行文件，另给 `--work-root` 指定已有的临时目录。

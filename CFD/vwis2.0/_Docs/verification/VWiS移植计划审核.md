@@ -1,5 +1,11 @@
 # VWiS 移植计划审核
 
+## 2026 年 12 月 27 日设计和代码风格复核
+
+[本轮复核](IBM设计与代码风格复核.md)从 `525a1e0` 开始，`68caf65` 修复了多体参数名误报、无效重启占用输出路径、单体和多体对混合运动的检查不一致，以及极大位移下周期像循环可能停滞的问题。载荷采样、耦合、动量诊断和应用输出各有独立的回归依据。
+
+该轮未改变[任务清单](../AMReX移植任务清单.md#p6-ibm)的验收状态。IBM 完成 3/5，FSI 完成 2/4。下一项仍是核对平移圆柱换向步的横向冲量。阻力和受力响应还需独立的网格与时间步收敛证据。
+
 ## 2026 年 12 月 27 日代码与进度复核
 
 **刚体平移的停止条件、跨周期力臂和近距离穿壁采样已修复。换向步的动量收支、圆柱阻力与流固响应仍未通过联合验收。** 目前可用简化刚性转子检查定速旋转、受力起转和轴功。预测实机推力、功率曲线和疲劳载荷还缺独立依据。
@@ -19,7 +25,7 @@
 
 ### 代码风格、目录和使用方式
 
-[驱动](../../amrex_port/applications/ibm/AVWiSIBMFlow.cpp)从 1,014 行减至 505 行，管理求解流程和输出时机。[输入](../../amrex_port/applications/ibm/AVWiSIBMInput.cpp)负责逐体解析、组合检查与路径预检，[历史](../../amrex_port/applications/ibm/AVWiSIBMHistory.cpp)负责重启签名和状态编解码。输出选项从具名配置读取。数值算子在 [src/ibm](../../amrex_port/src/ibm/)，算例在 [cases/ibm](../../amrex_port/cases/ibm/)，新回归归入 [tests/ibm](../../amrex_port/tests/ibm/)。[目录索引](../00_整体架构.md#从目录找到实际运行的程序)说明原版复演、二维研究程序和生产目标的关系。
+在 `40ae7c6` 中，[驱动](../../amrex_port/applications/ibm/AVWiSIBMFlow.cpp)从 1,014 行减至 505 行。随后又将逐体 CSV 拆出，驱动保留求解流程和输出时机。[输入](../../amrex_port/applications/ibm/AVWiSIBMInput.cpp)负责逐体解析、组合检查与路径预检，[历史](../../amrex_port/applications/ibm/AVWiSIBMHistory.cpp)负责重启签名和状态编解码。输出选项从具名配置读取。数值算子在 [src/ibm](../../amrex_port/src/ibm/)，算例在 [cases/ibm](../../amrex_port/cases/ibm/)，新回归归入 [tests/ibm](../../amrex_port/tests/ibm/)。[目录索引](../00_整体架构.md#从目录找到实际运行的程序)说明原版复演、二维研究程序和生产目标的关系。
 
 `avwis_ibm_flow --help` 可在初始化 AMReX 前查看入口。I/O 进程预先检查几何、重启输入、逐体 CSV 和各输出目录是否重叠，再广播检查结果。多体参数错误带物体名。预检可以拦截已知冲突，写盘过程中断仍可能留下部分文件。每次复算使用新目录。先跑[三步受力圆柱](../04_编译与运行.md#运行受力圆柱)，再按[算例说明](../../amrex_port/cases/ibm/README.md#受力平移与重启)换分块重启。关闭测试可单独构建应用。检测不到 NumPy 时，CMake 明示跳过依赖它的测试，CPU 仍实跑 48 项 IBM 回归。
 
