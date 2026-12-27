@@ -53,7 +53,7 @@ def simulate(exe, ranks, work, mode, width, count, *, increments=False, persiste
         subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
-def read(path, width, count, *, speed=0., increments=False):
+def read(path, width, count, *, speed=0., angle=.07, increments=False):
     with path.open(newline="") as stream:
         rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(stream)]
     require(len(rows) == count + 1, f"{path}: incomplete time history")
@@ -66,7 +66,7 @@ def read(path, width, count, *, speed=0., increments=False):
         require(all(reaction(row, "recorded") == (i > 0) for i, row in enumerate(rows)),
                 f"{path}: missing rotor reaction")
     close(rows[0]["rotor_omega"], speed, "initial speed")
-    close(rows[0]["rotor_angle"], .07, "initial angle")
+    close(rows[0]["rotor_angle"], angle, "initial angle")
     return rows
 
 
@@ -136,11 +136,15 @@ def revolution(work, width, count, exe, ranks, *, persistent=False, load_offset=
                shear_stages=False, quadratic=False):
     """Check the same angle span, retaining the transient first sector."""
     name = f"turn-{width}-{count}"
-    dt = 2 * math.tau / count
     if exe:
         simulate(exe, ranks, work, "turn", width, count, persistent=persistent,
                  load_offset=load_offset, shear_stages=shear_stages, quadratic=quadratic)
     rows = read(work / f"{name}.csv", width, count, speed=.5)
+    return revolution_statistics(rows, width, count, persistent=persistent, shear_stages=shear_stages)
+
+
+def revolution_statistics(rows, width, count, *, persistent=False, shear_stages=False):
+    dt = 2 * math.tau / count
     result = audit(rows, None, dt=dt, hold=count, require_decomposition=persistent)
     close(rows[-1]["rotor_angle"] - rows[0]["rotor_angle"], math.tau, "one revolution")
     covered = int(sum(r["newly_covered"] for r in rows))

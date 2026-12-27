@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import shlex
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,7 @@ from rotor_budget import (BLADE_LOWER, BLADE_UPPER, PREFIX, blade_frames, check_
                           face_side, mirror_traces, nearest_blade, neighbor, read_state,
                           require, rigid_velocity)
 from rotor_recovery import recovered_velocity
+from rotor_surface_split import SPAN_COUNT, span_indices, step_angle_parameters
 
 
 PARTS = ("mirror_increment", "start_trace_correction")
@@ -30,6 +32,8 @@ def load_step(work, step, grid, position, dt, persistent):
     close(row["time"], step * dt, f"{label}: accepted time")
 
     header = (work / f"{label}.chk" / "Header").read_text().splitlines()
+    step_angle_parameters(shlex.split(header[6])[0].split(), allow_step_angle=False)
+    require("rotor_wall_omega" not in row, f"{label}: unsupported wall angular rate column")
     options = header[5].split()
     require(options[4:6] == ["0", str(int(persistent))], f"{label}: increment mode mismatch")
     close(float(options[0]), 1., f"{label}: inlet speed")
@@ -90,10 +94,12 @@ def nearest_blades(faces, angle):
     return np.argmin(distances, axis=0)
 
 
-def split(old, new, q0, q1, row, position, h, dt, persistent):
+def split(old, new, q0, q1, row, position, h, dt, persistent, *, by_span=False, wall_omega=None):
     old_tags, _, _, old_velocity = old
     tags, _, pressure, _ = new
-    angle, omega = row["rotor_angle"], row["rotor_omega"]
+    angle = row["rotor_angle"]
+    omega = row["rotor_omega"] if wall_omega is None else wall_omega
+    wall_pose = dict(row, rotor_omega=omega)
     fluid, old_fluid = tags != 3, old_tags != 3
     start = np.where(fluid[..., None], old_velocity, rigid_velocity(position, omega))
     eligible = (tags == 0) & old_fluid
@@ -105,10 +111,11 @@ def split(old, new, q0, q1, row, position, h, dt, persistent):
     delta = raw_transverse_step(start, old_tags, tags, q0, position, omega, h, dt)
     predicted = start.copy()
     predicted[..., 1:] += delta
-    before, after = mirror_traces(tags, position, row, h, start, predicted)
+    before, after = mirror_traces(tags, position, wall_pose, h, start, predicted)
 
-    counts = np.zeros(3, dtype=int)
-    impulse = np.zeros((3, len(PARTS)))
+    groups = 3*SPAN_COUNT if by_span else 3
+    counts = np.zeros(groups, dtype=int)
+    impulse = np.zeros((groups, len(PARTS)))
     max_error = 0.
     persistent_fluid = fluid & old_fluid
     for d in (1, 2):
@@ -150,9 +157,16 @@ def split(old, new, q0, q1, row, position, h, dt, persistent):
         face[:, d] += h / 2
         blade = nearest_blades(face, angle)
         arm = face[:, 1] if d == 2 else -face[:, 2]
-        counts += np.bincount(blade, minlength=3)
+        group = blade
+        if by_span:
+            radial_axes = np.array([frame[0] for frame in blade_frames(angle)])
+            radial = np.sum(face*radial_axes[blade], axis=-1)
+            group = blade*SPAN_COUNT + span_indices(radial)
+        counts += np.bincount(group, minlength=groups)
         for index, term in enumerate((mirror_increment, trace_correction)):
-            impulse[:, index] += np.bincount(blade, h**3 * arm * term[active], minlength=3)
+            impulse[:, index] += np.bincount(group, h**3 * arm * term[active], minlength=groups)
+    if by_span:
+        return counts.reshape(3, SPAN_COUNT), impulse.reshape(3, SPAN_COUNT, len(PARTS)), max_error
     return counts, impulse, max_error
 
 

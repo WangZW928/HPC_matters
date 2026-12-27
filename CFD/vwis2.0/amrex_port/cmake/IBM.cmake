@@ -304,6 +304,14 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
             ${shaft_reference_args})
     set_tests_properties(avwis_ibm_shaft_applied PROPERTIES TIMEOUT 600)
+    add_test(NAME avwis_ibm_shaft_quadrature
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/shaft_quadrature.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
+            ${shaft_reference_args})
+    add_test(NAME avwis_ibm_rotor_vwis
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_vwis.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_shaft_quadrature avwis_ibm_rotor_vwis PROPERTIES TIMEOUT 600)
     add_test(NAME avwis_ibm_prescribed_axis
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/prescribed_axis_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

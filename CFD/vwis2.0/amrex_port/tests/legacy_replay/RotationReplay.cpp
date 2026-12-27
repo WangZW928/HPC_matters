@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -43,7 +44,8 @@ void PetscFPrintf(int, FILE* file, char const* format, T... values)
 
 struct Clock {
     int global = 7, local = 7;
-    double getDt() const { return 0.125; }
+    double dt = 0.125;
+    double getDt() const { return dt; }
     int get_tistart() const { return 3; }
     Vec getNvert() { return &global; }
     Vec getlNvert() { return &local; }
@@ -211,10 +213,19 @@ void run_case(std::ostream& csv, std::string const& mode, int axis, double speed
                                            std::abs(reported.omega-expected_speed)});
         check(state_error<tolerance,"unexpected stored rotation state");
         detail::Pose const rate({},fixed), prior({},last), state({},reported);
+        // Compare the port's production pose and wall field with the original
+        // node update, whose geometry uses the input rate in every mode.
+        Rotor const configured{true,center,0.,speed,axis};
+        Rotor const vwis = vwis_prescribed_rotor(configured,dt,ti,f.d_ti_lastsave);
+        detail::Pose const vwis_pose({},vwis);
+        double vwis_pose_error=0, vwis_wall_error=0;
         double pose_error=0, sinc_error=0, old_error=0, state_gap=0, velocity_gap=0;
         for (int i=0; i<3; ++i) {
             auto const ref=fixture.initial(i), x=fixture.position(i);
             pose_error=std::max({pose_error,error(x,rate.world(ref)),error(ref,rate.reference(x))});
+            auto const vwis_node=vwis_pose.world(ref);
+            vwis_pose_error=std::max(vwis_pose_error,error(x,vwis_node));
+            vwis_wall_error=std::max(vwis_wall_error,error(vector(fixture.u[i]),wall(vwis,vwis_node)));
             auto corrected=wall(fixed,x);
             auto initial=wall(last,prior.world(ref));
             for (double& w : corrected) w*=difference_factor(speed*dt,1.);
@@ -232,10 +243,12 @@ void run_case(std::ostream& csv, std::string const& mode, int axis, double speed
         check((!f.d_prescribed_rotation || restarting) ? state_gap>.01 : state_gap<tolerance,
               "unexpected agreement between structural and geometric angle");
         check(velocity_gap>1.e-5,"expected analytic and native velocity to differ");
+        check(std::max(vwis_pose_error,vwis_wall_error)<tolerance,
+              "production VWiS pose or wall velocity disagrees with native nodes");
         csv<<mode<<','<<axis<<','<<ti<<','<<speed<<','<<trial.angle<<','<<trial.omega<<','
            <<reported.angle<<','<<reported.omega<<','<<fixed.angle<<','<<state_error<<','
            <<pose_error<<','<<normal_error<<','<<centroid_error<<','<<sinc_error<<','
-           <<old_error<<','<<state_gap<<','<<velocity_gap<<','<<sign_gap<<'\n';
+           <<old_error<<','<<state_gap<<','<<velocity_gap<<','<<sign_gap<<','<<vwis_pose_error<<','<<vwis_wall_error<<'\n';
         // Shift both sides explicitly to compare the same starting state.
         // The original main loop omits this FSI call.
         f.CopyLastStep();
@@ -263,16 +276,55 @@ void dispatch()
         }
     }
 }
+// Each record starts from the preceding accepted flow state and supplies
+// the independently measured moment at each end of that step.
+void replay_shaft_history(char const* input, char const* output)
+{
+    std::ifstream in(input);
+    std::ofstream out(output);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out<<std::setprecision(std::numeric_limits<double>::max_digits10);
+    native::FSI f;
+    f.d_rotdir=0;
+    check(bool(in>>f.clock.dt) && std::isfinite(f.clock.dt) && f.clock.dt>0,
+          "invalid shaft history timestep");
+    constexpr double inertia=.2, damping=.02;
+    auto& state=f.d_fsi[0];
+    state.mu_s=1/inertia;
+    state.damp=damping/(2*inertia);
+
+    int step;
+    while (in>>std::ws && in.peek()!=std::char_traits<char>::eof()) {
+        check(bool(in>>step>>state.S_ang_r[0]>>state.S_ang_r[1]
+                     >>state.M_x_real>>state.M_x>>state.Mx_applied),
+              "invalid shaft history record");
+        f.CalculateFSIRotation(&state);
+        out<<step<<' '<<state.S_ang_n[0]<<' '<<state.S_ang_n[1]<<'\n';
+    }
+}
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 3) {
+        replay_shaft_history(argv[1],argv[2]);
+        return 0;
+    }
+    check(argc==1,"expected no arguments or shaft input and output paths");
+    Rotor const tiny_rate{true,{},0.,.25,0};
+    auto const tiny_dt = std::numeric_limits<double>::denorm_min();
+    auto const tiny_pose = vwis_prescribed_rotor(tiny_rate,tiny_dt,4,4);
+    check(tiny_pose.angle == 2*tiny_dt && tiny_pose.omega == tiny_rate.omega,
+          "underflow in a single increment erased a representable angle or rate");
+    int const last = std::numeric_limits<int>::max();
+    auto const late_pose = vwis_prescribed_rotor(tiny_rate,1.,last,last);
+    check(late_pose.angle == .5*last,"step plus offset overflowed");
     std::ofstream csv("rotation.csv");
     csv.exceptions(std::ios::failbit | std::ios::badbit);
     csv<<std::setprecision(17)
        <<"mode,axis,ti,angvel,solved_angle,solved_omega,stored_angle,stored_omega,node_angle,"
          "angle_error,fixed_rate_pose_error,normal_error,center_error,sinc_error,old_sinc_error,"
-         "state_to_node_gap,velocity_gap,opposite_moment_omega_gap\n";
+         "state_to_node_gap,velocity_gap,opposite_moment_omega_gap,vwis_pose_error,vwis_wall_error\n";
     for (int axis=0; axis<3; ++axis) {
         run_case(csv,"positive",axis,1.25);
         run_case(csv,"negative",axis,-1.25);

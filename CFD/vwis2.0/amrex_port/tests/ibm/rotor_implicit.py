@@ -23,7 +23,7 @@ AITKEN = "ibm.shaft_aitken=1"
 
 
 def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque=0.,
-                require_decomposition=True):
+                require_decomposition=True, trapezoidal=False):
     """The fluid impulse and the work use the same accepted angular displacement."""
     stats = audit(rows, None, hold=hold, dt=dt, require_decomposition=require_decomposition,
                   applied_torque=applied_torque)
@@ -35,7 +35,13 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque
                 require(weight == 0., "weight without a relaxation update")
             else:
                 require(0.1 <= weight <= 1.2, f"invalid Aitken weight {weight}")
+    quadrature_columns = ("shaft_previous_torque", "shaft_torque_target")
+    for row in rows:
+        require(all((key in row) == trapezoidal for key in quadrature_columns),
+                "unexpected shaft quadrature columns")
     for row in rows[:hold + 1]:
+        if trapezoidal:
+            require(all(row[key] == 0. for key in quadrature_columns), "quadrature on locked shaft")
         require(row["shaft_iterations"] == row["shaft_residual"] == 0, "iteration on locked shaft")
     work_defect = max_residual = max_energy = max_lag = 0.
     iterations = []
@@ -43,7 +49,12 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque
         count = row["shaft_iterations"]
         require(count.is_integer() and 1 <= count <= LIMIT, "invalid trial count")
         iterations.append(int(count))
-        residual = abs(row[source] - row["torque_used"])
+        target = row[source]
+        if trapezoidal:
+            close(row["shaft_previous_torque"], old[source], "previous accepted torque endpoint", 2.e-13)
+            target = (old[source] + row[source]) / 2
+            close(row["shaft_torque_target"], target, "trapezoidal torque target", 2.e-13)
+        residual = abs(target - row["torque_used"])
         close(row["shaft_residual"], residual, "unrelaxed torque defect", 2.e-14)
         require(residual <= tolerance, f"accepted excessive torque defect {residual}")
         omega, previous = row["rotor_omega"], old["rotor_omega"]
@@ -57,7 +68,7 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque
         error = abs(energy - (row["torque_used"] + applied_torque) * travel)
         require(error <= 2.e-13, "shaft energy balance")
         stats["applied_work"] += row["torque_used"] * travel
-        work_defect += (row[source] - row["torque_used"]) * travel
+        work_defect += (target - row["torque_used"]) * travel
         max_residual = max(max_residual, residual)
         max_energy = max(max_energy, error)
         max_lag = max(max_lag, abs(row[source] - old[source]))
@@ -68,12 +79,14 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque
     return stats
 
 
-def check_roots(exe, root, trajectories, accelerated=None, *, applied_torque=0.):
+def check_roots(exe, root, trajectories, accelerated=None, *, applied_torque=0., trapezoidal=False):
     """The test driver varies speed directly and rejects every fluid trial."""
     log = root / "reference.log"
     command = [str(exe.resolve()), "surface=rotor.ucd"]
     if applied_torque:
         command.append(f"applied_torque={applied_torque}")
+    if trapezoidal:
+        command.append("trapezoidal=1")
     with log.open("x") as stream:
         subprocess.run(command, cwd=root, stdout=stream,
                        stderr=subprocess.STDOUT, timeout=300, check=True)

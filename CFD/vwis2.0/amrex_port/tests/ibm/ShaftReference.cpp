@@ -65,7 +65,7 @@ void check_rejected(Advance const& flow, Rotor const& held, std::array<MultiFab,
 
 Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
              amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
-             bool use_reaction, double applied_torque)
+             bool use_reaction, double applied_torque, bool trapezoidal)
 {
     AdvanceOptions options;
     options.inlet_velocity = 1;
@@ -78,7 +78,19 @@ Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
     Rotor held{true,{},0.07,0.5,0};
     flow.initialize(dt,{},{},held);
     held.angle += dt*held.omega;
-    flow.advance(dt,{},{},held);
+    auto const accepted = flow.advance(dt,{},{},held);
+    double previous_torque = 0;
+    if (trapezoidal) {
+        if (use_reaction) {
+            if (!accepted.rotor_reaction.recorded) {
+                throw std::runtime_error("Shaft reference has no previous rotor reaction");
+            }
+            previous_torque = accepted.rotor_reaction.torque;
+        } else {
+            auto const loads = flow.body_loads({held.center}).front();
+            previous_torque = loads.pressure_moment[0]+loads.viscous_moment[0];
+        }
+    }
 
     auto const fields = accepted_fields(flow);
     std::array<MultiFab,6> saved;
@@ -111,7 +123,8 @@ Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
         flow.reject_trial();
         check_rejected(flow,held,saved);
         // Torque balance for the midpoint shaft step, evaluated at this trial.
-        double const residual = inertia*(omega-held.omega)/dt+damping*mid-torque-applied_torque;
+        double const fluid_torque = trapezoidal ? (previous_torque+torque)/2 : torque;
+        double const residual = inertia*(omega-held.omega)/dt+damping*mid-fluid_torque-applied_torque;
         if (!std::isfinite(residual)) {
             throw std::runtime_error("Shaft reference has a nonfinite torque residual");
         }
@@ -183,6 +196,11 @@ void run()
     if (!std::isfinite(applied_torque)) {
         throw std::invalid_argument("Shaft reference applied_torque must be finite");
     }
+    int trapezoidal = 0;
+    amrex::ParmParse().query("trapezoidal",trapezoidal);
+    if (trapezoidal != 0 && trapezoidal != 1) {
+        throw std::invalid_argument("Shaft reference trapezoidal must be 0 or 1");
+    }
     std::string surface_path;
     amrex::ParmParse().get("surface",surface_path);
     SurfaceSearch const surface(read_ucd(surface_path));
@@ -193,7 +211,7 @@ void run()
     cells.maxSize(16);
     amrex::DistributionMapping const mapping(cells);
     for (bool use_reaction : {false,true}) {
-        auto const result = solve(geometry,cells,mapping,surface,use_reaction,applied_torque);
+        auto const result = solve(geometry,cells,mapping,surface,use_reaction,applied_torque,trapezoidal != 0);
         amrex::Print() << std::setprecision(17)
                        << "SHAFT_REFERENCE " << (use_reaction ? "reaction" : "surface")
                        << ' ' << result.omega << ' ' << result.theta << ' ' << result.torque

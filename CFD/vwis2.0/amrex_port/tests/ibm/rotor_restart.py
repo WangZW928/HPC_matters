@@ -81,6 +81,8 @@ def verify(args, work, summary):
     controls = ["ibm.persistent_increment=1"] if args.persistent else []
     if args.implicit:
         controls.extend(CONTROLS)
+    if args.trapezoidal:
+        controls.append("ibm.shaft_quadrature=trapezoidal")
     if args.aitken:
         controls.append(AITKEN)
     if args.load_offset != DEFAULT_OFFSET:
@@ -113,16 +115,19 @@ def verify(args, work, summary):
     suffix = solve("cuda", cuda, MPI_LAST + 1, LAST_STEP, 12, "mpi")
     chain = prefix + middle + suffix
     for name, history in (("reference", reference), ("restart", chain)):
-        summary[name] = (check_shaft(history, TORQUE, applied_torque=external_torque)
+        summary[name] = (check_shaft(history, TORQUE, applied_torque=external_torque,
+                                    trapezoidal=args.trapezoidal)
                          if args.implicit else
                          audit(history, TORQUE, require_decomposition=True,
                                applied_torque=external_torque))
     summary["restart_interface"] = []
     for before, after in ((prefix[-1], middle[0]), (middle[-1], suffix[0])):
         require(abs(before[TORQUE]) > 1.e-8, f"step {before['step']:g}: zero feedback across restart")
-        # Implicit steps use the restored torque only as their initial guess.
+        # The trapezoidal rule also uses the restored endpoint in its target.
         if not args.implicit:
             close(after["torque_used"], before[TORQUE], "restored torque", 0.)
+        if args.trapezoidal:
+            close(after["shaft_previous_torque"], before[TORQUE], "restored endpoint", 0.)
         summary["restart_interface"].append(dict(step=int(after["step"]), torque=after["torque_used"]))
     require(chain[HOLD]["rotor_omega"] == INITIAL_SPEED and
             abs(chain[HOLD + 1]["rotor_omega"] - INITIAL_SPEED) > 1.e-8,
@@ -152,6 +157,7 @@ def main():
     parser.add_argument("--ranks", type=int, default=4, choices=(4,))
     parser.add_argument("--persistent", action="store_true", help="restart with persistent_increment enabled")
     parser.add_argument("--implicit", action="store_true", help="iterate shaft torque on the current step")
+    parser.add_argument("--trapezoidal", action="store_true", help="average accepted and trial fluid torque")
     parser.add_argument("--aitken", action="store_true", help="accelerate implicit shaft iteration")
     parser.add_argument("--load-offset", type=float, default=DEFAULT_OFFSET, help="surface sampling offset in [1, 2]")
     parser.add_argument("--applied-torque", type=float, help="signed external shaft torque")
@@ -161,13 +167,15 @@ def main():
         parser.error("--applied-torque must be finite")
     if args.aitken and not args.implicit:
         parser.error("--aitken requires --implicit")
+    if args.trapezoidal and not args.implicit:
+        parser.error("--trapezoidal requires --implicit")
     if not 1. <= args.load_offset <= 2.:
         parser.error("--load-offset must be in [1, 2]")
     work = args.work.resolve()
     work.mkdir(parents=True)
     summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent, implicit=args.implicit,
                    aitken=args.aitken, load_offset=args.load_offset, applied_torque=args.applied_torque,
-                   shear_stages=args.shear_stages)
+                   shear_stages=args.shear_stages, trapezoidal=args.trapezoidal)
     try:
         verify(args, work, summary)
         summary["status"] = "PASS"

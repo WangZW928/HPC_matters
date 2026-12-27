@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import shlex
+import sys
 
 import numpy as np
 
@@ -14,11 +15,47 @@ from rotor_budget import (BLADE_LOWER, BLADE_UPPER, blade_frames, check_tags, cl
                           require, rigid_velocity)
 
 
+SPAN_EDGES = np.linspace(BLADE_LOWER[0], BLADE_UPPER[0], 6)
+SPAN_COUNT = len(SPAN_EDGES) - 1
+
+
+def span_indices(radial):
+    return np.clip(np.searchsorted(SPAN_EDGES, radial, side="right") - 1, 0, SPAN_COUNT - 1)
+
+
 MOMENTS = ("pressure_moment_x", "viscous_moment_x", "torque_x")
 FACES_PER_BLADE = 44
 NODES_PER_BLADE = 24
 DEFAULT_OFFSET = 1.5
 OFFSET_MARKER = "load-offset-v1"
+STEP_ANGLES = {"vwis-prescribed-v1": "vwis", "indexed-prescribed-v1": "indexed"}
+
+
+def step_angle_parameters(signature, *, allow_step_angle):
+    markers = [word for word in signature[17:] if word.startswith(("vwis-", "indexed-", "prescribed-axis-"))]
+    if not markers:
+        return None
+    require(allow_step_angle and len(markers) == 1 and markers[0] in STEP_ANGLES,
+            "unsupported rotor kinematics or shaft axis for this audit")
+    marker = signature.index(markers[0])
+    require(marker+1 < len(signature), "missing logical step offset")
+    offset = int(signature[marker+1])
+    omega = float(signature[7])
+    require(0 <= offset <= 2**31-1 and math.isfinite(omega) and
+            float(signature[6]) == 0. and float(signature[8]) == 0.,
+            "expected a prescribed-speed rotor with zero initial angle")
+    return omega, offset, STEP_ANGLES[markers[0]]
+
+
+def step_angle_pose(parameters, step, dt):
+    omega, offset, mode = parameters
+    index = float(step) + float(offset)
+    increment = omega*dt
+    angle = increment*index
+    if abs(increment) < sys.float_info.min:
+        angle = omega*(dt*index) if dt < 1. else (omega*index)*dt
+    wall_omega = omega if mode == "indexed" or abs(increment) < 1.e-8 else math.sin(increment)/dt
+    return angle, wall_omega
 
 
 def mesh(path):
@@ -68,7 +105,7 @@ def header(work, step):
     return (work / f"step-{step:04d}.chk" / "Header").read_text().splitlines()
 
 
-def configuration(lines, mesh_signature, *, quadratic=False):
+def configuration(lines, mesh_signature, *, quadratic=False, allow_step_angle=False):
     require(len(lines) == 9 and lines[0].startswith("avwis-ibm-checkpoint-v1 ") and
             shlex.split(lines[0])[-2:] == ["3", "8"], "expected a singleton 3-D binary64 IBM checkpoint")
     require(list(map(int, lines[1].split())) == mesh_signature, "rotor.ucd differs from checkpoint mesh")
@@ -90,6 +127,7 @@ def configuration(lines, mesh_signature, *, quadratic=False):
             signature[3] == str(int(quadratic)) and signature[5] == '1' and list(map(float, signature[11:17])) == [0.]*6 and
             "legacy-faces-v1" not in signature and "fsi" not in signature,
             "expected triangular loads with the requested shear scheme on the fixed-center x-axis rotor")
+    step_angle_parameters(signature, allow_step_angle=allow_step_angle)
     dt = float(signature[1])
     require(math.isfinite(dt) and dt > 0 and math.isfinite(viscosity) and viscosity >= 0,
             "invalid timestep or viscosity")
@@ -102,7 +140,7 @@ def configuration(lines, mesh_signature, *, quadratic=False):
     return grid, lower, (upper-lower)/grid, dt, viscosity, options[5] == '1', offset
 
 
-def load_row(work, step, contract, dt):
+def load_row(work, step, contract, dt, *, allow_step_angle=False):
     label = f"step-{step:04d}"
     lines = header(work, step)
     require(len(lines) == 9 and lines[:7] == contract, f"{label}: checkpoint configuration changed")
@@ -118,7 +156,17 @@ def load_row(work, step, contract, dt):
     require(row["step"] == step and all(map(math.isfinite, row.values())), f"{label}: invalid accepted history")
     close(row["time"], step*dt, f"{label}: accepted time")
     close(row["rotor_angle"], motion[11], f"{label}: checkpoint angle")
-    close(row["rotor_omega"], motion[12], f"{label}: checkpoint speed")
+    parameters = step_angle_parameters(shlex.split(lines[6])[0].split(), allow_step_angle=allow_step_angle)
+    require(("rotor_wall_omega" in row) == (parameters is not None),
+            f"{label}: wall angular rate column disagrees with the kinematics signature")
+    if parameters is None:
+        close(row["rotor_omega"], motion[12], f"{label}: checkpoint speed")
+    else:
+        expected_angle, expected_wall_omega = step_angle_pose(parameters, step, dt)
+        close(row["rotor_angle"], expected_angle, f"{label}: logical-step angle")
+        close(row["rotor_omega"], parameters[0], f"{label}: prescribed shaft speed")
+        close(row["rotor_wall_omega"], expected_wall_omega, f"{label}: wall angular rate")
+        close(row["rotor_wall_omega"], motion[12], f"{label}: checkpoint wall angular rate")
     return row
 
 
@@ -159,7 +207,7 @@ def check_sample_paths(points, targets, angle):
 
 
 def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=DEFAULT_OFFSET,
-              *, quadratic=False):
+              *, quadratic=False, by_span=False):
     tags, _, pressure, velocity = state
     c, s = math.cos(angle), math.sin(angle)
     rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -192,14 +240,26 @@ def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=
     pressure_traction = -pressure_trace[..., None]*normal[:, :, None, :]
     viscous_traction = viscosity*derivative
 
-    def shaft_moment(traction):
-        return np.sum(weight*np.cross(points, traction)[..., 0], axis=(1, 2))
-
-    area = np.sum(twice_area/2., axis=1)
-    pressure_moment, viscous_moment = shaft_moment(pressure_traction), shaft_moment(viscous_traction)
-    moments = np.column_stack((pressure_moment, viscous_moment, pressure_moment+viscous_moment))
     slip = (offset+1.)*tangent[..., 0, :] - offset*tangent[..., 1, :]
-    slip_rms = np.sqrt(np.sum(weight*np.sum(slip**2, axis=-1), axis=(1, 2))/area)
+    if by_span:
+        radial = np.array([points[blade] @ frame[0]
+                           for blade, frame in enumerate(blade_frames(angle))])
+        groups = span_indices(radial) + SPAN_COUNT*np.arange(3)[:, None, None]
+
+        def reduce_samples(values):
+            return np.bincount(groups.ravel(), np.broadcast_to(values, groups.shape).ravel(),
+                               minlength=3*SPAN_COUNT).reshape(3, SPAN_COUNT)
+
+        area = reduce_samples(weight)
+    else:
+        def reduce_samples(values):
+            return np.sum(values, axis=(1, 2))
+
+        area = np.sum(twice_area/2., axis=1)
+    pressure_moment = reduce_samples(weight*np.cross(points, pressure_traction)[..., 0])
+    viscous_moment = reduce_samples(weight*np.cross(points, viscous_traction)[..., 0])
+    moments = np.stack((pressure_moment, viscous_moment, pressure_moment+viscous_moment), axis=-1)
+    slip_rms = np.sqrt(reduce_samples(weight*np.sum(slip**2, axis=-1))/area)
     return area, moments, slip_rms
 
 
