@@ -1,4 +1,5 @@
 #include "AVWiSIBLoads.H"
+#include "RotatingCylinder.H"
 
 #include <AMReX.H>
 #include <AMReX_Geometry.H>
@@ -15,31 +16,7 @@
 
 namespace {
 
-constexpr double radius = 0.5;
-constexpr double length = 1;
-constexpr double viscosity = 0.2;
-constexpr double omega = 1.25;
-constexpr int sides = 128;
-
-avwis::ibm::Surface cylinder(double pi)
-{
-    avwis::ibm::Surface mesh;
-    // The periodic slab clips the side faces to [0, length] and omits both caps.
-    for (double z : {-0.25, length + 0.25}) {
-        for (int i = 0; i < sides; ++i) {
-            double const angle = 2 * pi * i / sides;
-            mesh.points.push_back({radius * std::cos(angle), radius * std::sin(angle), z});
-        }
-    }
-    mesh.points.push_back({0, 0, -0.25});
-    mesh.points.push_back({0, 0, length + 0.25});
-    for (int i = 0; i < sides; ++i) {
-        int const j = (i + 1) % sides;
-        mesh.faces.insert(mesh.faces.end(), {{i, j, j + sides}, {i, j + sides, i + sides},
-                          {2 * sides, j, i}, {2 * sides + 1, i + sides, j + sides}});
-    }
-    return mesh;
-}
+using namespace avwis::ibm::test::rotating_cylinder;
 
 void fill(amrex::Geometry const& grid, amrex::MultiFab& tags, amrex::MultiFab& velocity,
           double speed, bool co_rotating)
@@ -84,25 +61,22 @@ void run()
     SurfaceSearch const surface(cylinder(pi));
     // The wall-relative slope is -2*omega. Multiply by viscosity, the
     // cylindrical side area, and the moment arm R.
-    double const exact = -4 * pi * viscosity * omega * radius * radius * length;
-    double const polygon_area = 2 * sides * radius * std::sin(pi / sides) * length;
-    Print() << "IBM cylinder relative side area deficit=" << 1 - polygon_area / (2*pi*radius*length)
+    double const exact = -4 * pi * viscosity * omega0 * radius * radius * axial_length;
+    double const polygon_area = 2 * sides * radius * std::sin(pi / sides) * axial_length;
+    Print() << "IBM cylinder relative side area deficit=" << 1 - polygon_area / (2*pi*radius*axial_length)
             << " sagitta=" << radius * (1 - std::cos(pi / sides)) << '\n';
 
     std::array<double, 6> previous;
     previous.fill(std::numeric_limits<double>::infinity());
     for (int n : {32, 64, 128}) {
-        Box const domain(IntVect(0, 0, 0), IntVect(n - 1, n - 1, 3));
-        RealBox const bounds({-2, -2, 0}, {2, 2, length});
-        std::array<int, 3> const periodic{0, 0, 1};
-        Geometry const grid(domain, &bounds, CoordSys::cartesian, periodic.data());
-        BoxArray boxes(domain);
-        boxes.maxSize(16);
+        Geometry const grid = cylinder_grid(n);
+        BoxArray boxes(grid.Domain());
+        boxes.maxSize(max_box_size);
         DistributionMapping const mapping(boxes);
         MultiFab tags(boxes, mapping, 1, 1), velocity(boxes, mapping, 3, 1),
                  pressure(boxes, mapping, 1, 1);
         pressure.setVal(0);
-        fill(grid, tags, velocity, omega, false);
+        fill(grid, tags, velocity, omega0, false);
 
         auto const torque = [&](double speed, double offset, ShearScheme scheme) {
             Rotor const rotor{true, {}, 0, speed, 2};
@@ -116,7 +90,7 @@ void run()
         for (double offset : {1., 1.5, 2.}) {
             double linear_error = 0;
             for (auto scheme : {ShearScheme::LinearFit, ShearScheme::Quadratic}) {
-                double const actual = torque(omega, offset, scheme);
+                double const actual = torque(omega0, offset, scheme);
                 if (offset == default_load_offset) {
                     forward[scheme == ShearScheme::LinearFit ? 0 : 1] = actual;
                 }
@@ -140,18 +114,18 @@ void run()
         }
 
         if (n == 64) {
-            fill(grid, tags, velocity, -omega, false);
+            fill(grid, tags, velocity, -omega0, false);
             for (auto scheme : {ShearScheme::LinearFit, ShearScheme::Quadratic}) {
-                double const reverse = torque(-omega, default_load_offset, scheme);
+                double const reverse = torque(-omega0, default_load_offset, scheme);
                 double const positive = forward[scheme == ShearScheme::LinearFit ? 0 : 1];
                 if (!std::isfinite(reverse) || std::abs(reverse + positive) > 1.e-11 * std::abs(exact)) {
                     throw std::runtime_error("IBM rotating-cylinder torque did not reverse with omega");
                 }
             }
 
-            fill(grid, tags, velocity, omega, true);
+            fill(grid, tags, velocity, omega0, true);
             for (auto scheme : {ShearScheme::LinearFit, ShearScheme::Quadratic}) {
-                double const actual = torque(omega, default_load_offset, scheme);
+                double const actual = torque(omega0, default_load_offset, scheme);
                 double const tolerance = 256 * std::numeric_limits<Real>::epsilon() * std::abs(exact);
                 if (!std::isfinite(actual) || std::abs(actual) > tolerance) {
                     throw std::runtime_error("IBM co-rotating cylinder has nonzero shear torque");

@@ -68,7 +68,7 @@ def header(work, step):
     return (work / f"step-{step:04d}.chk" / "Header").read_text().splitlines()
 
 
-def configuration(lines, mesh_signature):
+def configuration(lines, mesh_signature, *, quadratic=False):
     require(len(lines) == 9 and lines[0].startswith("avwis-ibm-checkpoint-v1 ") and
             shlex.split(lines[0])[-2:] == ["3", "8"], "expected a singleton 3-D binary64 IBM checkpoint")
     require(list(map(int, lines[1].split())) == mesh_signature, "rotor.ucd differs from checkpoint mesh")
@@ -87,9 +87,9 @@ def configuration(lines, mesh_signature):
     viscosity = float(options[1])
     signature = shlex.split(lines[6])[0].split()
     require(len(signature) >= 17 and signature[0] == "ibm-flow-v1" and
-            signature[3] == '0' and signature[5] == '1' and list(map(float, signature[11:17])) == [0.]*6 and
+            signature[3] == str(int(quadratic)) and signature[5] == '1' and list(map(float, signature[11:17])) == [0.]*6 and
             "legacy-faces-v1" not in signature and "fsi" not in signature,
-            "expected default triangular loads and linear-fit shear on the fixed-center x-axis rotor")
+            "expected triangular loads with the requested shear scheme on the fixed-center x-axis rotor")
     dt = float(signature[1])
     require(math.isfinite(dt) and dt > 0 and math.isfinite(viscosity) and viscosity >= 0,
             "invalid timestep or viscosity")
@@ -158,7 +158,8 @@ def check_sample_paths(points, targets, angle):
                 f"surface sample path intersects blade {obstacle}")
 
 
-def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=DEFAULT_OFFSET):
+def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=DEFAULT_OFFSET,
+              *, quadratic=False):
     tags, _, pressure, velocity = state
     c, s = math.cos(angle), math.sin(angle)
     rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -182,8 +183,12 @@ def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=
     tangent = relative - np.sum(relative*n, axis=-1, keepdims=True)*n
 
     pressure_trace = (offset+1.)*p[..., 0] - offset*p[..., 1]
-    projected = np.sum(tangent*distance[:, :, None, :, None], axis=-2)
-    derivative = projected / np.sum(distance**2, axis=-1)[..., None, None]
+    if quadratic:
+        near, far = np.moveaxis(distance, -1, 0)
+        weights = np.stack((far/(near*(far-near)), -near/(far*(far-near))), axis=-1)
+    else:
+        weights = distance / np.sum(distance**2, axis=-1, keepdims=True)
+    derivative = np.sum(tangent*weights[:, :, None, :, None], axis=-2)
     pressure_traction = -pressure_trace[..., None]*normal[:, :, None, :]
     viscous_traction = viscosity*derivative
 

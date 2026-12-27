@@ -22,9 +22,11 @@ REACTION = PREFIX + "torque"
 AITKEN = "ibm.shaft_aitken=1"
 
 
-def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL):
+def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL, applied_torque=0.,
+                require_decomposition=True):
     """The fluid impulse and the work use the same accepted angular displacement."""
-    stats = audit(rows, None, hold=hold, dt=dt, require_decomposition=True)
+    stats = audit(rows, None, hold=hold, dt=dt, require_decomposition=require_decomposition,
+                  applied_torque=applied_torque)
     require(len(rows) > hold + 1, "missing a free shaft step")
     if "shaft_weight" in rows[0]:
         for row in rows:
@@ -48,11 +50,11 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL):
         midpoint = (omega + previous) / 2
         travel = row["rotor_angle"] - old["rotor_angle"]
         close(travel, dt * midpoint, "accepted travel", 2.e-13)
-        close(INERTIA * (omega - previous), dt * (row["torque_used"] - DAMPING * midpoint),
+        close(INERTIA * (omega - previous), dt * (row["torque_used"] + applied_torque - DAMPING * midpoint),
               "shaft impulse", 2.e-13)
         close(row["generator_power"], DAMPING * midpoint**2, "damping power", 2.e-13)
         energy = .5 * INERTIA * (omega**2 - previous**2) + dt * row["generator_power"]
-        error = abs(energy - row["torque_used"] * travel)
+        error = abs(energy - (row["torque_used"] + applied_torque) * travel)
         require(error <= 2.e-13, "shaft energy balance")
         stats["applied_work"] += row["torque_used"] * travel
         work_defect += (row[source] - row["torque_used"]) * travel
@@ -66,11 +68,14 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL):
     return stats
 
 
-def check_roots(exe, root, trajectories, accelerated):
+def check_roots(exe, root, trajectories, accelerated=None, *, applied_torque=0.):
     """The test driver varies speed directly and rejects every fluid trial."""
     log = root / "reference.log"
+    command = [str(exe.resolve()), "surface=rotor.ucd"]
+    if applied_torque:
+        command.append(f"applied_torque={applied_torque}")
     with log.open("x") as stream:
-        subprocess.run([str(exe.resolve()), "surface=rotor.ucd"], cwd=root, stdout=stream,
+        subprocess.run(command, cwd=root, stdout=stream,
                        stderr=subprocess.STDOUT, timeout=300, check=True)
     results = {}
     for line in log.read_text().splitlines():
@@ -79,20 +84,23 @@ def check_roots(exe, root, trajectories, accelerated):
         _, name, omega, theta, torque, defect = line.split()
         row = trajectories[name][HOLD + 1]
         require(name not in results and abs(float(defect)) <= 1.e-10, f"{name}: bisection residual")
-        accelerated_row = accelerated[name][HOLD + 1]
+        comparisons = [(row, name)]
+        if accelerated is not None:
+            comparisons.append((accelerated[name][HOLD + 1], name + " Aitken"))
         source = "torque_x" if name == "surface" else REACTION
-        for trial, label in ((row, name), (accelerated_row, name + " Aitken")):
+        for trial, label in comparisons:
             close(trial["rotor_omega"], float(omega), label + " independent speed", 1.e-10)
             close(trial["rotor_angle"], float(theta), label + " independent angle", 1.e-12)
             close(trial[source], float(torque), label + " independent torque", 2.e-9)
         results[name] = dict(omega=float(omega), torque=float(torque), defect=float(defect),
-                             speed_error=abs(row["rotor_omega"] - float(omega)),
-                             aitken_speed_error=abs(accelerated_row["rotor_omega"] - float(omega)))
+                             speed_error=abs(row["rotor_omega"] - float(omega)))
+        if accelerated is not None:
+            results[name]["aitken_speed_error"] = abs(accelerated[name][HOLD + 1]["rotor_omega"] - float(omega))
     require(results.keys() == trajectories.keys(), "missing reference root")
     return results
 
 
-def run(args, root):
+def make_solver(args, root):
     subprocess.run([sys.executable, "-B", str(CASES / "make_rotor.py"), "rotor.ucd"],
                    cwd=root, check=True)
     mpi = ["mpiexec", "-n", str(args.ranks)] if args.ranks > 1 else []
@@ -116,6 +124,11 @@ def run(args, root):
         with output.open(newline="") as stream:
             return [{k: float(v) for k, v in row.items()} for row in csv.DictReader(stream)]
 
+    return solve
+
+
+def run(args, root):
+    solve = make_solver(args, root)
     summary, histories, accelerated = {}, {}, {}
     for name, source in (("surface", "torque_x"), ("reaction", REACTION)):
         mode = (*SHAFT, f"ibm.shaft_torque={name}", "ibm.rotor_reaction=1",

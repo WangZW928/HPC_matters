@@ -11,6 +11,7 @@ import sys
 from rotor_feedback import (CASES, CONSTRAINT_PARTS, DAMPING, INERTIA, INTERFACE, PREFIX,
                             audit, close, reaction, require, same_trajectory)
 from rotor_implicit import AITKEN, CONTROLS, check_shaft
+from shaft_applied import SHEAR_COLUMNS, check_shear
 
 
 MODES = {"fixed": None, "surface": "torque_x", "reaction": PREFIX + "torque"}
@@ -20,7 +21,7 @@ TURN_COUNTS = (480, 960)
 
 
 def simulate(exe, ranks, work, mode, width, count, *, increments=False, persistent=False,
-             coupled=False, aitken=False, load_offset=None):
+             coupled=False, aitken=False, load_offset=None, shear_stages=False, quadratic=False):
     size = 8 * width // 9
     name = f"{mode}-{width}-{count}"
     command = ["mpiexec", "-n", str(ranks)] if ranks > 1 else []
@@ -30,6 +31,10 @@ def simulate(exe, ranks, work, mode, width, count, *, increments=False, persiste
                 f"ibm.steps={count}", f"ibm.dt={dt}", f"ibm.n_cell={width} {size} {size}"]
     if load_offset is not None:
         command.append(f"ibm.load_offset={load_offset}")
+    if shear_stages:
+        command.append("ibm.rotor_shear_stages=1")
+    if quadratic:
+        command.append("ibm.shear_scheme=quadratic")
     if increments or persistent:
         command.append("ibm.persistent_increment=1")
     if not increments:
@@ -117,12 +122,24 @@ def statistics(rows, mode, count, *, persistent=False):
     return result
 
 
-def revolution(work, width, count, exe, ranks, *, persistent=False, load_offset=None):
+def shear_work(rows):
+    """Use the same accepted angular travel for all four viscous moments."""
+    check_shear(rows, enabled=True)
+    work = {key[len("rotor_shear_"):]: math.fsum(
+        new[key] * (new["rotor_angle"] - old["rotor_angle"])
+        for old, new in zip(rows, rows[1:])) for key in SHEAR_COLUMNS}
+    change = {new: work[new] - work[old] for old, new in zip(work, list(work)[1:])}
+    return dict(work=work, change=change)
+
+
+def revolution(work, width, count, exe, ranks, *, persistent=False, load_offset=None,
+               shear_stages=False, quadratic=False):
     """Check the same angle span, retaining the transient first sector."""
     name = f"turn-{width}-{count}"
     dt = 2 * math.tau / count
     if exe:
-        simulate(exe, ranks, work, "turn", width, count, persistent=persistent, load_offset=load_offset)
+        simulate(exe, ranks, work, "turn", width, count, persistent=persistent,
+                 load_offset=load_offset, shear_stages=shear_stages, quadratic=quadratic)
     rows = read(work / f"{name}.csv", width, count, speed=.5)
     result = audit(rows, None, dt=dt, hold=count, require_decomposition=persistent)
     close(rows[-1]["rotor_angle"] - rows[0]["rotor_angle"], math.tau, "one revolution")
@@ -151,6 +168,10 @@ def revolution(work, width, count, exe, ranks, *, persistent=False, load_offset=
         result[f"{part}_work"] = dt * .5 * math.fsum(row[f"{part}_moment_x"] for row in rows[1:])
     close(result["pressure_work"] + result["viscous_work"], result["surface_work"],
           "full revolution surface work decomposition")
+    if shear_stages or any(k in rows[0] for k in SHEAR_COLUMNS):
+        result["shear"] = shear_work(rows)
+        close(result["shear"]["work"]["projected"], result["viscous_work"],
+              "projected shear work")
     close(result["reaction_work"], sum(s["reaction"] for s in sectors), "full revolution work")
     result["components"] = {key: math.fsum(s["components"][key] for s in sectors) for key in INTERFACE}
     if "constraint_residual" in result:
@@ -236,6 +257,8 @@ def main():
                        help="analyze one prescribed revolution (width 36, 54 or 72, steps 480 or 960)")
     parser.add_argument("--aitken", action="store_true", help="use Aitken relaxation for implicit starts")
     parser.add_argument("--load-offset", type=float, help="surface load offset in [1, 2] for generated revolutions")
+    parser.add_argument("--shear-stages", action="store_true", help="require the four angular shear histories")
+    parser.add_argument("--quadratic", action="store_true", help="generate turns with quadratic shear reconstruction")
     args = parser.parse_args()
     turning = args.turns or args.revolution is not None
     if turning and (args.increments or args.release_against):
@@ -246,6 +269,10 @@ def main():
             parser.error("--revolution requires WIDTH in {36,54,72} and STEPS in {480,960}")
     if args.aitken and not args.release_against:
         parser.error("--aitken requires --release-against")
+    if args.shear_stages and not turning:
+        parser.error("--shear-stages requires --turns or --revolution")
+    if args.quadratic and not (turning and args.exe):
+        parser.error("--quadratic requires --exe and either --turns or --revolution")
     if args.load_offset is not None:
         if not (turning and args.exe):
             parser.error("--load-offset requires --exe and either --turns or --revolution")
@@ -260,10 +287,10 @@ def main():
                                     aitken=args.aitken)
     elif args.revolution:
         report = revolution(args.work, width, count, args.exe, args.ranks, persistent=args.persistent,
-                            load_offset=args.load_offset)
+                            load_offset=args.load_offset, shear_stages=args.shear_stages, quadratic=args.quadratic)
     elif args.turns:
         report = [revolution(args.work, w, n, args.exe, args.ranks, persistent=args.persistent,
-                             load_offset=args.load_offset)
+                             load_offset=args.load_offset, shear_stages=args.shear_stages, quadratic=args.quadratic)
                   for w in (36, 54) for n in TURN_COUNTS]
     else:
         modes = ("fixed", "surface") if args.increments else tuple(MODES)

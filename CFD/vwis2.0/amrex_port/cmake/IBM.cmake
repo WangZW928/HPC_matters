@@ -178,6 +178,8 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_pressure_loads tests/ibm/PressureLoadTest.cpp)
     avwis_ibm_test(avwis_ibm_rotor_pressure tests/ibm/RotorPressure.cpp)
     avwis_ibm_test(avwis_ibm_rotating_shear tests/ibm/RotatingShear.cpp)
+    avwis_ibm_test(avwis_ibm_rotating_spinup tests/ibm/RotatingSpinup.cpp)
+    set_tests_properties(avwis_ibm_rotating_spinup PROPERTIES TIMEOUT 300)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     add_test(NAME avwis_ibm_face_cli
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/face_cli_audit.py"
@@ -297,6 +299,11 @@ if (BUILD_TESTING)
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
             ${shaft_reference_args})
     set_tests_properties(avwis_ibm_rotor_implicit PROPERTIES TIMEOUT 600)
+    add_test(NAME avwis_ibm_shaft_applied
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/shaft_applied.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
+            ${shaft_reference_args})
+    set_tests_properties(avwis_ibm_shaft_applied PROPERTIES TIMEOUT 600)
     add_test(NAME avwis_ibm_prescribed_axis
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/prescribed_axis_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

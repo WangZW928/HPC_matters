@@ -1,3 +1,4 @@
+#include "AVWiSIBShaft.H"
 #include "AVWiSIBStructure.H"
 
 #include <algorithm>
@@ -194,6 +195,61 @@ void check_rotation()
     }
 }
 
+void check_shaft_rotation()
+{
+    StructureOptions options;
+    options.rotation_axis = 0;
+    options.mu_s = 0.75;
+    options.damp = 0.2;
+    double const inertia = 1/options.mu_s;
+    double const damping = 2*options.damp*inertia;
+    double const dt = 0.125;
+    for (double sign : {-1.,1.}) {
+        double const applied = 0.4*sign;
+        options.applied_moment = {applied,0,0};
+        Rotor rotor{true,{},0.7*sign,-0.9*sign,0};
+        StructureHistory history;
+        history.accepted.angle = rotor.angle;
+        history.accepted.omega = rotor.omega;
+        history.previous_moment = {-0.2*sign,0,0};
+        for (double sample : {1.6,-0.5,0.25,0.8}) {
+            Vec const current{sample*sign,0,0};
+            double const fluid = 0.5*(history.previous_moment[0]+current[0]);
+            auto const trial = structure_trial(options,history,dt,{},current);
+            auto const shaft = advance_shaft(rotor,dt,inertia,damping,fluid,applied);
+            close(shaft.rotor.omega,trial.omega,"original x-axis angular velocity");
+            close(shaft.rotor.angle,trial.angle,"original x-axis angular travel");
+            double const mid = 0.5*(rotor.omega+shaft.rotor.omega);
+            double const travel = shaft.rotor.angle-rotor.angle;
+            double const energy = 0.5*inertia*(shaft.rotor.omega*shaft.rotor.omega-rotor.omega*rotor.omega);
+            close(shaft.torque_used,fluid,"shaft fluid torque");
+            close(shaft.applied_torque,applied,"shaft external torque");
+            close(shaft.applied_power*dt,applied*travel,"shaft external work");
+            close(shaft.generator_power,damping*mid*mid,"shaft damping power");
+            close(energy,fluid*travel+dt*(shaft.applied_power-shaft.generator_power),
+                  "shaft kinetic energy balance");
+            rotor = shaft.rotor;
+            commit_structure(history,trial,current);
+        }
+
+        auto const held = advance_shaft(rotor,dt,inertia,damping,std::nullopt,applied);
+        close(held.rotor.omega,rotor.omega,"held shaft speed");
+        close(held.rotor.angle-rotor.angle,dt*rotor.omega,"held shaft travel");
+        check(held.torque_used == 0 && held.applied_torque == 0 &&
+              held.applied_power == 0 && held.generator_power == 0,"held shaft torque or power");
+
+        auto const cancelled = advance_shaft(rotor,dt,inertia,0,-applied,applied);
+        close(cancelled.rotor.omega,rotor.omega,"opposed torques cancel");
+        close(cancelled.rotor.angle-rotor.angle,dt*rotor.omega,"cancelled shaft travel");
+        close(cancelled.torque_used*rotor.omega+cancelled.applied_power,0,"opposed torques cancel work");
+    }
+
+    Rotor const rotor{true,{},0.,0.,0};
+    double const nan = std::numeric_limits<double>::quiet_NaN();
+    reject([&] { advance_shaft(rotor,dt,inertia,damping,std::nullopt,nan); });
+    reject([&] { advance_shaft(rotor,dt,0,0,std::nullopt,1); });
+}
+
 void check_relaxation()
 {
     StructureState guess, raw;
@@ -270,6 +326,7 @@ int main()
         check_sweeps();
         check_bdf2_equations();
         check_rotation();
+        check_shaft_rotation();
         check_relaxation();
         check_validation();
         double const coarse = oscillator_error(32);

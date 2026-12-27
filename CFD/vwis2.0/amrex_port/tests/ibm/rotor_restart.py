@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 import shlex
 import sys
@@ -14,6 +15,7 @@ from regular_translation_restart import LIMITS, field
 from rotor_feedback import CASES, DAMPING, HOLD, INERTIA, PREFIX, audit, close, require
 from rotor_implicit import AITKEN, CONTROLS, check_shaft
 from rotor_surface_split import DEFAULT_OFFSET
+from shaft_applied import SHEAR_COLUMNS, check_shear
 
 TORQUE = PREFIX + "torque"
 FIELDS = ("Velocity", "Pressure", "Fx", "Fy", "Fz")
@@ -84,8 +86,14 @@ def verify(args, work, summary):
     if args.load_offset != DEFAULT_OFFSET:
         controls.append(f"ibm.load_offset={args.load_offset}")
 
-    def solve(name, command, first, last, width, restart=None):
+    if args.applied_torque is not None:
+        controls.append(f"ibm.shaft_applied_torque={args.applied_torque}")
+    external_torque = args.applied_torque or 0.
+
+    def solve(name, command, first, last, width, restart=None, *, observe=False):
         options = [] if restart is None else [f"ibm.restart={restart}.chk"]
+        if observe:
+            options.append("ibm.rotor_shear_stages=1")
         run(command + [str(CASES / "rotor.in"), f"ibm.output={name}.csv", f"ibm.steps={last}",
                        f"ibm.max_grid_size={width}", f"ibm.checkpoint={name}.chk",
                        f"ibm.rotor_omega={INITIAL_SPEED}", f"ibm.rotor_inertia={INERTIA}",
@@ -95,17 +103,20 @@ def verify(args, work, summary):
             rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(stream)]
         require([row["step"] for row in rows] == list(range(first, last + 1)), f"{name}: output steps")
         require(("shaft_weight" in rows[0]) == args.aitken, f"{name}: Aitken diagnostics")
+        check_shear(rows, enabled=observe)
         check_checkpoint(work / f"{name}.chk", rows[-1], args.persistent)
         return rows
 
     reference = solve("continuous", cpu, 0, LAST_STEP, 16)
     prefix = solve("cpu", cpu, 0, HOLD, 16)
-    middle = solve("mpi", mpi, HOLD + 1, MPI_LAST, 8, "cpu")
+    middle = solve("mpi", mpi, HOLD + 1, MPI_LAST, 8, "cpu", observe=args.shear_stages)
     suffix = solve("cuda", cuda, MPI_LAST + 1, LAST_STEP, 12, "mpi")
     chain = prefix + middle + suffix
     for name, history in (("reference", reference), ("restart", chain)):
-        summary[name] = (check_shaft(history, TORQUE) if args.implicit else
-                         audit(history, TORQUE, require_decomposition=True))
+        summary[name] = (check_shaft(history, TORQUE, applied_torque=external_torque)
+                         if args.implicit else
+                         audit(history, TORQUE, require_decomposition=True,
+                               applied_torque=external_torque))
     summary["restart_interface"] = []
     for before, after in ((prefix[-1], middle[0]), (middle[-1], suffix[0])):
         require(abs(before[TORQUE]) > 1.e-8, f"step {before['step']:g}: zero feedback across restart")
@@ -116,7 +127,9 @@ def verify(args, work, summary):
     require(chain[HOLD]["rotor_omega"] == INITIAL_SPEED and
             abs(chain[HOLD + 1]["rotor_omega"] - INITIAL_SPEED) > 1.e-8,
             "shaft must hold its startup speed and respond to torque after release")
-    summary["max_csv_difference"] = compare_rows(reference, chain)
+    summary["max_csv_difference"] = compare_rows(
+        reference, [{key: value for key, value in row.items() if key not in SHEAR_COLUMNS}
+                    for row in chain])
     summary["switch_steps"] = [int(row["step"]) for row in chain
                                if row["newly_covered"] or row["newly_revealed"]]
     require(summary["switch_steps"], "restart chain never changed mask tags")
@@ -141,7 +154,11 @@ def main():
     parser.add_argument("--implicit", action="store_true", help="iterate shaft torque on the current step")
     parser.add_argument("--aitken", action="store_true", help="accelerate implicit shaft iteration")
     parser.add_argument("--load-offset", type=float, default=DEFAULT_OFFSET, help="surface sampling offset in [1, 2]")
+    parser.add_argument("--applied-torque", type=float, help="signed external shaft torque")
+    parser.add_argument("--shear-stages", action="store_true", help="sample rotor shear in the MPI segment")
     args = parser.parse_args()
+    if args.applied_torque is not None and not math.isfinite(args.applied_torque):
+        parser.error("--applied-torque must be finite")
     if args.aitken and not args.implicit:
         parser.error("--aitken requires --implicit")
     if not 1. <= args.load_offset <= 2.:
@@ -149,7 +166,8 @@ def main():
     work = args.work.resolve()
     work.mkdir(parents=True)
     summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent, implicit=args.implicit,
-                   aitken=args.aitken, load_offset=args.load_offset)
+                   aitken=args.aitken, load_offset=args.load_offset, applied_torque=args.applied_torque,
+                   shear_stages=args.shear_stages)
     try:
         verify(args, work, summary)
         summary["status"] = "PASS"

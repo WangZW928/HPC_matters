@@ -158,7 +158,33 @@ def transverse_changes(old_fluid, fluid):
     return int(opened), int(closed)
 
 
-def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
+def modeled_normal(tags, old_tags, d, axis, side, pair, interface, outer, opened,
+                   trace, q0, before, after, relaxation, persistent):
+    """Construct one provisional face incidence from the two cell traces."""
+    start_normal = .5 * (before[..., d] + neighbor(before[..., d], axis, side))
+    end_normal = .5 * (after[..., d] + neighbor(after[..., d], axis, side))
+    regular = (tags == 0) & (neighbor(tags, axis, side) == 0)
+    # Standard carry requires two regular endpoints in both poses.
+    # Persistent carry accepts forced endpoints and relaxes their old normal.
+    if persistent:
+        carry = pair & ~opened
+    else:
+        old_regular = (old_tags == 0) & (neighbor(old_tags, axis, side) == 0)
+        carry = pair & ~opened & regular & old_regular
+    relaxing = carry & ~regular
+    relaxation_normal = relaxation * (start_normal - q0)
+    carried = q0 + (end_normal - start_normal) + np.where(relaxing, relaxation_normal, 0.)
+    modeled = np.where(interface, trace, np.where(carry, carried, end_normal))
+    if d == 0 and side == 1:
+        outlet = np.where((tags == 0) & (old_tags == 0),
+                          q0 + (after[..., d] - before[..., d]), after[..., d])
+        modeled = np.where(outer, outlet, modeled)
+    else:
+        modeled = np.where(outer, float(d == 0), modeled)
+    return modeled, relaxing, relaxation_normal
+
+
+def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False, stage_observer=None):
     old_tags, old_faces, _, old_velocity = old
     tags, new_faces, pressure, new_velocity = new
     volume = h**3
@@ -252,31 +278,38 @@ def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
                 result["outer"] += moment(pressure_impulse, outer)
             gradient = side * (neighbor(pressure, axis, side) - pressure) / h
             provisional = q1 + np.where(pair, dt * gradient, 0.)
-            if d or persistent:
+            if d or persistent or stage_observer is not None:
                 normal_data.append((d, axis, side, pair, interface, outer, opened, trace[..., d].copy(),
                                     q0, provisional))
 
-    if persistent:
-        before, after = mirror_traces(tags, position, row, h, start, start + predictor_delta)
-        relaxation = -math.expm1(-dt / h)
+    if persistent or stage_observer is not None:
+        predicted = np.where(fluid[..., None], start + predictor_delta, wall)
+        if persistent:
+            before, after = mirror_traces(tags, position, row, h, start, predicted)
+            relaxation = -math.expm1(-dt / h)
+        else:
+            before = start
+            after, = mirror_traces(tags, position, row, h, predicted)
+            relaxation = 0.
+    if stage_observer is not None:
+        provisional_cells = np.zeros_like(start)
     for d, axis, side, pair, interface, outer, opened, trace, q0, provisional in normal_data:
         newly_opened = pair & opened
         surviving = pair & ~opened
-        if persistent:
-            # Surviving pairs carry the old normal and the two frozen image
-            # increments. Only current forcing neighbors relax toward the start trace.
-            start_normal = .5 * (before[..., d] + neighbor(before[..., d], axis, side))
-            end_normal = .5 * (after[..., d] + neighbor(after[..., d], axis, side))
-            relaxing = surviving & ((tags == 1) | (neighbor(tags, axis, side) == 1))
-            relaxation_normal = relaxation * (start_normal - q0)
-            carried = q0 + (end_normal - start_normal) + np.where(relaxing, relaxation_normal, 0.)
-            modeled = np.where(interface, trace, np.where(newly_opened, end_normal, carried))
+        if persistent or stage_observer is not None:
+            modeled, relaxing, relaxation_normal = modeled_normal(
+                tags, old_tags, d, axis, side, pair, interface, outer, opened,
+                trace, q0, before, after, relaxation, persistent)
+        if stage_observer is not None:
+            provisional_cells[..., d] += .5 * modeled
+        if persistent or stage_observer is not None:
             active = pair | interface
             error = float(np.max(np.abs(modeled[active] - provisional[active]), initial=0.))
             if not error <= TOL:
                 index = np.unravel_index(np.argmax(np.where(active, np.abs(modeled-provisional), 0.)), tags.shape)
                 close(error, 0., f"{'xyz'[d]} side {side} at {index} provisional normal error")
             result["max_face_normal_error"] = max(result["max_face_normal_error"], error)
+        if persistent:
             provisional = np.where(active, modeled, provisional)
             if d and side == 1:
                 result["relaxed_faces"] += int(np.count_nonzero(relaxing))
@@ -293,6 +326,9 @@ def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
             result[key] += float(np.sum(impulse[mask]))
         result["boundary"] += float(np.sum(impulse[outer]))
 
+    if stage_observer is not None:
+        stage_observer(predicted, after, np.where(fluid[..., None], provisional_cells, wall),
+                       np.where(fluid[..., None], cart, wall))
     result["constraint"] = math.fsum(result[key] for key in CONSTRAINT_PARTS)
     result["torque"] = -sum(result[key] for key in TERMS) / dt
     result["delta"] = result["angular_after"] - result["angular_before"]

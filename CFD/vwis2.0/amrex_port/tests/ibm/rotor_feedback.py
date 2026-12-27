@@ -16,6 +16,7 @@ INTERFACE = ("geometry", "advection", "diffusion", "pressure", "constraint")
 CONSTRAINT_PARTS = ("constraint_wall", "constraint_opened", "constraint_persistent")
 EXTERNAL = ("capacity", "outer", "interior", "seam", "boundary")
 FIELDS = ("recorded", "torque", "angular_before", "angular_after", *INTERFACE, *EXTERNAL)
+APPLIED_COLUMNS = ("shaft_applied_torque", "shaft_applied_power")
 DT = 0.01
 INERTIA = 0.2
 DAMPING = 0.02
@@ -37,9 +38,10 @@ def reaction(row, name):
     return row[PREFIX + name]
 
 
-def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition=False):
+def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition=False,
+          applied_torque=0.):
     stats = dict(angular_budget_residual=0., interface_residual=0., shaft_work_residual=0.,
-                 reaction_work=0., applied_work=0., switch_steps=0, quiet_steps=0)
+                 reaction_work=0., applied_work=0., external_work=0., switch_steps=0, quiet_steps=0)
     for step, row in enumerate(rows, first_step):
         require(all(map(math.isfinite, row.values())), f"nonfinite output at step {step}")
         require(row["step"] == step, f"incorrect output step {step}")
@@ -49,6 +51,13 @@ def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition
         close(row["torque_x"], torque, "surface torque")
         close(row["aero_power"], torque * omega, "surface power")
         close(row["Cp"], 2 * torque * omega / math.pi, "surface power coefficient")
+        require(tuple(key for key in APPLIED_COLUMNS if key in row) ==
+                (APPLIED_COLUMNS if applied_torque else ()), "unexpected external torque/power columns")
+        external_torque = applied_torque if step > hold else 0.
+        if applied_torque:
+            close(row[APPLIED_COLUMNS[0]], external_torque, "expected external torque", 0.)
+            if step <= hold:
+                close(row[APPLIED_COLUMNS[1]], 0., "held external power", 0.)
         if step <= hold:
             close(row["torque_used"], 0., "held torque")
             close(row["generator_power"], 0., "held generator")
@@ -84,6 +93,10 @@ def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition
         delta_angle = row["rotor_angle"] - previous["rotor_angle"]
         mid = 0.5 * (omega + previous["rotor_omega"])
         close(delta_angle, dt * mid, "shaft angular travel")
+        if applied_torque:
+            close(row[APPLIED_COLUMNS[1]], external_torque * mid, "midpoint external power", 2.e-13)
+        external_work = external_torque * delta_angle
+        stats["external_work"] += external_work
         switched = row["newly_revealed"] + row["newly_covered"] > 0
         stats["switch_steps" if switched else "quiet_steps"] += 1
         if PREFIX + "recorded" in row:
@@ -92,11 +105,11 @@ def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition
             applied = previous[source]
             close(row["torque_used"], applied, "previous accepted torque")
             close(row["generator_power"], DAMPING * mid**2, "generator power")
-            close(INERTIA * (omega - previous["rotor_omega"]), dt * (applied - DAMPING * mid),
+            close(INERTIA * (omega - previous["rotor_omega"]), dt * (applied + external_torque - DAMPING * mid),
                   "shaft impulse")
             work = applied * delta_angle
             delta_energy = 0.5 * INERTIA * (omega**2 - previous["rotor_omega"]**2)
-            net_work = work - dt * row["generator_power"]
+            net_work = work + external_work - dt * row["generator_power"]
             close(delta_energy, net_work, "shaft work over actual angular displacement")
             stats["applied_work"] += work
             stats["shaft_work_residual"] = max(stats["shaft_work_residual"], abs(delta_energy - net_work))

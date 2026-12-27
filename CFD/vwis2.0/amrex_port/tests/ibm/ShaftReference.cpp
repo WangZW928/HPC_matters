@@ -65,7 +65,7 @@ void check_rejected(Advance const& flow, Rotor const& held, std::array<MultiFab,
 
 Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
              amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
-             bool use_reaction)
+             bool use_reaction, double applied_torque)
 {
     AdvanceOptions options;
     options.inlet_velocity = 1;
@@ -111,7 +111,7 @@ Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
         flow.reject_trial();
         check_rejected(flow,held,saved);
         // Torque balance for the midpoint shaft step, evaluated at this trial.
-        double const residual = inertia*(omega-held.omega)/dt+damping*mid-torque;
+        double const residual = inertia*(omega-held.omega)/dt+damping*mid-torque-applied_torque;
         if (!std::isfinite(residual)) {
             throw std::runtime_error("Shaft reference has a nonfinite torque residual");
         }
@@ -178,6 +178,11 @@ void run()
     if (amrex::ParallelDescriptor::NProcs() != 1) {
         throw std::runtime_error("Run the shaft reference on one CPU rank");
     }
+    double applied_torque = 0;
+    amrex::ParmParse().query("applied_torque",applied_torque);
+    if (!std::isfinite(applied_torque)) {
+        throw std::invalid_argument("Shaft reference applied_torque must be finite");
+    }
     std::string surface_path;
     amrex::ParmParse().get("surface",surface_path);
     SurfaceSearch const surface(read_ucd(surface_path));
@@ -188,7 +193,7 @@ void run()
     cells.maxSize(16);
     amrex::DistributionMapping const mapping(cells);
     for (bool use_reaction : {false,true}) {
-        auto const result = solve(geometry,cells,mapping,surface,use_reaction);
+        auto const result = solve(geometry,cells,mapping,surface,use_reaction,applied_torque);
         amrex::Print() << std::setprecision(17)
                        << "SHAFT_REFERENCE " << (use_reaction ? "reaction" : "surface")
                        << ' ' << result.omega << ' ' << result.theta << ' ' << result.torque
