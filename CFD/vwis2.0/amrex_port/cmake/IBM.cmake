@@ -79,6 +79,13 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_audit.py"
             --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_actuator_flow PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_ibm_actuator_bem
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_bem.py"
+            --self-test)
+    add_test(NAME avwis_ibm_actuator_reference
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_reference.py"
+            --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_actuator_reference PROPERTIES TIMEOUT 420)
 
     if (NOT AMReX_CUDA AND NOT AMReX_MPI)
         # CPU writer for the native weak-coupling cylinder only.

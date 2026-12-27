@@ -1,0 +1,23 @@
+# NREL 5-MW reference rotor. SI length and time, unit density.
+# Table paths are relative to the working directory. See the supplied run.py.
+actuator.model = line
+actuator.output = rotor.csv
+actuator.elements = elements.dat
+actuator.airfoils = airfoils.dat
+actuator.radius = 63
+actuator.hub_radius = 1.5
+actuator.blades = 3
+actuator.pitch_deg = 0
+actuator.omega = 0.9587303020715091
+actuator.inlet_velocity = 8
+actuator.viscosity = 1.5e-5
+actuator.prob_lo = -189 -189 -189
+actuator.prob_hi = 315 189 189
+actuator.n_cell = 48 36 36
+actuator.max_grid_size = 24
+actuator.projection_tolerance = 1.e-9
+actuator.projection_max_iterations = 1200
+# 96 steps per revolution. Increase steps to compare complete turns.
+actuator.dt = 0.06826721426074799
+actuator.steps = 12
+actuator.coupling = predict_correct
