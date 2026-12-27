@@ -177,6 +177,7 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_pressure_loads tests/ibm/PressureLoadTest.cpp)
     avwis_ibm_test(avwis_ibm_rotor_pressure tests/ibm/RotorPressure.cpp)
+    avwis_ibm_test(avwis_ibm_rotating_shear tests/ibm/RotatingShear.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     add_test(NAME avwis_ibm_face_cli
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/face_cli_audit.py"
