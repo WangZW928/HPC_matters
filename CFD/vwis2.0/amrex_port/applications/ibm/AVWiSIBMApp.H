@@ -13,6 +13,8 @@
 
 namespace avwis::ibm::app {
 
+enum class RotorKinematics { Analytic, Indexed, VWiS };
+
 struct Config {
     std::string surface, output, plot_dir, id;
     UcdTransform transform;
@@ -30,7 +32,7 @@ struct Config {
     double motion_period = 1;
     double y_stretch = 0;
     Rotor rotor{};
-    bool vwis_kinematics = false;
+    RotorKinematics kinematics = RotorKinematics::Analytic;
     int rotor_step_offset = 0;
     double inertia = 0;
     double damping = 0;
@@ -51,6 +53,16 @@ struct Config {
     std::string surface_dir;
     int surface_interval = 0;
     SurfaceFormat surface_format = SurfaceFormat::csv;
+
+    bool step_angle() const { return kinematics != RotorKinematics::Analytic; }
+
+    Rotor prescribed_wall(int step) const
+    {
+        // Use identical geometry in the two step-indexed wall velocity tests.
+        auto wall = vwis_prescribed_rotor(rotor,dt,step,rotor_step_offset);
+        if (kinematics == RotorKinematics::Indexed) wall.omega = rotor.omega;
+        return wall;
+    }
 };
 
 // The driver owns time, force and structural histories. Grid, surface, fluid

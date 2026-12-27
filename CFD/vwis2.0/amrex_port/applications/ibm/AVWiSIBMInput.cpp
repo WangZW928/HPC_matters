@@ -334,13 +334,16 @@ static Config read_common(amrex::ParmParse const& global)
     advance.rotor_shear_stages = read_switch(global,"rotor_shear_stages");
     std::string kinematics = "analytic";
     read_scalar(global,"rotor_kinematics",kinematics,false);
-    if (kinematics != "analytic" && kinematics != "vwis") {
-        throw std::invalid_argument("ibm.rotor_kinematics requires analytic or vwis");
+    if (kinematics == "vwis") {
+        config.kinematics = RotorKinematics::VWiS;
+    } else if (kinematics == "indexed") {
+        config.kinematics = RotorKinematics::Indexed;
+    } else if (kinematics != "analytic") {
+        throw std::invalid_argument("ibm.rotor_kinematics requires analytic, indexed or vwis");
     }
-    config.vwis_kinematics = kinematics == "vwis";
     read_scalar(global,"rotor_step_offset",config.rotor_step_offset,false);
-    if (config.rotor_step_offset < 0 || (global.contains("rotor_step_offset") && !config.vwis_kinematics)) {
-        throw std::invalid_argument("ibm.rotor_kinematics=vwis requires a nonnegative ibm.rotor_step_offset");
+    if (config.rotor_step_offset < 0 || (global.contains("rotor_step_offset") && !config.step_angle())) {
+        throw std::invalid_argument("ibm.rotor_step_offset must be nonnegative and requires ibm.rotor_kinematics=indexed or vwis");
     }
     std::string shaft_torque = "surface";
     read_scalar(global,"shaft_torque",shaft_torque,false);
@@ -440,16 +443,15 @@ static void check_body_modes(Config const& config, bool multiple, amrex::ParmPar
     bool const fsi = config.coupling && !rfsi;
     bool const independent_shaft = config.rotor.enabled && config.rotor.axis == 0 &&
         config.inertia > 0 && !config.coupling;
-    if (config.vwis_kinematics &&
-        (multiple || !config.rotor.enabled || config.coupling || config.inertia > 0)) {
-        throw std::invalid_argument("ibm.rotor_kinematics requires one prescribed-speed rotor without inertia");
-    }
-    if (config.vwis_kinematics) {
+    if (config.step_angle()) {
+        if (multiple || !config.rotor.enabled || config.coupling || config.inertia > 0) {
+            throw std::invalid_argument("ibm.rotor_kinematics requires one prescribed-speed rotor without inertia");
+        }
         if (config.rotor.angle != 0) {
-            throw std::invalid_argument("ibm.rotor_kinematics=vwis requires ibm.rotor_angle=0, use ibm.rotor_step_offset");
+            throw std::invalid_argument("ibm.rotor_kinematics=indexed or vwis requires ibm.rotor_angle=0, use ibm.rotor_step_offset");
         }
         // Check the full prescribed phase range before creating any output.
-        vwis_prescribed_rotor(config.rotor,config.dt,config.steps,config.rotor_step_offset);
+        config.prescribed_wall(config.steps);
     }
     if (config.shaft_reaction && !independent_shaft) {
         throw std::invalid_argument("ibm.shaft_torque=reaction requires an independent x-axis rotor with positive ibm.rotor_inertia");

@@ -143,7 +143,7 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
         columns(header[axis],[&](CsvRow const& data) {
             out << ',' << data.shaft.rotor.angle << ',' << data.shaft.rotor.omega << ',' << torque;
         });
-        if (m_config.vwis_kinematics) {
+        if (m_config.step_angle()) {
             columns(",rotor_wall_omega",[&](CsvRow const& data) {
                 out << ',' << data.motion.rotor.omega;
             });

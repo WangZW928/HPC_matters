@@ -327,10 +327,9 @@ void run()
                                                     structure_rotor(models[i],c.initial)};
                     continue;
                 }
-                if (c.vwis_kinematics) {
-                    // Geometry advances at the requested speed. The centered
-                    // node difference supplies the wall velocity to the flow.
-                    auto const wall = vwis_prescribed_rotor(c.rotor,c.dt,step,c.rotor_step_offset);
+                if (c.step_angle()) {
+                    // Only the wall rate can differ from the prescribed shaft rate.
+                    auto const wall = c.prescribed_wall(step);
                     prescribed[i] = {{},{},wall};
                     shafts[i].rotor = c.rotor;
                     shafts[i].rotor.angle = wall.angle;

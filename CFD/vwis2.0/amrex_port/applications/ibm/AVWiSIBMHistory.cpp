@@ -28,7 +28,8 @@ std::string signature(Config const& c)
     for (double x : c.motion_amplitude) os << ' ' << x;
     // Older prescribed rotors always used x. Preserve their signature.
     if (c.rotor.enabled && c.rotor.axis != 0) os << " prescribed-axis-v1 " << c.rotor.axis;
-    if (c.vwis_kinematics) os << " vwis-prescribed-v1 " << c.rotor_step_offset;
+    if (c.kinematics == RotorKinematics::VWiS) os << " vwis-prescribed-v1 " << c.rotor_step_offset;
+    if (c.kinematics == RotorKinematics::Indexed) os << " indexed-prescribed-v1 " << c.rotor_step_offset;
     if (c.shaft_reaction) os << " reaction-shaft-v1";
     if (c.shaft_trapezoidal) os << " trapezoidal-shaft-v1";
     if (c.shaft_iterations > 1) {
@@ -115,11 +116,10 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
     }
     if (c.rotor.enabled) {
         auto const& saved = fluid.rotor;
-        auto const expected_rotor = c.vwis_kinematics
-            ? vwis_prescribed_rotor(c.rotor,c.dt,h.step,c.rotor_step_offset) : c.rotor;
+        auto const expected_rotor = c.step_angle() ? c.prescribed_wall(h.step) : c.rotor;
         if (!saved.enabled || saved.axis != expected_rotor.axis || saved.center != expected_rotor.center ||
             (c.inertia == 0 && saved.omega != expected_rotor.omega) ||
-            (c.vwis_kinematics && saved.angle != expected_rotor.angle)) {
+            (c.step_angle() && saved.angle != expected_rotor.angle)) {
             throw std::runtime_error("IBM checkpoint shaft disagrees with configured rotor");
         }
     }
