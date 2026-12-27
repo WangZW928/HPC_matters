@@ -226,6 +226,7 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 | `shaft_torque` | 默认 `surface`。选 `reaction` 时须指定正惯量，程序自动记录反力矩，不能同时显式设置 `rotor_reaction=0` |
 | `shaft_iterations` | 有惯量的单体 x 轴转子每步最多试算几次。默认 1，直接使用上一步的流体转矩。取 2 或更大值时，在本步内迭代 |
 | `shaft_tolerance`、`shaft_relaxation` | 只在迭代时指定。前者为绝对力矩容差，默认 $10^{-9}$，须为有限正数。后者为松弛系数，默认 0.5，取值 $(0,1]$ |
+| `shaft_aitken` | 默认 0。设为 1 时要求 `shaft_iterations` 至少为 2，`shaft_relaxation` 为初始权重，取值 $[0.1,1]$。与结构振子的 `ibm.aitken` 分别设置 |
 
 x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
 
@@ -239,6 +240,22 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/rotor_study.py" \
 ~~~
 
 [风力机开发计划](../../../_Docs/风力机开发计划.md)列出起转对照、尚未通过的物理验收和下一步工作。
+
+### 改变载荷采样距离
+
+在均匀直角网格上，闭合非薄体使用 `ibm.load_scheme=triangles` 时可指定 `ibm.load_offset`。它给出第一个采样点到壁面的距离，单位为沿面法向的投影格宽。第二点再向外移一个投影格宽。取值范围为 $[1,2]$，默认 1.5。多体共用此值，薄体、拉伸网格或 `legacy_faces` 需省略此参数。不能把采样点放到其他物体里，或让连线穿壁。
+
+在已有 `rotor.ucd` 的目录下执行以下命令。给定转速时，三次运行的速度、压力和离散反力矩应一致。对照各自的 `pressure_moment_x`、`viscous_moment_x` 和 `torque_x` 可判断表面力矩受采样位置的影响。
+
+~~~bash
+for c in 1 1.5 2
+do
+  "$exe" "$case_dir/rotor.in" "ibm.output=offset-$c.csv" \
+    "ibm.load_offset=$c" ibm.rotor_reaction=1
+done
+~~~
+
+用表面力矩驱动时，改变采样位置也会改变后续运动和流场。比较同一流场的逐片载荷，可用[已有检查点复算](../../../_Docs/verification/转子采样距离与转轴松弛.md#复算)。
 
 ### 比较表面力矩与离散反力矩
 
@@ -259,7 +276,7 @@ done
 - `torque_x`、`aero_power`、`Cp` 始终按表面应力计算。`rotor_reaction_torque` 是刚结束这一步的离散平均反力矩。第 0 步 `rotor_reaction_recorded=0`，新增各列为零。
 - `rotor_reaction_constraint` 为面约束对流体的角冲量。后缀 `_wall`、`_opened`、`_persistent` 对应当前固壁面、本步新开的流体面和两步均连通的流体面。三项相加应等于总量。
 - `torque_used` 乘本步转角增量得到轴输入功，再扣除 `generator_power` 乘步长，结果应等于转轴动能增量。默认使用上一步的力矩。
-- 重启可增减纯观测列。启用反力矩反馈时，联合检查点保存最后接受的反力矩，续算必须保持反馈来源不变。面通量方法、迭代上限、容差和松弛系数也须保持一致。
+- 重启可增减纯观测列。启用反力矩反馈时，联合检查点保存最后接受的反力矩，续算必须保持反馈来源不变。面通量方法、迭代上限、容差、松弛方式、初始权重和载荷采样距离也须保持一致。
 
 ### 在同一步内迭代转轴和流场
 
@@ -274,6 +291,8 @@ done
 ~~~
 
 释放后先以上一步流体力矩估计当前转速和转角。每次试算均从上一步已接受的流场出发。`shaft_iterations` 输出本步实际试算次数，`shaft_residual` 输出所选流体力矩与 `torque_used` 的绝对差。程序在松弛前判断收敛，锁轴阶段两列均为零。耗尽试算次数时，程序报告残差并退出，CSV 和流场图只保留已接受的步，终点检查点不会写出。
+
+要启用 Aitken 松弛，在上面的命令中加 `ibm.shaft_aitken=1` 并换一个输出文件名。每个物理步都从 0.65 开始，后续权重限制在 $[0.1,1.2]$。新增的 `shaft_weight` 是产生接受试步时所用的最后一个权重。保持初速或第一次试算即收敛时，该列为零。[转轴对照](../../../_Docs/verification/转子采样距离与转轴松弛.md)分别核对两种力矩反馈。
 
 [转轴强耦合与面约束分解](../../../_Docs/verification/转轴强耦合与面约束分解.md)给出独立求根、整圈轴功和步长对照。
 
