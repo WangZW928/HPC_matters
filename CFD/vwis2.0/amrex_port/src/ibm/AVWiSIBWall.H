@@ -82,6 +82,7 @@ inline WallField wall_field(amrex::Geometry const& geometry, Vec const& base, Ro
 
 // The singleton path keeps the field inline. Multiple bodies share a
 // single level of cell owners and upload only one rigid field per body.
+// An all-fluid level has no fields or owners and never queries a wall trace.
 struct WallView {
     WallField first;
     WallField const* fields;
@@ -120,7 +121,7 @@ struct WallTable {
                        amrex::iMultiFab const* owners = nullptr)
         : host(fields), owner(owners)
     {
-        if (host.empty() || (host.size() > 1) != (owner != nullptr)) {
+        if ((host.size() > 1) != (owner != nullptr)) {
             throw std::logic_error("Invalid IBM wall table");
         }
         if (owner) {
@@ -131,7 +132,7 @@ struct WallTable {
 
     WallView view(amrex::MFIter const& mfi) const
     {
-        if (!owner) return {host.front(),nullptr,{}};
+        if (!owner) return {host.empty() ? WallField{} : host.front(),nullptr,{}};
         return {host.front(),device.data(),owner->const_array(mfi)};
     }
 

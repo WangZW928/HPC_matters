@@ -1,0 +1,38 @@
+#ifndef AVWIS_ACTUATOR_APP_H_
+#define AVWIS_ACTUATOR_APP_H_
+
+#include "AVWiSActuatorModel.H"
+#include "AVWiSIBAdvance.H"
+
+namespace avwis::actuator::app {
+
+struct Config {
+    Parameters model;
+    ibm::AdvanceOptions flow;
+    ibm::Rotor rotor;
+    std::array<int,3> cells{48,32,32};
+    Vec lo{-1.4,-1.6,-1.6};
+    Vec hi{3.4,1.6,1.6};
+    int max_grid_size = 16;
+    int steps = 1;
+    double dt = 0.02;
+    double inertia = 0;
+    double generator_damping = 0;
+    double applied_torque = 0;
+    int hold_steps = 0;
+    double scale = 1;
+    double sweep_radius = 0;
+    int plot_interval = 0;
+    std::string plot_dir;
+    std::string output;
+    std::string checkpoint;
+    std::string restart;
+};
+
+Config read_config();
+std::string signature(Config const& config);
+void check_travel(Config const& config, double omega);
+
+} // namespace avwis::actuator::app
+
+#endif

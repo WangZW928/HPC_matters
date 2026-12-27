@@ -1,0 +1,20 @@
+# Unit density. Radius, inflow speed and tip speed ratio are 1, 1 and 3.
+actuator.model = line
+actuator.output = line.csv
+actuator.n_cell = 36 24 24
+actuator.prob_lo = -1.4 -1.6 -1.6
+actuator.prob_hi =  3.4  1.6  1.6
+actuator.max_grid_size = 16
+actuator.steps = 12
+actuator.dt = 0.02
+actuator.inlet_velocity = 1.0
+actuator.viscosity = 0.01
+actuator.projection_tolerance = 1.e-9
+actuator.center = 0 0 0
+actuator.radius = 1
+actuator.hub_radius = 0.2
+actuator.omega = 3
+actuator.radial = 8
+actuator.blades = 3
+actuator.pitch_deg = 10
+# Default chord 0.15. Set actuator.sections and actuator.polar to supply tables.

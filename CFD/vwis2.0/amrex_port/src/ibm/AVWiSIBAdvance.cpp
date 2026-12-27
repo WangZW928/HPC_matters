@@ -312,7 +312,7 @@ void fill_flux_halos(amrex::Geometry const& geometry, FaceFlux& flux,
 struct detail::AdvanceImpl {
     AdvanceImpl(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
                 amrex::DistributionMapping const& mapping, std::vector<Body> const& surfaces,
-                AdvanceOptions const& options);
+                AdvanceOptions const& options, bool allow_empty = false);
 
     Vec reference_point(IntVect const& cell, Placement const& body) const;
     bool active_box(amrex::Box const& box, Placement const& body) const;
@@ -352,7 +352,7 @@ struct detail::AdvanceImpl {
     void refresh_regular_wall(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize);
     void step_regular(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize,
                       Real dt, AdvanceReport& report);
-    AdvanceReport step(bool initialize, double dt, Motions motions);
+    AdvanceReport step(bool initialize, double dt, Motions motions, MultiFab const* acceleration = nullptr);
     PlacedLoadSurface load_surface(std::size_t id, BodyMotion const& motion, double radius) const;
     std::vector<Loads> loads(Motions const& motions, GeometryPlan const& geometry_plan,
                              State const& state, std::vector<Vec> const& reference_centers,
@@ -382,7 +382,7 @@ struct detail::AdvanceImpl {
 
 detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray const& cells,
                     amrex::DistributionMapping const& mapping, std::vector<Body> const& surfaces,
-                    AdvanceOptions const& parameters)
+                    AdvanceOptions const& parameters, bool allow_empty)
     : geometry(grid), bodies(surfaces), options(parameters)
 {
     auto const& domain = geometry.Domain();
@@ -393,10 +393,14 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || mapping.size() != cells.size()) {
         throw std::invalid_argument("IBM advance requires a complete Cartesian level with periodic z");
     }
-    // Cartesian mirror remap also supports homogeneous velocity at x-low.
-    // Increment relaxation and the compatibility paths assume positive inflow.
+    bool const all_fluid = bodies.empty() && allow_empty;
+    if (all_fluid &&
+        (options.stationary_increment || options.wallfunction || options.load_offset != default_load_offset)) {
+        throw std::invalid_argument("All-fluid IBM advance requires standard projection without wall options");
+    }
+    // Increment relaxation assumes positive inflow when there is a forcing layer.
     bool const requires_inflow = options.legacy_regular ||
-        options.stationary_increment || options.persistent_increment || options.wallfunction ||
+        options.stationary_increment || (!all_fluid && options.persistent_increment) || options.wallfunction ||
         options.surface_statistics;
     if (!std::isfinite(options.inlet_velocity) || options.inlet_velocity < 0
         || (requires_inflow && options.inlet_velocity == 0)
@@ -488,7 +492,7 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("IBM mirror_remap requires a single non-thin body and positive viscosity "
                                     "without wallfunction or increment modes");
     }
-    if (bodies.empty() || bodies.size() > (std::numeric_limits<int>::max()-10)/3) {
+    if ((bodies.empty() && !allow_empty) || bodies.size() > (std::numeric_limits<int>::max()-10)/3) {
         throw std::invalid_argument("Invalid IBM body count");
     }
     if (options.rotor_reaction && (bodies.size() != 1 || bodies.front().thin ||
@@ -837,7 +841,11 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     }
     auto next = std::make_unique<GeometryPlan>(candidate.velocity.boxArray(),
                                                candidate.velocity.DistributionMap(),bodies.size() > 1);
-    next->tags.setVal(0);
+    next->tags.setVal(regular_cell);
+    if (bodies.empty()) {
+        next->counts.fluid = geometry.Domain().numPts();
+        return next;
+    }
     if (std::any_of(bodies.begin(),bodies.end(),[](Body const& b) { return b.thin; })) {
         next->cuts = std::make_unique<amrex::iMultiFab>(next->tags.boxArray(),
                                                        next->tags.DistributionMap(),1,1);
@@ -1682,7 +1690,7 @@ void detail::AdvanceImpl::step_regular(GeometryPlan const& geometry_plan, WallTa
     }
 }
 
-AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions motions)
+AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions motions, MultiFab const* acceleration)
 {
     pending.reset();
     if (metric) require_mapped_epoch(*metric,metric_epoch);
@@ -1756,6 +1764,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             MultiFab::Copy(predicted,start,0,0,3,0);
         } else {
             predict_momentum(geometry_plan,walls,dt);
+            if (acceleration) MultiFab::Saxpy(predicted,dt,*acceleration,0,0,3,0);
         }
         predicted.FillBoundary(geometry.periodicity(),false);
         // Triangle load stencils stay inside XY and use periodic halos in Z.
@@ -1773,7 +1782,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         fill_velocity_halos(geometry,candidate.velocity,inlet);
         if (shear.recorded) shear.mirrored = shaft_shear(candidate.velocity);
         MultiFab const* flux_start = &start;
-        if (!initialize && (options.stationary_increment || options.persistent_increment)) {
+        if (!initialize && !bodies.empty() && (options.stationary_increment || options.persistent_increment)) {
             // Transfer the explicit mirror increment separately from trace relaxation.
             // This avoids reapplying a finite interpolation defect on surviving
             // faces. A changing mask can still introduce a finite wall flux jump.
@@ -1861,6 +1870,11 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
 }
 
 Advance::Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
+                 amrex::DistributionMapping const& mapping, AdvanceOptions const& options)
+    : impl_(std::make_unique<detail::AdvanceImpl>(geometry,cells,mapping,std::vector<Body>{},options,true))
+{}
+
+Advance::Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
                  amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
                  AdvanceOptions const& options)
     : Advance(geometry,cells,mapping,std::vector<Body>{{"body",&surface}},options)
@@ -1926,6 +1940,24 @@ AdvanceReport Advance::advance(double dt, Vec const& displacement, Vec const& wa
 AdvanceReport Advance::advance_bodies(double dt, Motions const& motions)
 {
     auto const report = trial_bodies(dt,motions);
+    accept_trial();
+    return report;
+}
+
+AdvanceReport Advance::advance_forced(double dt, MultiFab const& acceleration)
+{
+    if (!impl_->bodies.empty()) throw std::logic_error("Cell acceleration requires an all-fluid IBM level");
+    impl_->require_initialized();
+    auto const& velocity = impl_->accepted.velocity;
+    if (!acceleration.isDefined() || acceleration.nComp() != 3 ||
+        acceleration.boxArray() != velocity.boxArray() ||
+        acceleration.DistributionMap() != velocity.DistributionMap()) {
+        throw std::invalid_argument("IBM acceleration requires three components on the velocity cell layout");
+    }
+    if (!acceleration.is_finite(0,3,0)) {
+        throw std::invalid_argument("IBM acceleration must be finite in all valid cells");
+    }
+    auto const report = impl_->step(false,dt,{},&acceleration);
     accept_trial();
     return report;
 }
@@ -2243,6 +2275,7 @@ std::vector<Loads> Advance::trial_body_loads(std::vector<Vec> const& reference_c
 std::vector<Vec> detail::AdvanceImpl::projected_areas(GeometryPlan const& geometry_plan) const
 {
     if (metric) throw std::logic_error("Mapped IBM projected areas are unsupported");
+    if (bodies.empty()) return {};
     if (!geometry_plan.owner) return {legacy_projected_area(geometry,geometry_plan.tags)};
 
     // Count only sparse forcing entries. Adjacent forcing cells of a

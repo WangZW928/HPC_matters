@@ -349,6 +349,7 @@ CheckpointMotion read_checkpoint(std::string const& path, std::string const& sig
         // Up to 25 bytes per binary64 value, 12 per integer and a short header.
         auto const history = root / "SurfaceHistory";
         if (fs::exists(history)) {
+            require(!bodies.empty(),"unexpected surface history");
             auto const cells = std::min<amrex::Long>(geometry.Domain().numPts(),std::numeric_limits<int>::max());
             auto const limit = 1024ULL + 384ULL*bodies.front().surface->surface().faces.size() + 1024ULL*cells;
             require(fs::is_regular_file(history) && fs::file_size(history) <= limit,"oversized surface history");

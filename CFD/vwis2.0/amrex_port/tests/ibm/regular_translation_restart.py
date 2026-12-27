@@ -28,10 +28,10 @@ VECTOR = r"\((-?\d+),(-?\d+),(-?\d+)\)"
 BOX = re.compile(r"\("+VECTOR+" "+VECTOR+" "+VECTOR+r"\) (\d+)$")
 
 
-def field(path, name, *, grid=None, max_width=None):
+def field(path, name, *, grid=None, max_width=None, cell_components=6):
     """Read all native binary64 FABs, including nonzero origins and overlapping faces."""
     stagger = STAGGER.get(name, (0, 0, 0))
-    components = {"Cell": 6, "Velocity": 3, "Inlet": 3}.get(name, 1)
+    components = {"Cell": cell_components, "Velocity": 3, "Inlet": 3}.get(name, 1)
     origin = (-1, 0, 0) if name == "Inlet" else (0, 0, 0)
     nx, ny, nz = grid if grid is not None else (NX, NY, NZ)
     shape = (1, ny, nz) if name == "Inlet" else tuple(v+s for v, s in zip((nx, ny, nz), stagger))

@@ -189,6 +189,10 @@ struct AdvanceReport {
 // to the transverse domain. Limit tip travel to one transverse grid spacing per step.
 class Advance {
 public:
+    // All-fluid Cartesian level with the standard projection and outer
+    // boundary conditions. Initialize with initialize_bodies(dt, {}).
+    Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
+            amrex::DistributionMapping const& mapping, AdvanceOptions const& options);
     Advance(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
             amrex::DistributionMapping const& mapping, SurfaceSearch const& surface,
             AdvanceOptions const& options);
@@ -224,6 +228,12 @@ public:
     // All ranks supply the same body definitions, motions and control data.
     AdvanceReport initialize_bodies(double dt, std::vector<BodyMotion> const& motions);
     AdvanceReport advance_bodies(double dt, std::vector<BodyMotion> const& motions);
+    // Collective advance of an initialized all-fluid level by dt with
+    // explicit body force at unit density. Acceleration has three finite
+    // valid-cell components on the level layout, in length/time^2.
+    // Ghost values are ignored.
+    // The accepted state is replaced only after successful projection.
+    AdvanceReport advance_forced(double dt, amrex::MultiFab const& acceleration);
     AdvanceReport trial_bodies(double dt, std::vector<BodyMotion> const& motions);
     bool has_trial() const noexcept;
     bool interface_reaction_enabled() const noexcept;

@@ -40,8 +40,24 @@ target_link_libraries(avwis_ibm_flow PRIVATE avwis_ibm)
 target_include_directories(avwis_ibm_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
 
+set(actuator_sources
+    src/actuator/AVWiSActuatorModel.cpp
+    src/actuator/AVWiSActuatorTransfer.cpp)
+add_library(avwis_actuator STATIC ${actuator_sources})
+target_include_directories(avwis_actuator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/actuator)
+target_link_libraries(avwis_actuator PUBLIC avwis_ibm)
+avwis_enable_cuda(avwis_actuator DEVICE_LINK ${actuator_sources})
+
+set(actuator_application
+    applications/actuator/AVWiSActuatorInput.cpp
+    applications/actuator/AVWiSActuatorFlow.cpp)
+add_executable(avwis_actuator_flow ${actuator_application})
+target_include_directories(avwis_actuator_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
+target_link_libraries(avwis_actuator_flow PRIVATE avwis_actuator)
+avwis_enable_cuda(avwis_actuator_flow DEVICE_LINK ${actuator_application})
+
 if (BUILD_TESTING)
-    add_custom_target(avwis_ibm_checks DEPENDS avwis_ibm_flow)
+    add_custom_target(avwis_ibm_checks DEPENDS avwis_ibm_flow avwis_actuator_flow)
     function(avwis_ibm_test target source)
         add_executable(${target} ${source})
         add_dependencies(avwis_ibm_checks ${target})
@@ -53,6 +69,16 @@ if (BUILD_TESTING)
             add_test(NAME ${target} COMMAND ${target})
         endif()
     endfunction()
+
+    avwis_ibm_test(avwis_ibm_actuator_model tests/ibm/ActuatorModel.cpp)
+    target_link_libraries(avwis_ibm_actuator_model PRIVATE avwis_actuator)
+    avwis_ibm_test(avwis_ibm_actuator_transfer tests/ibm/ActuatorTransfer.cpp)
+    target_link_libraries(avwis_ibm_actuator_transfer PRIVATE avwis_actuator)
+    avwis_ibm_test(avwis_ibm_actuator_advance tests/ibm/ActuatorAdvance.cpp)
+    add_test(NAME avwis_ibm_actuator_flow
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_audit.py"
+            --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_actuator_flow PROPERTIES TIMEOUT 300)
 
     if (NOT AMReX_CUDA AND NOT AMReX_MPI)
         # CPU writer for the native weak-coupling cylinder only.
