@@ -223,6 +223,24 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
             vector(budget.projected);
         });
     }
+    if (advance.interface_reaction) {
+        columns(",reaction_recorded"
+                ",reaction_force_x,reaction_force_y,reaction_force_z"
+                ",reaction_transport_x,reaction_transport_y,reaction_transport_z"
+                ",reaction_pressure_x,reaction_pressure_y,reaction_pressure_z"
+                ",reaction_constraint_x,reaction_constraint_y,reaction_constraint_z"
+                ",reaction_geometry_x,reaction_geometry_y,reaction_geometry_z"
+                ",reaction_boundary_x,reaction_boundary_y,reaction_boundary_z",[&](CsvRow const& data) {
+            auto const& reaction = data.report.flow.reaction;
+            out << ',' << reaction.recorded;
+            vector(reaction.force);
+            vector(reaction.transport);
+            vector(reaction.pressure);
+            vector(reaction.constraint);
+            vector(reaction.geometry);
+            vector(reaction.boundary);
+        });
+    }
     out << '\n';
 }
 

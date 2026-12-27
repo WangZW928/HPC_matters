@@ -18,6 +18,7 @@ import tempfile
 import numpy as np
 
 from cylinder_audit import CASES, COLUMNS, H, INTEGER_COLUMNS, NX, NY, NZ, PERIOD, RADIUS, SIDES, run, vector
+from cylinder_audit import REACTION_COLUMNS, REACTION_FIELDS, REACTION_FLAG
 from regular_translation_restart import field
 from swept_flow_audit import EPS, first_transition
 from transition_audit import verify_motion
@@ -29,6 +30,7 @@ INFLOW = np.array([1., 0., 0.])
 STAGE_FIELDS = ("start", "predicted", "carried", "contracted", "implicit", "projected")
 RECORDED = "momentum_budget_recorded"
 BUDGET_COLUMNS = {RECORDED} | {f"momentum_{stage}_{d}" for stage in STAGE_FIELDS for d in "xyz"}
+IMPULSE_TOLERANCE = 5.e-11
 CONTROL_COLUMNS = {"mode", "step", "time", "initial_divergence", "divergence",
                    "newly_revealed", "newly_covered"} | {
                        f"{name}_{d}" for name in ("position", "velocity", "pressure_force", "viscous_force")
@@ -40,23 +42,34 @@ def require(ok, msg):
         raise ValueError(msg)
 
 
-def budget_rows(path, columns):
+def budget_rows(path, columns, require_reaction=False):
     with path.open(newline="", encoding="ascii") as stream:
         reader = csv.DictReader(stream)
         fields = reader.fieldnames or ()
-        require(len(fields) == len(set(fields)) and set(fields) in (columns, columns | BUDGET_COLUMNS),
+        base = set(fields)-REACTION_COLUMNS
+        reaction_fields = set(fields) & REACTION_COLUMNS
+        require(len(fields) == len(set(fields)) and base in (columns, columns | BUDGET_COLUMNS)
+                and reaction_fields in (set(), REACTION_COLUMNS),
                 f"{path}: unexpected CSV columns")
+        require(not require_reaction or reaction_fields, f"{path}: missing reaction columns")
         history = []
         for values in reader:
             require(set(values) == set(fields) and all(value is not None for value in values.values()),
                     f"{path}: malformed CSV row")
-            row = {key: (int(value) if key in INTEGER_COLUMNS or key == RECORDED else float(value))
+            row = {key: (int(value) if key in INTEGER_COLUMNS or key in (RECORDED, REACTION_FLAG) else float(value))
                    for key, value in values.items() if key != "mode"}
             require(all(math.isfinite(value) for value in row.values()), f"{path}: nonfinite CSV value")
             if "mode" in values:
                 row["mode"] = values["mode"]
             if RECORDED in row:
                 require(row[RECORDED] == int(row["step"] > 0), f"{path}: missing or invalid stage flag")
+            if reaction_fields:
+                recorded = row[REACTION_FLAG]
+                require(recorded == int(row["step"] > 0),
+                        f"{path}: missing or invalid reaction flag at step {row['step']}")
+                if not recorded:
+                    require(all(row[key] == 0 for key in REACTION_COLUMNS),
+                            f"{path}: unrecorded reaction contains nonzero data")
             history.append(row)
         return history
 
@@ -108,6 +121,7 @@ def load(path, row, coupled):
     require(divergence < 1.01e-10 and abs(divergence-row["divergence"]) < 1.e-12, "accepted face divergence")
     return dict(row=row, u=u, p=p, q=q, x=x, wall=w, fluid=fluid, gap=gap,
                 regular=fluid & ~forced, offset=offset,
+                wall_extrapolation="wall-extrapolation-v1" in header[5].split(),
                 pressure=np.array(vector(row, "pressure_force")),
                 viscous=np.array(vector(row, "viscous_force")))
 
@@ -218,6 +232,35 @@ def remap(a, b, coupled):
                    momentum(a["u"], closed), persistent_accepted=momentum(b["u"]-a["u"], kept))
 
 
+def viscous_wall_jump(state, start, d, fluid_l, interface):
+    """Return the oriented fluid-solid velocity jump for the viscous stencil."""
+    face = np.argwhere(interface)
+    axis = 2-d
+    side = np.where(fluid_l[tuple(face.T)], 1, -1)
+    cell = face.copy()
+    cell[:, axis] -= side > 0
+    fluid = start[tuple(cell.T)]
+    wall = state["wall"]
+    ghost = np.broadcast_to(wall, fluid.shape).copy()
+    if len(face):
+        # The extruded polygon can only have x and y interfaces. The
+        # independently computed offset points from the polygon to the cell.
+        offset = state["offset"][cell[:, 1], cell[:, 2]]
+        dist2 = dot(offset, offset)
+        toward = -side*offset[:, d]
+        ratio = np.full_like(dist2, np.inf)
+        np.divide(dist2, H*toward, out=ratio, where=toward > 0)
+        ratio[dist2 == 0] = 0.
+        far = cell.copy()
+        far[:, axis] -= side
+        in_grid = (far[:, axis] >= 0) & (far[:, axis] < start.shape[axis])
+        eligible = np.flatnonzero(in_grid & (ratio <= 1.))
+        eligible = eligible[state["fluid"][tuple(far[eligible].T)]]
+        r = ratio[eligible, None]
+        ghost[eligible] += (r-1.)/(1.+r)*(start[tuple(far[eligible].T)]-wall)
+    return side[:, None]*(ghost-fluid), dot(fluid-wall, fluid-ghost)
+
+
 def faces(a, b, start, dt, coupled):
     """Rebuild the explicit transport and independently invert the pressure solve."""
     adv, visc, dq, bare, scale, removed, bulk = [], [], [], [], [], [], []
@@ -273,7 +316,10 @@ def faces(a, b, start, dt, coupled):
         if d == 0:
             transported[:, :, 0] = INFLOW
         adv.append((A*speed)[..., None]*transported)
-        visc.append((NU*A/H)*(right-left))
+        visc_jump = right-left
+        if b["wall_extrapolation"]:
+            visc_jump[interface], wall_loss = viscous_wall_jump(b, start, d, fluid_l, interface)
+        visc.append((NU*A/H)*visc_jump)
         rates.append(A*speed)
         orientation = (fluid_l.astype(float)-fluid_r.astype(float))*unique
         # Independent discrete kinetic-energy identities for the explicit
@@ -294,7 +340,11 @@ def faces(a, b, start, dt, coupled):
         if d == 1:
             # At transverse slip walls only the normal component reflects.
             exterior = .5*np.sum(jump2[:, (0, -1)])
-        visc_loss -= dt*NU*A/H*(np.sum(jump2[(fluid_l | fluid_r) & internal])+exterior)
+        if b["wall_extrapolation"]:
+            interior_loss = np.sum(jump2[both & internal])+np.sum(wall_loss[internal[interface]])
+        else:
+            interior_loss = np.sum(jump2[(fluid_l | fluid_r) & internal])
+        visc_loss -= dt*NU*A/H*(interior_loss+exterior)
         iv_wall += dt*np.sum(orientation[..., None]*visc[-1], axis=(0, 1, 2))
         ia_wall -= dt*np.sum(orientation[..., None]*adv[-1], axis=(0, 1, 2))
         x0, x1 = np.minimum(old_g/H, 1.), np.minimum(g/H, 1.)
@@ -357,6 +407,7 @@ def carry_partition(a, b, start, increment, carry):
     wall_persistent = np.zeros(3)
     wall_new = np.zeros(3)
     predictor_loss = np.zeros(3)
+    boundary = np.zeros(3)
     copies = (slice(None), slice(None), slice(None, -1))
     counts = {name: np.zeros(3, dtype=int) for name in ("persistent_faces", "new_faces", "removed_faces")}
     old_q = reconstruct(a["q"])
@@ -388,10 +439,10 @@ def carry_partition(a, b, start, increment, carry):
         fluid_increment = np.where(new_l, left, right)[face_slice]
         blocked = np.sum(fluid_increment[new_wall])
         if d == 0:
-            blocked += np.sum(increment[:, :, 0, d])
+            boundary[d] = -.5*V*np.sum(increment[:, :, 0, d])
         if d == 1:
-            blocked += np.sum(increment[:, (0, -1), :, d])
-        predictor_loss[d] = -.5*V*blocked
+            boundary[d] = -.5*V*np.sum(increment[:, (0, -1), :, d])
+        predictor_loss[d] = -.5*V*blocked+boundary[d]
 
     remainder = carry-wall_persistent-wall_new
     error = peak(remainder-history-predictor_loss)
@@ -399,7 +450,7 @@ def carry_partition(a, b, start, increment, carry):
     return dict(fixed_mask=bool(np.array_equal(a["fluid"], b["fluid"])), **counts,
                 persistent_wall_impulse=wall_persistent, new_wall_impulse=wall_new,
                 remainder=remainder, projected_old_face_history=history,
-                predictor_stencil_loss=predictor_loss, closure=error)
+                predictor_stencil_loss=predictor_loss, boundary_impulse=boundary, closure=error)
 
 
 def direct_budget(row, checkpoints, previous, mask, stages, momentum_defect, capacity):
@@ -425,7 +476,52 @@ def direct_budget(row, checkpoints, previous, mask, stages, momentum_defect, cap
                 momentum_after_capacity=direct_defect-capacity)
 
 
-def step(a, b, coupled):
+def check_reaction(row, dt, reference, delta_m, outer, capacity, wall):
+    """Compare the reported impulse and its attribution to the checkpoint ledger."""
+    observed = {name: np.array(vector(row, "reaction_"+name)) for name in REACTION_FIELDS}
+    body_impulse = dt*observed["force"]
+    differences = {name: observed[name]-expected for name, expected in reference.items()}
+    interface = ("transport", "pressure", "constraint", "geometry")
+    reference_body_impulse = -sum(reference[name] for name in interface)
+    differences["body_impulse"] = body_impulse-reference_body_impulse
+    # Use the independently reconstructed external boundary loss for closure.
+    balance = delta_m-outer-capacity-reference["boundary"]+body_impulse
+    partition = body_impulse+sum(observed[name] for name in interface)
+    errors = {name: peak(value) for name, value in differences.items()}
+    errors.update(global_balance=peak(balance), reported_partition=peak(partition))
+    for name, value in errors.items():
+        require(value < IMPULSE_TOLERANCE,
+                f"step {row['step']}: reaction {name} differs by {value:.17g}")
+    return dict(observed=observed, reference_impulse=reference,
+                body_impulse=body_impulse, reference_body_impulse=reference_body_impulse,
+                impulse_error=differences, global_balance=balance, reported_partition=partition,
+                max_abs_impulse_error=errors, work_on_body=dot(body_impulse, wall),
+                power_on_body=dot(observed["force"], wall))
+
+
+def check_reaction_tampering(row, dt, reference, delta_m, outer, capacity, wall):
+    """Reject bad records even when force and the reported partition agree."""
+    # Each mutation preserves the sum of the reported wall impulses plus
+    # dt*force. A partition-only check would accept both CSV records.
+    transfer = 1000*IMPULSE_TOLERANCE
+    for changes, expected in (
+        ({"reaction_pressure_y": transfer, "reaction_constraint_y": -transfer}, "pressure"),
+        ({"reaction_transport_x": transfer, "reaction_force_x": -transfer/dt}, "transport"),
+    ):
+        altered = row.copy()
+        for key, offset in changes.items():
+            altered[key] += offset
+        try:
+            check_reaction(altered, dt, reference, delta_m, outer, capacity, wall)
+        except ValueError as error:
+            require(f"reaction {expected} differs" in str(error), f"unexpected tamper rejection: {error}")
+        else:
+            raise ValueError(f"reaction audit accepted tampered {expected} impulse")
+    return True
+
+
+def step(a, b, coupled, tamper=False):
+    require(a["wall_extrapolation"] == b["wall_extrapolation"], "wall extrapolation changed within a trajectory")
     n = int(b["row"]["step"])
     dt = b["row"]["time"]-a["row"]["time"]
     mask = b["fluid"]
@@ -488,13 +584,33 @@ def step(a, b, coupled):
     closure_m = peak(mismatch-sum(parts.values()))
     closure_k = abs(excess_k-math.fsum(energy.values()))
     require(max(closure_m, closure_k) < 5.e-11, "incomplete diagnostic partition")
-    report = dict(step=n, dt=dt, mask=change, operators=face, stages=stages, delta_m=delta_m, delta_k=delta_k,
+    report = dict(step=n, dt=dt, wall_extrapolation=b["wall_extrapolation"], mask=change, operators=face, stages=stages, delta_m=delta_m, delta_k=delta_k,
                   pressure_force=fp, viscous_force=fv, pressure_work_on_body=wb_p, viscous_work_on_body=wb_v,
                   body_work_trapezoid=trapezoid, wall_end=wall, momentum_defect=mismatch, energy_remainder=excess_k,
                   momentum_after_capacity=mismatch-change["capacity"],
                   energy_after_capacity=excess_k-change["cap_energy"],
                   impulse_parts=parts, work_parts=energy, bookkeeping_m=closure_m, bookkeeping_k=closure_k)
     report["carry_partition"] = carry_partition(a, b, start, da+dv, stages["carry"]["impulse"])
+    report["surface_body_impulse"] = dt*(fp+fv)
+    if b["row"].get(REACTION_FLAG):
+        split = report["carry_partition"]
+        history = split["projected_old_face_history"]
+        boundary = split["boundary_impulse"]
+        reference = dict(transport=face["wall_adv"]+face["wall_visc"],
+                         pressure=face["wall_p"]+face["mobility"],
+                         geometry=change["remap_excess"]+history,
+                         boundary=boundary,
+                         constraint=parts["carry"]+parts["contract"]+parts["implicit"]-history-boundary)
+        report["reaction"] = check_reaction(b["row"], dt, reference, delta_m, outer, change["capacity"], wall)
+        # Compare both candidate loads with and without the same exterior trace loss.
+        report["surface_after_boundary"] = report["momentum_after_capacity"]-boundary
+        report["reaction_after_capacity"] = delta_m-outer-change["capacity"]+report["reaction"]["body_impulse"]
+        if tamper:
+            report["reaction"]["tampering_rejected"] = check_reaction_tampering(
+                b["row"], dt, reference, delta_m, outer, change["capacity"], wall)
+        report["reaction"]["work_trapezoid"] = (
+            .5*dot(np.array(vector(a["row"], "reaction_force"))+report["reaction"]["observed"]["force"],
+                   b["x"]-a["x"]) if a["row"].get(REACTION_FLAG) else None)
     direct = direct_budget(b["row"], (start, pred, raw, carried, star, b["u"]),
                            momentum(a["u"], a["fluid"]), mask, stages, mismatch, change["capacity"])
     if direct is not None:
@@ -533,9 +649,12 @@ def launch_cases(args, folder, steps):
             amplitude = first_transition()+sign*EPS
             command = launcher+[str(args.exe.resolve()), str(CASES/"oscillating_cylinder.in"),
                                 "ibm.surface=../cylinder.ucd", "ibm.mirror_remap=1", "ibm.momentum_budget=1",
+                                "ibm.interface_reaction=1",
                                 f"ibm.dt={PERIOD/steps}", f"ibm.motion_amplitude=0 {amplitude} 0"]
             if mode == "coupled":
                 command.append("ibm.open_sweep=1")
+            if args.wall_extrapolation:
+                command.append("ibm.wall_extrapolation=1")
             for n in range(steps//4-2, steps//4+2):
                 options = [f"ibm.steps={n}", f"ibm.output={n}.csv", f"ibm.checkpoint={n}.chk"]
                 if n > steps//4-2:
@@ -543,12 +662,12 @@ def launch_cases(args, folder, steps):
                 run(command+options, case, str(n))
 
 
-def threshold_states(path, mode, branch, steps):
+def threshold_states(path, mode, branch, steps, require_reaction):
     ids = sorted(int(file.stem) for file in path.glob("*.csv") if file.stem.isdigit())
     require(ids == list(range(steps//4-2, steps//4+2)), f"wrong threshold history in {path}")
     history, states = [], []
     for n in ids:
-        history += budget_rows(path/f"{n}.csv", COLUMNS)
+        history += budget_rows(path/f"{n}.csv", COLUMNS, require_reaction)
         require([r["step"] for r in history] == list(range(n+1)), "incomplete accepted trajectory")
         states.append(load(path/f"{n}.chk", history[-1], mode == "coupled"))
     amplitude = first_transition()+(EPS if branch == "high" else -EPS)
@@ -565,6 +684,10 @@ def check_uniform(report, new):
         previous = V*new["fluid"].sum()*INFLOW
         require(max(peak(value-previous) for value in direct["momentum"].values()) < 1.e-11 and
                 peak(direct["momentum_after_capacity"]) < 1.e-11, "nonzero directly recorded co-motion budget")
+    if "reaction" in report:
+        reaction = report["reaction"]
+        require(max(peak(reaction["body_impulse"]), abs(reaction["work_on_body"])) < 1.e-11,
+                "nonzero comoving reaction impulse or work")
     net = {1: 0, 2: 0, 3: 16, 4: -16}[n]
     c = report["mask"]
     require(c["revealed"]-c["covered"] == net and c["revealed"]+c["covered"] > 0,
@@ -598,18 +721,32 @@ def compare(records, steps):
                       pressure_y=imp["pressure"][1]/dt, mobility_y=imp["mobility"][1]/dt,
                       pressure_total_y=(imp["pressure"][1]+imp["mobility"][1])/dt,
                       body_work=(r["pressure_work_on_body"]+r["viscous_work_on_body"])/dt,
-                      trapezoid=r["body_work_trapezoid"]/dt)
+                      trapezoid=r["body_work_trapezoid"]/dt,
+                      surface_force_y=r["surface_body_impulse"][1]/dt)
         split = r["carry_partition"]
         result["carry_y"] = imp["carry"][1]/dt
         for name in ("persistent_wall_impulse", "new_wall_impulse", "remainder",
                      "projected_old_face_history", "predictor_stencil_loss"):
             result[f"carry_{name}_y"] = split[name][1]/dt
+        if include_reaction:
+            reaction = r["reaction"]
+            result.update(reaction_force_y=reaction["observed"]["force"][1],
+                          reaction_power=reaction["power_on_body"],
+                          boundary_y=split["boundary_impulse"][1]/dt,
+                          surface_after_boundary_y=r["surface_after_boundary"][1]/dt,
+                          reaction_after_capacity_y=r["reaction_after_capacity"][1]/dt,
+                          reaction_closure_y=reaction["global_balance"][1]/dt)
+        if include_reaction_trapezoid:
+            result["reaction_trapezoid_power"] = r["reaction"]["work_trapezoid"]/dt
         if include_direct:
             direct = r["direct_momentum"]
             result["direct_momentum_y"] = direct["momentum_after_capacity"][1]/dt
             for name, impulse in direct["impulse"].items():
                 result[f"direct_{name}_y"] = impulse[1]/dt
         return result
+    include_reaction = all("reaction" in r for r in data.values() if r["branch"] != "uniform")
+    include_reaction_trapezoid = include_reaction and all(
+        r["reaction"]["work_trapezoid"] is not None for r in data.values() if r["branch"] != "uniform")
     include_direct = all("direct_momentum" in r for r in data.values() if r["branch"] != "uniform")
     summary = {}
     for mode in MODES:
@@ -643,7 +780,7 @@ def audit(args, out):
         control.mkdir()
         mesh = (fields/"coupled"/"cylinder.ucd").resolve()
         run([str(args.control_exe.resolve()), f"control.surface={mesh}"], control, "comoving")
-    uniform = budget_rows(control/"control.csv", CONTROL_COLUMNS)
+    uniform = budget_rows(control/"control.csv", CONTROL_COLUMNS, args.require_reaction or bool(args.control_exe))
     require(len(uniform) in ((10,) if args.control_exe else (6, 10)), "incomplete co-motion control")
     if len(uniform) == 6:
         print("Replaying integer displacements only. Half-cell capacity controls were not recorded.", flush=True)
@@ -657,9 +794,16 @@ def audit(args, out):
                         "invalid co-motion sequence")
                 states = [load(control/f"{mode}{i}.chk", row, coupled) for i, row in enumerate(data)]
             else:
-                states = threshold_states(fields/mode/branch, mode, branch, steps)
+                states = threshold_states(fields/mode/branch, mode, branch, steps,
+                                          args.require_reaction or bool(args.exe))
+            expected_wall = False if branch == "uniform" else (
+                args.wall_extrapolation if args.exe or args.wall_extrapolation else None)
+            if expected_wall is not None:
+                require(all(state["wall_extrapolation"] == expected_wall for state in states),
+                        f"wrong wall extrapolation marker at {mode}/{branch}")
             for old, new in zip(states, states[1:]):
-                report = step(old, new, coupled)
+                tamper = coupled and branch == "high" and new["row"]["step"] == steps//4
+                report = step(old, new, coupled, tamper=tamper)
                 if args.require_direct or (args.control_exe if branch == "uniform" else args.exe):
                     require("direct_momentum" in report, f"missing direct budget at {mode}/{branch}/{report['step']}")
                 if branch == "uniform":
@@ -672,7 +816,24 @@ def audit(args, out):
                       "Jx_capacity", report["mask"]["capacity"][0], "dK-W", report["energy_remainder"],
                       "checks", report["bookkeeping_m"], report["bookkeeping_k"], flush=True)
     summary = compare(records, steps)
-    for label, result in (("budget", records), ("rates", dict(steps=steps, modes=summary))):
+    reaction_records = [record for record in records if "reaction" in record]
+    worst = {}
+    if reaction_records:
+        for term in reaction_records[0]["reaction"]["max_abs_impulse_error"]:
+            record = max(reaction_records, key=lambda r: r["reaction"]["max_abs_impulse_error"][term])
+            worst[term] = dict(error=record["reaction"]["max_abs_impulse_error"][term],
+                               mode=record["mode"], branch=record["branch"], step=record["step"])
+    pairs = {}
+    for mode, entries in summary.items():
+        pair = [entry["high_minus_low"] for entry in entries[1:]]
+        keys = ("surface_force_y", "reaction_force_y", "body_work", "reaction_power")
+        dt = PERIOD/steps
+        pairs[mode] = {key: dict(peak=max(abs(r[key]) for r in pair),
+                                signed_integral=dt*sum(r[key] for r in pair),
+                                absolute_integral=dt*sum(abs(r[key]) for r in pair))
+                       for key in keys if all(key in r for r in pair)}
+    rates = dict(steps=steps, modes=summary, reversal_pair=pairs, reaction_worst=worst)
+    for label, result in (("budget", records), ("rates", rates)):
         (out/f"{label}.json").write_text(json.dumps(result, indent=2, allow_nan=False,
                                                     default=lambda x: x.tolist())+"\n")
     flat = [flatten(r) for r in records]
@@ -698,6 +859,9 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, choices=(64, 128))
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--require-direct", action="store_true", help="require recorded momenta in all input CSVs")
+    parser.add_argument("--require-reaction", action="store_true", help="require reaction records in all inputs")
+    parser.add_argument("--wall-extrapolation", action="store_true",
+                        help="enable extrapolation for threshold runs or require it in archived threshold fields")
     args = parser.parse_args()
     if args.ranks < 1 or (args.fields and args.ranks != 1):
         parser.error("use positive --ranks only with --exe")

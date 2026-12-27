@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -43,13 +44,20 @@ void setup_checks(amrex::Geometry const& grid, amrex::BoxArray const& cells,
     options.inlet_velocity = -1;
     invalid(options);
     options.inlet_velocity = 0;
-    for (auto flag : {&AdvanceOptions::legacy_regular,&AdvanceOptions::mirror_remap,
+    for (auto flag : {&AdvanceOptions::legacy_regular,
                       &AdvanceOptions::persistent_increment,&AdvanceOptions::stationary_increment,
                       &AdvanceOptions::wallfunction,&AdvanceOptions::surface_statistics}) {
         auto changed = options;
         changed.*flag = true;
         invalid(changed);
     }
+    auto mirror = options;
+    mirror.mirror_remap = true;
+    Advance zero_mirror(grid,cells,mapping,mesh,mirror);
+    zero_mirror.initialize(.005);
+    auto const stationary = zero_mirror.advance(.005,{},{});
+    require(stationary.projection.inlet_flux == 0 && zero_mirror.velocity().norm0(2) == 0,
+            "zero-inlet mirror advance generated axial flow");
     options.inlet_velocity = .5;
     Advance positive(grid,cells,mapping,mesh,options);
     auto const report = positive.initialize(.005);
@@ -127,11 +135,13 @@ AdvanceReport seed(amrex::Geometry const& grid, amrex::BoxArray const& cells,
 // Difference only fluid velocities. At a solid neighbor use the opposite
 // one-sided difference. Physical ghosts use the actual driver conditions.
 void diagnostics(Advance const& flow, MultiFab const& initial, MultiFab const& mask,
-                 MultiFab& audit, int n, double h)
+                 MultiFab& audit, int n, double h, MultiFab const* previous = nullptr)
 {
     for (amrex::MFIter mfi(audit); mfi.isValid(); ++mfi) {
         auto const u = flow.velocity().const_array(mfi);
         auto const old = initial.const_array(mfi);
+        auto const prev = previous ? previous->const_array(mfi) : old;
+        bool const reaction = previous != nullptr;
         auto const t = flow.tags().const_array(mfi);
         auto const t0 = mask.const_array(mfi);
         auto const a = audit.array(mfi);
@@ -159,6 +169,10 @@ void diagnostics(Advance const& flow, MultiFab const& initial, MultiFab const& m
             if (j==0) error += std::abs(w-u(i,-1,k,2));
             if (j==n-1) error += std::abs(w-u(i,n,k,2));
             a(point,4) = error;
+            if (reaction) {
+                a(point,5) = fluid ? w-prev(point,2) : 0;
+                a(point,6) = i==0 && fluid ? prev(point,2) : 0;
+            }
         });
     }
     require(audit.norm0(0)==0 && audit.norm0(4)<1.e-13,"moving mask or wrong physical halos");
@@ -171,8 +185,19 @@ void run()
     amrex::ParmParse pp("axial");
     pp.get("n",n);
     pp.get("speed",speed);
+    int reaction = 0;
+    pp.query("reaction",reaction);
+    require(reaction == 0 || reaction == 1,"axial.reaction requires 0 or 1");
     require((n==32 || n==64 || n==128) && (speed==0 || std::abs(speed)==.2),"unsupported axial case");
-    int const steps = 2*(n/32)*(n/32);
+    int uniform_dt = 0;
+    pp.query("uniform_dt",uniform_dt);
+    require(uniform_dt == 0 || uniform_dt == 1,"axial.uniform_dt requires 0 or 1");
+    require(!uniform_dt || reaction,"axial.uniform_dt=1 requires axial.reaction=1");
+    int wall_extrapolation = 0;
+    pp.query("wall_extrapolation",wall_extrapolation);
+    require(wall_extrapolation == 0 || wall_extrapolation == 1,"axial.wall_extrapolation requires 0 or 1");
+    require(!wall_extrapolation || reaction,"axial.wall_extrapolation=1 requires axial.reaction=1");
+    int const steps = uniform_dt ? 32 : 2*(n/32)*(n/32);
     double const h = 4./n, dt = 1./(32*steps);
     amrex::Box const domain({0,0,0},{n-1,n-1,n/8-1});
     amrex::RealBox const bounds({0.,-2.,0.},{4.,2.,.5});
@@ -185,10 +210,15 @@ void run()
     AdvanceOptions options;
     options.inlet_velocity = 0;
     options.viscosity = .1;
+    options.mirror_remap = reaction != 0;
+    options.interface_reaction = reaction != 0;
+    options.wall_extrapolation = wall_extrapolation != 0;
     Advance flow(grid,cells,mapping,mesh,options);
     auto state = seed(grid,cells,mapping,mesh,options,flow,dt,speed);
-    if (n==32 && speed==0) setup_checks(grid,cells,mapping,mesh,options);
-    MultiFab initial(cells,mapping,3,0), mask(cells,mapping,1,0), audit(cells,mapping,5,0);
+    if (!reaction && n==32 && speed==0) setup_checks(grid,cells,mapping,mesh,options);
+    MultiFab initial(cells,mapping,3,0), mask(cells,mapping,1,0), audit(cells,mapping,reaction ? 7 : 5,0);
+    MultiFab previous;
+    if (reaction) previous.define(cells,mapping,3,0);
     MultiFab::Copy(initial,flow.velocity(),0,0,3,0);
     MultiFab::Copy(mask,flow.tags(),0,0,1,0);
     std::ofstream out;
@@ -197,20 +227,34 @@ void run()
         out.open("history.csv");
         out << std::setprecision(17) << "n,t,z,speed,regular,forced,solid,fallback,div,wall_flux,inlet,outlet,"
             << "transverse,pmax,error_l2,error_max,kinetic,dissipation";
-        for (auto const method : {"linear","quadratic","faces"}) {
-            for (auto const column : {"area","fz","fp","fxy","mx","my","mz"})
-                out << ',' << method << '_' << column;
+        if (reaction) {
+            out << ",newly_covered,newly_revealed,momentum_delta_z,external_impulse_z,reaction_recorded";
+            for (auto const name : {"force","transport","pressure","constraint","geometry","boundary"})
+                for (char axis : std::string("xyz")) out << ",reaction_" << name << '_' << axis;
+        } else {
+            for (auto const method : {"linear","quadratic","faces"}) {
+                for (auto const column : {"area","fz","fp","fxy","mx","my","mz"})
+                    out << ',' << method << '_' << column;
+            }
         }
         out << '\n';
     }
     Vec const wall{0,0,speed};
     std::vector<Vec> const centers{{2,0,.25}};
     for (int step=0; step<=steps; ++step) {
+        if (reaction) MultiFab::Copy(previous,flow.velocity(),0,0,3,0);
         if (step) {
             state = flow.advance(dt,Vec{0,0,speed*dt*step},wall);
             require(!state.newly_revealed && !state.newly_covered,"tag crossing in z translation");
         }
-        diagnostics(flow,initial,mask,audit,n,h);
+        diagnostics(flow,initial,mask,audit,n,h,reaction ? &previous : nullptr);
+        double momentum_delta = 0, external_impulse = 0;
+        if (reaction && step) {
+            momentum_delta = audit.sum(5)*h*h*h;
+            // The x-low velocity ghost is the negative of its first interior
+            // value. All other physical faces have zero axial viscous flux.
+            external_impulse = -2*options.viscosity*dt*h*audit.sum(6);
+        }
         double const transverse = std::max(flow.velocity().norm0(0),flow.velocity().norm0(1));
         double const pmax = flow.pressure().norm0(0);
         double const e2 = audit.norm2(1)*std::sqrt(h*h*h);
@@ -224,15 +268,25 @@ void run()
                 << ',' << b.divergence << ',' << b.wall_flux_error << ',' << b.inlet_flux << ',' << b.outlet_flux
                 << ',' << transverse << ',' << pmax << ',' << e2 << ',' << emax << ',' << energy << ',' << dissipated;
         }
-        for (int m=0; m<3; ++m) {
-            auto const loads = flow.body_loads(centers,m==1 ? ShearScheme::Quadratic : ShearScheme::LinearFit,
-                m==2 ? LoadScheme::LegacyFaces : LoadScheme::Triangles).front();
-            double const fp = std::hypot(loads.pressure_force[0],loads.pressure_force[1],loads.pressure_force[2]);
-            require(std::abs(loads.pressure_force[2]) < 1.e-14,"unexpected axial pressure force");
+        if (reaction) {
             if (io) {
-                out << ',' << loads.area << ',' << loads.viscous_force[2] << ',' << fp
-                    << ',' << std::hypot(loads.viscous_force[0],loads.viscous_force[1]);
-                for (double value : loads.viscous_moment) out << ',' << value;
+                auto const& r = state.reaction;
+                out << ',' << state.newly_covered << ',' << state.newly_revealed
+                    << ',' << momentum_delta << ',' << external_impulse << ',' << r.recorded;
+                for (auto const* values : {&r.force,&r.transport,&r.pressure,&r.constraint,&r.geometry,&r.boundary})
+                    for (double component : *values) out << ',' << component;
+            }
+        } else {
+            for (int m=0; m<3; ++m) {
+                auto const loads = flow.body_loads(centers,m==1 ? ShearScheme::Quadratic : ShearScheme::LinearFit,
+                    m==2 ? LoadScheme::LegacyFaces : LoadScheme::Triangles).front();
+                double const fp = std::hypot(loads.pressure_force[0],loads.pressure_force[1],loads.pressure_force[2]);
+                require(std::abs(loads.pressure_force[2]) < 1.e-14,"unexpected axial pressure force");
+                if (io) {
+                    out << ',' << loads.area << ',' << loads.viscous_force[2] << ',' << fp
+                        << ',' << std::hypot(loads.viscous_force[0],loads.viscous_force[1]);
+                    for (double value : loads.viscous_moment) out << ',' << value;
+                }
             }
         }
         if (io) out << '\n' << std::flush;

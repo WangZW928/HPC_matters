@@ -51,7 +51,7 @@ def verify_defect(row, defect, strong):
         close(defect, 0, 2e-12, "weak load history")
 
 
-def translation(rows, q0, strong, viscous_startup=False):
+def translation(rows, q0, strong, viscous_startup=False, *, reaction=False):
     close(rows[0]["position_y"], q0, 1e-15, "initial displacement")
     close(rows[0]["velocity_y"], V0, 1e-15, "initial velocity")
     q_old, v_old = q0 - DT*V0, V0
@@ -79,9 +79,14 @@ def translation(rows, q0, strong, viscous_startup=False):
         # time step the 23 pseudo-time sweeps agree to rounding accuracy.
         prev = rows[n-1]
         load = row if strong else prev
-        force = load["viscous_force_y"]
-        if strong or n != 1 or not viscous_startup:
-            force += load["pressure_force_y"]
+        # Step zero carries a projected traction, not a completed-step impulse.
+        if reaction and load["step"] > 0:
+            check(load["reaction_recorded"] == 1, "missing FSI reaction")
+            force = load["reaction_force_y"]
+        else:
+            force = load["viscous_force_y"]
+            if strong or n != 1 or not viscous_startup:
+                force += load["pressure_force_y"]
         a = 1.5 / DT
         bq = (4*prev["position_y"] - q_old) / (2*DT)
         bv = (4*prev["velocity_y"] - v_old) / (2*DT) + MU*force

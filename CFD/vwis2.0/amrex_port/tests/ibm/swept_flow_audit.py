@@ -228,7 +228,7 @@ def run_branch(command, folder, steps, polygons, amplitude, regions, high, extra
         if history:
             args.append(f"ibm.restart={n-1}.chk")
         run(command+options+list(extra)+args, folder, str(n))
-        history += rows(folder/f"{n}.csv")
+        history += rows(folder/f"{n}.csv", require_reaction="ibm.interface_reaction=1" in extra)
         require([r["step"] for r in history] == list(range(n+1)), "incomplete accepted trajectory")
         states.append(read_state(folder, n, history[-1]))
     changes = verify_motion(history, steps, amplitude)

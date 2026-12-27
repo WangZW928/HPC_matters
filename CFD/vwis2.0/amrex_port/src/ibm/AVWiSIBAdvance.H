@@ -86,6 +86,8 @@ struct AdvanceOptions {
     bool open_sweep = false;
     // Record solver-stage fluid momenta on positive-time mirror_remap steps.
     bool momentum_budget = false;
+    bool interface_reaction = false; // Record the discrete reaction on positive-time mirror_remap steps.
+    bool wall_extrapolation = false; // Experimental solid-neighbor trace for explicit diffusion.
 };
 
 struct MomentumBudget {
@@ -99,6 +101,16 @@ struct MomentumBudget {
     Vec contracted{}; // Old wall-relative face flux contracted.
     Vec implicit{};   // Mirror trace weighted, before pressure projection.
     Vec projected{};  // Projected faces, reconstructed to cell centers.
+};
+
+struct InterfaceReaction {
+    bool recorded = false;
+    Vec force{};       // Fluid force on the body, at unit density.
+    Vec transport{};   // Explicit advection and diffusion at the immersed wall.
+    Vec pressure{};    // Stair-step wall pressure and mobility correction.
+    Vec constraint{};  // Face carry, contraction and mirror constraints.
+    Vec geometry{};    // Mask-change impulse relative to wall velocity.
+    Vec boundary{};    // Outer boundary reconstruction impulse.
 };
 
 struct AdvanceReport {
@@ -124,6 +136,7 @@ struct AdvanceReport {
     int momentum_iterations = 0;
     double momentum_residual = 0;
     MomentumBudget momentum_budget{};
+    InterfaceReaction reaction{};
 };
 
 // Single-level Cartesian incompressible flow with independent,
@@ -177,6 +190,7 @@ public:
     AdvanceReport advance_bodies(double dt, std::vector<BodyMotion> const& motions);
     AdvanceReport trial_bodies(double dt, std::vector<BodyMotion> const& motions);
     bool has_trial() const noexcept;
+    bool interface_reaction_enabled() const noexcept;
     amrex::MultiFab const& trial_tags() const;
     amrex::MultiFab const& trial_velocity() const;
     amrex::MultiFab const& trial_pressure() const;

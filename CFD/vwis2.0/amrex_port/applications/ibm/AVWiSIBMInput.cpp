@@ -127,6 +127,14 @@ static void read_motion(Config& config, amrex::ParmParse const& inputs,
     if (legacy < 0 || legacy > 1 || (legacy && !fsi)) {
         throw std::invalid_argument("ibm.legacy_force_scaling requires 0 or 1 and can only enable scaling for translation");
     }
+    std::string fsi_force = "surface";
+    read_scalar(global,"fsi_force",fsi_force,false);
+    if (fsi_force != "surface" && fsi_force != "reaction") {
+        throw std::invalid_argument("ibm.fsi_force requires surface or reaction");
+    }
+    if (global.contains("fsi_force") && (!fsi || global.contains("bodies"))) {
+        throw std::invalid_argument("ibm.fsi_force requires a single translating body with ibm.fsi=1");
+    }
     if (fsi || rfsi) {
         if (config.rotor.enabled || has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
             throw std::invalid_argument("FSI requires a moving wall without prescribed motion");
@@ -134,6 +142,13 @@ static void read_motion(Config& config, amrex::ParmParse const& inputs,
         auto& model = config.coupling.emplace();
         model.center = config.moment_center;
         model.legacy_force_scaling = legacy != 0;
+        model.reaction_force = fsi_force == "reaction";
+        if (model.reaction_force) {
+            if (global.contains("interface_reaction") && !config.advance.interface_reaction) {
+                throw std::invalid_argument("ibm.fsi_force=reaction conflicts with ibm.interface_reaction=0");
+            }
+            config.advance.interface_reaction = true;
+        }
         auto& structure = model.structure;
         read_scalar(inputs,"mu_s",structure.mu_s);
         read_scalar(inputs,"damp",structure.damp);
@@ -305,6 +320,8 @@ static Config read_common(amrex::ParmParse const& global)
     advance.mirror_remap = read_switch(global,"mirror_remap");
     advance.open_sweep = read_switch(global,"open_sweep");
     advance.momentum_budget = read_switch(global,"momentum_budget");
+    advance.interface_reaction = read_switch(global,"interface_reaction");
+    advance.wall_extrapolation = read_switch(global,"wall_extrapolation");
     if (advance.open_sweep && !advance.mirror_remap) {
         throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
     }
@@ -365,6 +382,16 @@ static void check_body_modes(Config const& config, bool multiple)
     }
     if (advance.regular_refresh && fsi) {
         throw std::invalid_argument("ibm.regular_refresh requires a stationary body");
+    }
+    if ((advance.interface_reaction || advance.wall_extrapolation) &&
+        (!advance.mirror_remap || multiple || config.thin || config.rotor.enabled || rfsi)) {
+        std::string const option = advance.wall_extrapolation ? "wall_extrapolation" : "interface_reaction";
+        throw std::invalid_argument("ibm."+option+" requires mirror_remap and one closed nonrotating body");
+    }
+    if (config.coupling && config.coupling->reaction_force &&
+        (config.viscous_start || config.coupling->legacy_force_scaling ||
+         config.load_scheme != LoadScheme::Triangles)) {
+        throw std::invalid_argument("ibm.fsi_force=reaction requires projected startup and unscaled triangle loads");
     }
     if (advance.open_sweep && (config.y_stretch != 0 || config.rotor.enabled || rfsi || multiple)) {
         throw std::invalid_argument("ibm.open_sweep requires a single translating body on a uniform grid");

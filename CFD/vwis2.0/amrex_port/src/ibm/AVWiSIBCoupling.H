@@ -23,6 +23,7 @@ struct CouplingOptions {
     bool aitken = false;
     bool legacy_force_scaling = false;
     StructureSolve structure_solve = StructureSolve::Checked23;
+    bool reaction_force = false;
 
     void validate() const
     {
@@ -125,6 +126,33 @@ private:
     Advance& flow_;
 };
 
+inline void check_reaction_coupling(Advance const& flow, CouplingOptions const& options,
+                                    std::size_t count,
+                                    bool rotating, LoadScheme method)
+{
+    if (options.reaction_force && !flow.interface_reaction_enabled()) {
+        throw std::invalid_argument("Reaction FSI requires interface reaction recording");
+    }
+    if (options.reaction_force &&
+        (count != 1 || rotating || options.structure.rotation_axis != -1 ||
+         options.structure.dgf == std::array<int,3>{} || options.legacy_force_scaling ||
+         method != LoadScheme::Triangles)) {
+        throw std::invalid_argument("Reaction FSI requires one translating body with triangle loads");
+    }
+}
+
+// Only the accepted structural load uses the reaction. Surface loads in
+// the coupling report still describe pressure and viscous traction.
+inline void select_reaction_load(CouplingOptions const& options, AdvanceReport const& report,
+                                 BodyLoad& actual)
+{
+    if (!options.reaction_force) return;
+    if (!report.reaction.recorded || !finite_structure_vector(report.reaction.force)) {
+        throw std::runtime_error("Reaction FSI requires a finite recorded interface reaction");
+    }
+    actual.force = report.reaction.force;
+}
+
 inline bool weak_coupling(CouplingOptions const& options)
 {
     return options.iterations == 1;
@@ -215,6 +243,11 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
 {
     options.validate();
     detail::CouplingTrialGuard transaction(flow);
+    if (options.reaction_force) {
+        auto const& bodies = flow.body_motions();
+        detail::check_reaction_coupling(flow,options,bodies.size(),
+            !bodies.empty() && bodies.front().rotor.enabled,LoadScheme::Triangles);
+    }
     auto guess = detail::coupled_structure_trial(options,history,dt,load);
     auto aitken = detail::coupling_aitken(options);
     CouplingReport result;
@@ -225,6 +258,7 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
             structure_center(options,guess),flow.trial_tags(),flow.trial_velocity(),
             flow.trial_pressure(),viscosity,shear,rotor,surface.planar_sheet());
         auto actual = BodyLoad::total(result.loads);
+        detail::select_reaction_load(options,result.flow,actual);
         if (options.legacy_force_scaling) {
             actual.projected_area = legacy_projected_area(grid,flow.trial_tags());
         }

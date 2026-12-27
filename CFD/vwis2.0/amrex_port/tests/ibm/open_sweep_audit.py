@@ -54,15 +54,21 @@ def invalid_options(path, command):
         run(base+flags+[f"ibm.output={name}.csv"], path, name, message)
 
 
-def measure(report, path):
+def measure(report, path, require_reaction=False):
     values = {}
     for record, high in zip(report["difference"], report["high"]):
         n = record["step"]
-        a, b = [rows(path/name/f"{n}.csv")[-1] for name in ("low", "high")]
+        a, b = [rows(path/name/f"{n}.csv", require_reaction=require_reaction)[-1] for name in ("low", "high")]
         data = dict(new=max(s["new_relative_rate"] for s in high["links"][:2]),
                     old=max(s["old_relative_rate"] for s in high["links"][:2]))
         for name in ("pressure_force_y", "viscous_force_y", "Cl", "Cd"):
             data[name] = b[name]-a[name]
+        if require_reaction:
+            for axis in "xyz":
+                key = f"reaction_force_{axis}"
+                data[key] = b[key]-a[key]
+            data["reaction_power"] = sum(b[f"reaction_force_{d}"]*b[f"velocity_{d}"] -
+                                         a[f"reaction_force_{d}"]*a[f"velocity_{d}"] for d in "xyz")
         for name in ("flow_term", "opening_term", "relative", "linear"):
             data[name] = record["residuals"][name]["patch"]["max_rate"]
         data["high_relative"] = high["residuals"]["relative"]["patch"]["max_rate"]
@@ -72,7 +78,10 @@ def measure(report, path):
     # signed impulse. Keep all three comparisons over the same two steps.
     dt = PERIOD/report["steps"]
     values["pair"] = {}
-    for key in ("pressure_force_y", "viscous_force_y", "Cl", "Cd"):
+    keys = ("pressure_force_y", "viscous_force_y", "Cl", "Cd")
+    if require_reaction:
+        keys += ("reaction_force_x", "reaction_force_y", "reaction_force_z", "reaction_power")
+    for key in keys:
         a, b = values["turn"][key], values["return"][key]
         values["pair"][key] = dict(peak=max(abs(a), abs(b)), signed=dt*(a+b),
                                    absolute=dt*(abs(a)+abs(b)))
@@ -122,8 +131,11 @@ def compare(args, work):
         path = work/mode
         path.mkdir()
         print("mode", mode, flush=True)
+        reaction = getattr(args, "require_reaction", False) and mode != "default"
+        if reaction:
+            flags += ("ibm.interface_reaction=1",)
         report = audit(args, path, flags)
-        values = measure(report, path)
+        values = measure(report, path, require_reaction=reaction)
         summary["modes"][mode] = values
         print(mode, values, flush=True)
         if mode == "default":
@@ -155,6 +167,8 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, choices=(64, 128), default=64)
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--quick", action="store_true", help="omit the mirror-only control")
+    parser.add_argument("--require-reaction", action="store_true",
+                        help="record and compare reaction in the mirror and coupled cases")
     parser.add_argument("--previous", type=Path, help="previous executable for old-format restart")
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument("--work", type=Path)

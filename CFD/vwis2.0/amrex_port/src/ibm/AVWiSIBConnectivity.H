@@ -8,6 +8,7 @@
 #include <AMReX_BoxIterator.H>
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_GpuMemory.H>
+#include <AMReX_ParallelContext.H>
 #include <AMReX_ParallelDescriptor.H>
 
 #include <algorithm>
@@ -80,6 +81,10 @@ void require_outlet(amrex::Geometry const& grid, amrex::MultiFab const& cells,
         }
     }
 
+#ifdef AMREX_USE_GPU
+    bool const device_exchange = amrex::ParallelContext::NProcsSub() > 1 &&
+                                 !amrex::The_Comms_Arena()->isHostAccessible();
+#endif
     while (true) {
         for (amrex::MFIter mfi(markers); mfi.isValid(); ++mfi) {
             auto const flag = markers.array(mfi);
@@ -87,7 +92,19 @@ void require_outlet(amrex::Geometry const& grid, amrex::MultiFab const& cells,
                 flag(edge.cell) = reached[edge.component];
             }
         }
-        markers.FillBoundary(grid.periodicity(),true);
+#ifdef AMREX_USE_GPU
+        if (device_exchange) {
+            // GPU-aware MPI can pack and unpack through device-only
+            // buffers. Pinned markers remain accessible to both kernels
+            // and the host traversal after the exchange completes.
+            amrex::Gpu::LaunchSafeGuard exchange(true);
+            markers.FillBoundary(grid.periodicity(),true);
+            amrex::Gpu::streamSynchronize();
+        } else
+#endif
+        {
+            markers.FillBoundary(grid.periodicity(),true);
+        }
         int progress[2]{};
         for (amrex::MFIter mfi(markers); mfi.isValid(); ++mfi) {
             auto const flag = markers.const_array(mfi);

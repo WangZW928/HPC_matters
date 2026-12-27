@@ -190,6 +190,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     if (options.wallfunction) out << " wall_function_s " << options.roughness_size;
     if (options.surface_statistics) out << " surface-statistics-v1";
     if (options.mirror_remap) out << " mirror-remap-v1";
+    if (options.wall_extrapolation) out << " wall-extrapolation-v1";
     if (options.open_sweep) out << " open-sweep-v1";
     if (options.legacy_cn) {
         out << " legacy-cn-v1 " << options.momentum_tolerance << ' ' << options.momentum_max_iterations;

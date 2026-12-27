@@ -56,18 +56,31 @@ def run(command, directory, label, expected_error=None):
               f"{label} did not report the expected failure\n{proc.stdout}")
 
 
-def rows(path):
+REACTION_FIELDS = ("force", "transport", "pressure", "constraint", "geometry", "boundary")
+REACTION_FLAG = "reaction_recorded"
+REACTION_COLUMNS = {REACTION_FLAG} | {f"reaction_{name}_{d}" for name in REACTION_FIELDS for d in "xyz"}
+
+
+def rows(path, require_reaction=False):
     with path.open(newline="", encoding="ascii") as source:
         reader = csv.DictReader(source)
         fields = reader.fieldnames or ()
-        check(len(fields) == len(COLUMNS) and set(fields) == COLUMNS, f"{path}: unexpected CSV columns")
+        accepted = (COLUMNS | REACTION_COLUMNS,) if require_reaction else (COLUMNS, COLUMNS | REACTION_COLUMNS)
+        check(len(fields) == len(set(fields)) and set(fields) in accepted, f"{path}: unexpected CSV columns")
         result = []
         for values in reader:
-            check(set(values) == COLUMNS and all(value is not None for value in values.values()),
+            check(set(values) == set(fields) and all(value is not None for value in values.values()),
                   f"{path}: malformed CSV row")
-            row = {key: (int(value) if key in INTEGER_COLUMNS else float(value))
+            row = {key: (int(value) if key in INTEGER_COLUMNS or key == REACTION_FLAG else float(value))
                    for key, value in values.items()}
             check(all(math.isfinite(value) for value in row.values()), f"{path}: nonfinite CSV value")
+            if REACTION_FLAG in row:
+                recorded = row[REACTION_FLAG]
+                expected = int(row["step"] > 0)
+                check(recorded == expected,
+                      f"{path}: invalid reaction flag at step {row['step']}")
+                check(recorded or all(row[key] == 0 for key in REACTION_COLUMNS),
+                      f"{path}: unrecorded reaction contains nonzero data")
             result.append(row)
     return result
 

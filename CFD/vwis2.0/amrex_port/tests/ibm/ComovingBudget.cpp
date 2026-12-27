@@ -38,12 +38,17 @@ int main(int argc, char** argv)
         for (auto stage : {"start","predicted","carried","contracted","implicit","projected"}) {
             for (char axis : {'x','y','z'}) out << ",momentum_" << stage << '_' << axis;
         }
+        out << ",reaction_recorded";
+        for (auto name : {"force","transport","pressure","constraint","geometry","boundary"}) {
+            for (char axis : {'x','y','z'}) out << ",reaction_" << name << '_' << axis;
+        }
         out << '\n';
         for (int mode : {0,1}) {
             AdvanceOptions options;
             options.mirror_remap = true;
             options.open_sweep = mode == 1;
             options.momentum_budget = true;
+            options.interface_reaction = true;
             Advance flow(grid,boxes,mapping,cylinder,options);
             Vec const speed{1.,0.,0.};
             // Two integer translations keep the net binary capacity
@@ -67,6 +72,12 @@ int main(int argc, char** argv)
                 for (auto const* stage : {&budget.start,&budget.predicted,&budget.carried,
                                           &budget.contracted,&budget.implicit,&budget.projected}) {
                     for (auto x : *stage) out << ',' << x;
+                }
+                auto const& reaction = result.reaction;
+                out << ',' << reaction.recorded;
+                for (auto const* term : {&reaction.force,&reaction.transport,&reaction.pressure,
+                                         &reaction.constraint,&reaction.geometry,&reaction.boundary}) {
+                    for (auto x : *term) out << ',' << x;
                 }
                 out << '\n';
             }

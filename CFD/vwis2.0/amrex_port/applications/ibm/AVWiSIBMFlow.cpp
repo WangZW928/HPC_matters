@@ -156,6 +156,7 @@ void run()
             controls = *c.coupling;
             controls.structure = {};
             controls.legacy_force_scaling = false;
+            controls.reaction_force = false;
             break;
         }
     }

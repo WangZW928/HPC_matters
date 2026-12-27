@@ -1,6 +1,7 @@
 #ifndef AVWIS_IB_WALL_H_
 #define AVWIS_IB_WALL_H_
 
+#include "AVWiSIBInterpolation.H"
 #include "AVWiSIBProjection.H"
 
 #include <AMReX_GpuContainers.H>
@@ -11,6 +12,29 @@
 class MetricData;
 
 namespace avwis::ibm::detail {
+
+inline constexpr amrex::Real coincident_wall_crossing = 3;
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real extrapolated_wall_neighbor(amrex::Array4<amrex::Real const> const& tags,
+                                       amrex::Array4<amrex::Real const> const& start,
+                                       amrex::Array4<amrex::Real const> const& crossing,
+                                       amrex::IntVect const& cell, int d, int side, int n,
+                                       amrex::Real wall, amrex::Real fallback,
+                                       amrex::IntVect const& lo, amrex::IntVect const& hi) noexcept
+{
+    const amrex::Real signed_crossing = crossing(cell,1+d);
+    const bool coincident = signed_crossing == coincident_wall_crossing;
+    const amrex::Real oriented_crossing = signed_crossing*side;
+    if (!coincident && !(oriented_crossing >= 1 && oriented_crossing <= 2)) return fallback;
+    auto far = cell;
+    far[d] -= side;
+    if ((d != 2 && (far[d] < lo[d] || far[d] > hi[d])) || tags(far) == solid_cell) {
+        return fallback;
+    }
+    const amrex::Real r = coincident ? 0 : oriented_crossing-1;
+    return wall + (r-1)/(1+r)*(start(far,n)-wall);
+}
 
 // Evaluate the same rigid field on the surface, cell centers and face centers.
 // A normal component is constant along its own axis of evaluation.

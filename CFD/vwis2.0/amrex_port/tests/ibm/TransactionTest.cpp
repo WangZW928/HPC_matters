@@ -318,6 +318,66 @@ void run(std::string const& dir)
           result.residual <= coupling.tolerance,"incorrect retry convergence");
     compare(control,retry,1.e-8);
     same();
+
+    AdvanceOptions reaction_options;
+    reaction_options.mirror_remap = true;
+    reaction_options.interface_reaction = true;
+    Advance reacting(grid,cells,mapping,blade,reaction_options);
+    Advance reference(grid,cells,mapping,blade,reaction_options);
+    check(!reacting.initialize(dt).reaction.recorded,"startup recorded a step reaction");
+    reference.initialize(dt);
+    CouplingOptions feedback;
+    feedback.center = coupling.center;
+    feedback.structure = coupling.structure;
+    feedback.reaction_force = true;
+    StructureHistory reaction_history;
+    // A conspicuously different seed separates the first predictor from the
+    // force measured in the fluid trial.
+    BodyLoad reaction_load{{12,0,0},{1,2,3}};
+    auto const seed = reaction_load;
+    auto const predictor = solve_structure_trial(feedback.structure,reaction_history,dt,
+        seed.force,seed.moment,feedback.structure_solve);
+    auto const trial = reference.trial(dt,predictor.displacement,predictor.velocity);
+    check(trial.reaction.recorded && std::abs(trial.reaction.force[0]-seed.force[0]) > 1.e-6,
+          "trial did not produce a distinct reaction");
+    reference.reject_trial();
+
+    auto feedback_step = [&] {
+        return couple(reacting,grid,blade,reaction_options.viscosity,ShearScheme::LinearFit,
+                      feedback,dt,reaction_history,reaction_load);
+    };
+    feedback.iterations = 2;
+    feedback.tolerance = 1.e-14;
+    feedback.relaxation = 0.01;
+    bool reaction_exhausted = false;
+    try {
+        feedback_step();
+    } catch (std::runtime_error const& error) {
+        reaction_exhausted = std::string(error.what()).find("FSI coupling did not converge") != std::string::npos;
+    }
+    check(reaction_exhausted,"reaction FSI did not reject an unconverged corrector");
+    check(!reacting.has_trial() && reaction_history.accepted.displacement == Vec{} &&
+          reaction_history.previous.displacement == Vec{} &&
+          reaction_history.accepted.velocity == Vec{} &&
+          reaction_history.previous.velocity == Vec{} &&
+          reaction_history.previous_moment == Vec{} &&
+          reaction_load.force == seed.force && reaction_load.moment == seed.moment,
+          "reaction FSI rejection changed the accepted state");
+    compare(reference,reacting);
+
+    feedback.iterations = 1;
+    reacting.trial(dt,predictor.displacement,predictor.velocity);
+    rejected<std::logic_error>(feedback_step,"reaction FSI accepted a caller-owned trial");
+    check(reacting.has_trial(),"reaction FSI discarded a caller-owned trial");
+    reacting.reject_trial();
+    auto const accepted = feedback_step();
+    check(accepted.flow.reaction.recorded && reaction_load.force == accepted.flow.reaction.force &&
+          std::abs(reaction_load.force[0]-trial.reaction.force[0]) < 1.e-8,"reaction FSI lost the recorded force");
+    check(structure_residual(reaction_history.accepted,predictor) < 1.e-12,
+          "weak reaction FSI did not use its accepted load");
+    reference.trial(dt,predictor.displacement,predictor.velocity);
+    reference.accept_trial();
+    compare(reference,reacting,1.e-8);
 }
 
 } // namespace

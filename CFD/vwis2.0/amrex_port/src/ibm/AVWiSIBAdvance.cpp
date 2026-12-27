@@ -7,6 +7,7 @@
 #include "AVWiSIBMappedLoads.H"
 #include "AVWiSIBMomentumBudget.H"
 #include "AVWiSIBOpenSweep.H"
+#include "AVWiSIBReaction.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBRegularProjection.H"
@@ -321,7 +322,8 @@ struct detail::AdvanceImpl {
                           std::vector<Placement const*> const& active,
                           amrex::Array4<int> const& cuts) const;
     Interpolation image(IntVect const& cell, Placement const& body,
-                        amrex::Array4<int const> const& donors, int* triangle = nullptr) const;
+                        amrex::Array4<int const> const& donors, int* triangle = nullptr,
+                        Vector* wall_crossing = nullptr) const;
     std::unique_ptr<GeometryPlan> make_mapped_geometry() const;
     std::unique_ptr<GeometryPlan> make_geometry(Motions const& motions,
                                                std::vector<double> const& radii,
@@ -388,9 +390,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || mapping.size() != cells.size()) {
         throw std::invalid_argument("IBM advance requires a complete Cartesian level with periodic z");
     }
-    // The standard Cartesian projection can impose homogeneous velocity
-    // at x-low. Increment relaxation and the compatibility paths assume inflow.
-    bool const requires_inflow = options.legacy_regular || options.mirror_remap ||
+    // Cartesian mirror remap also supports homogeneous velocity at x-low.
+    // Increment relaxation and the compatibility paths assume positive inflow.
+    bool const requires_inflow = options.legacy_regular ||
         options.stationary_increment || options.persistent_increment || options.wallfunction ||
         options.surface_statistics;
     if (!std::isfinite(options.inlet_velocity) || options.inlet_velocity < 0
@@ -460,6 +462,12 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     if (options.open_sweep && !options.mirror_remap) {
         throw std::invalid_argument("IBM open_sweep requires mirror_remap");
+    }
+    if (options.wall_extrapolation && !options.mirror_remap) {
+        throw std::invalid_argument("IBM wall_extrapolation requires mirror_remap");
+    }
+    if (options.interface_reaction && !options.mirror_remap) {
+        throw std::invalid_argument("IBM interface_reaction requires mirror_remap");
     }
     if (options.momentum_budget && !options.mirror_remap) {
         throw std::invalid_argument("IBM momentum_budget requires mirror_remap");
@@ -708,7 +716,8 @@ amrex::Long detail::AdvanceImpl::mark_thin(TilePlan& tile, amrex::Box const& val
 }
 
 Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& body,
-                                         amrex::Array4<int const> const& donors, int* triangle) const
+                                         amrex::Array4<int const> const& donors, int* triangle,
+                                         Vector* wall_crossing) const
 {
     const auto& pose = body.pose;
     const auto point = reference_point(cell,body);
@@ -717,6 +726,22 @@ Interpolation detail::AdvanceImpl::image(IntVect const& cell, Placement const& b
     const Vec offset{point[0] - wall.point[0],point[1] - wall.point[1],point[2] - wall.point[2]};
     auto const normal = pose.rotating ? pose.vector(wall.normal) : wall.normal;
     auto const arm = pose.rotating ? pose.vector(offset) : offset;
+    if (wall_crossing) {
+        for (int d = 0; d < 3; ++d) {
+            if (wall.distance == 0) {
+                // At coincidence the solid-neighbor tag establishes the side.
+                (*wall_crossing)[d] = detail::coincident_wall_crossing;
+            } else if (std::isfinite(wall.distance) && wall.distance > 0) {
+                // At an edge or vertex the closest-point direction is independent
+                // of which incident triangle supplied the nearest-point result.
+                const double reach = spacing[d]*(std::abs(offset[d])/wall.distance);
+                if (std::isfinite(reach) && reach >= wall.distance) {
+                    // Encode side and 1+r so zero can mark an absent intersection.
+                    (*wall_crossing)[d] = std::copysign(1+wall.distance/reach,-offset[d]);
+                }
+            }
+        }
+    }
     auto const stencil = [&] {
         if (!bodies[body.id].surface->planar_sheet()) {
             return make_image_stencil(cell,spacing,arm,normal,donors);
@@ -796,8 +821,8 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         next->cuts->setVal(0);
     }
     if (options.mirror_remap) {
-        next->distance.define(next->tags.boxArray(),next->tags.DistributionMap(),1,1);
-        next->distance.setVal(std::numeric_limits<Real>::max());
+        next->distance.define(next->tags.boxArray(),next->tags.DistributionMap(),options.wall_extrapolation ? 4 : 1,1);
+        next->distance.setVal(std::numeric_limits<Real>::max(),0,1,1);
     }
     recovery.resize(next->tiles.size());
     // Aggregate counts, failure flag, added forcing cells, then three
@@ -848,13 +873,14 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
         }
         const auto tags = tile.host_tags.const_array();
         const auto old_tags = had_tags ? old->const_array() : amrex::Array4<int const>{};
-        amrex::FArrayBox host(mfi.fabbox(),1,amrex::The_Pinned_Arena());
+        amrex::FArrayBox host(mfi.fabbox(),options.wall_extrapolation ? 4 : 1,amrex::The_Pinned_Arena());
+        if (options.wall_extrapolation) host.setVal<amrex::RunOn::Host>(Real(0),host.box(),1,3);
         const auto packed = host.array();
         for (amrex::BoxIterator bit(mfi.fabbox()); bit.ok(); ++bit) {
             packed(bit()) = valid.contains(bit()) ? static_cast<Real>(tags(bit())) : Real(0);
         }
         amrex::Gpu::htod_memcpy(next->tags[mfi].dataPtr(),host.dataPtr(),
-                              std::size_t(host.size())*sizeof(Real));
+                              std::size_t(host.box().numPts())*sizeof(Real));
 
         if (next->owner) {
             amrex::BaseFab<int> owners(mfi.fabbox(),1,amrex::The_Pinned_Arena());
@@ -920,8 +946,13 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
                 }
                 if (options.legacy_regular) continue; // fixed-body initialization owns its stencils
                 int triangle = -1;
+                Vector crossing{};
                 forced.push_back(image(p,placements[tags(p,1)],tags,
-                                       options.surface_statistics ? &triangle : nullptr));
+                                       options.surface_statistics ? &triangle : nullptr,
+                                       options.wall_extrapolation ? &crossing : nullptr));
+                if (options.wall_extrapolation) {
+                    for (int d = 0; d < 3; ++d) packed(p,1+d) = crossing[d];
+                }
                 if (options.surface_statistics) {
                     auto const& stencil = forced.back().stencil;
                     if (stencil.method != ImageMethod::wall_value) {
@@ -933,6 +964,10 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
             } else {
                 ++totals[0];
             }
+        }
+        if (options.wall_extrapolation) {
+            amrex::Gpu::htod_memcpy(next->distance[mfi].dataPtr(1),host.dataPtr(1),
+                                  3*std::size_t(host.box().numPts())*sizeof(Real));
         }
         upload(forced,tile.forced);
         if (options.mirror_remap && !forced.empty()) {
@@ -995,7 +1030,8 @@ std::unique_ptr<GeometryPlan> detail::AdvanceImpl::make_geometry(
     }
     next->tags.FillBoundary(geometry.periodicity(),false);
     if (options.mirror_remap) {
-        next->distance.FillBoundary(geometry.periodicity(),false);
+        // The crossing ratios are consumed at valid fluid centers only.
+        next->distance.FillBoundary(0,1,IntVect(1),geometry.periodicity(),false);
     }
     if (next->owner) next->owner->FillBoundary(geometry.periodicity(),false);
     if (next->cuts) next->cuts->FillBoundary(geometry.periodicity(),false);
@@ -1128,7 +1164,9 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
         predict_mapped(*metric,geometry_plan.tags,accepted.flux,start,predicted,options,dt);
         return;
     }
-    const int x_low = geometry.Domain().smallEnd(0);
+    const auto lo = geometry.Domain().smallEnd();
+    const auto hi = geometry.Domain().bigEnd();
+    const int x_low = lo[0];
     const auto inv_dx = inv_spacing;
     const auto face_area = area;
     bool const sweeping = sweep_active(geometry_plan);
@@ -1141,6 +1179,8 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
         const auto old_flux = face_views(accepted.flux,mfi);
         const auto beta = sweeping ? face_views(mobility,mfi) : FaceViews{};
         const auto u = start.const_array(mfi);
+        const auto crossing = options.wall_extrapolation ? geometry_plan.distance.const_array(mfi)
+                                                         : amrex::Array4<Real const>{};
         const auto next = predicted.array(mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             const IntVect p(i,j,k);
@@ -1166,6 +1206,10 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
                         Real const trace = field.at(face[0],face[1],face[2],n,d);
                         momentum_flux = field.at(face[0],face[1],face[2],d)*trace;
                         if (cut) neighbor = 2*trace-center;
+                        else if (crossing) {
+                            neighbor = extrapolated_wall_neighbor(tags,u,crossing,p,d,side,n,
+                                                                  trace,neighbor,lo,hi);
+                        }
                     } else if (d == 0 && side < 0 && i == x_low) {
                         momentum_flux = n == 0 ? inlet*inlet : Real(0);
                     } else {
@@ -1380,6 +1424,12 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& displacement = motion.displacement;
     auto const& wall = motion.wall_velocity;
     auto const& rotor = motion.rotor;
+    if (options.wall_extrapolation && rotor.enabled) {
+        throw std::invalid_argument("IBM wall_extrapolation requires a nonrotating body");
+    }
+    if (options.interface_reaction && rotor.enabled) {
+        throw std::invalid_argument("IBM interface_reaction requires a nonrotating body");
+    }
     if (options.open_sweep && rotor.enabled) {
         throw std::invalid_argument("IBM open_sweep requires a nonrotating body");
     }
@@ -1723,6 +1773,14 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
     }
 
+    if (options.interface_reaction && !initialize) {
+        report.reaction = record_interface_reaction(
+            geometry, {plan->tags, accepted.flux, accepted_motions.front().wall_velocity},
+            {geometry_plan.tags, candidate.flux, motions.front().wall_velocity},
+            start, predicted, candidate.pressure, geometry_plan.distance, mobility,
+            area, spacing, inv_spacing, options.viscosity, dt, options.wall_extrapolation);
+    }
+
     pending.emplace(std::move(trial));
     return report;
 }
@@ -1797,6 +1855,11 @@ AdvanceReport Advance::trial(double dt, Vec const& displacement, Vec const& wall
 AdvanceReport Advance::trial_bodies(double dt, Motions const& motions)
 {
     return impl_->step(false,dt,motions);
+}
+
+bool Advance::interface_reaction_enabled() const noexcept
+{
+    return impl_->options.interface_reaction;
 }
 
 bool Advance::has_trial() const noexcept

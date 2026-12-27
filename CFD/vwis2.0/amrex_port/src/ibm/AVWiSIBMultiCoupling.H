@@ -67,6 +67,8 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
     for (std::size_t i = 0; i < count; ++i) {
         auto const& option = options[i];
         detail::check_body_controls(option,common);
+        detail::check_reaction_coupling(flow,option,count,
+            prescribed[i].rotor.enabled || flow.body_motions()[i].rotor.enabled,method);
         centers[i] = option.center;
         need_areas = need_areas || option.legacy_force_scaling;
         if (detail::active_body(option.structure)) {
@@ -98,6 +100,7 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
         auto const areas = need_areas ? flow.trial_body_projected_areas() : std::vector<Vec>{};
         for (std::size_t i = 0; i < count; ++i) {
             actual[i] = BodyLoad::total(result.loads[i]);
+            detail::select_reaction_load(options[i],result.flow,actual[i]);
         }
 
         result.iterations = iteration;

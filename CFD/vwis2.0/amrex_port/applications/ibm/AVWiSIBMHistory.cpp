@@ -37,6 +37,7 @@ std::string signature(Config const& c)
         for (double x : s.applied_moment) os << ' ' << x;
         put_state(os,c.initial);
         if (m.legacy_force_scaling) os << " legacy-force-v1";
+        if (m.reaction_force) os << " reaction-force-v1";
         // The checked default preserves the existing small-step contract.
         if (m.structure_solve == StructureSolve::Direct) os << " direct-bdf2-v1";
         if (c.viscous_start) os << " viscous-start-v1";

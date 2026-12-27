@@ -19,6 +19,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBOpenSweep.cpp
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBMomentumBudget.cpp
+    src/ibm/AVWiSIBReaction.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
     src/ibm/AVWiSIBLoads.cpp)
@@ -106,7 +107,10 @@ if (BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/exact_load.py"
                 --exe $<TARGET_FILE:avwis_ibm_exact_load> --flow $<TARGET_FILE:avwis_ibm_flow>
                 --quick --work-root "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(avwis_ibm_exact_load_fast PROPERTIES TIMEOUT 300)
+        add_test(NAME avwis_ibm_axial_reaction
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/axial_reaction.py"
+                --exe $<TARGET_FILE:avwis_ibm_exact_load> --quick --wall-extrapolation --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_exact_load_fast avwis_ibm_axial_reaction PROPERTIES TIMEOUT 300)
     endif()
     # Paired initialization study uses external reference trajectories.
     add_executable(avwis_ibm_regular_seed EXCLUDE_FROM_ALL tests/ibm/RegularSeedStudy.cpp)
@@ -198,7 +202,10 @@ if (BUILD_TESTING)
     add_test(NAME avwis_ibm_fsi
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
-    set_tests_properties(avwis_ibm_fsi PROPERTIES TIMEOUT 600)
+    add_test(NAME avwis_ibm_reaction_fsi
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/reaction_fsi_audit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_fsi avwis_ibm_reaction_fsi PROPERTIES TIMEOUT 600)
     add_executable(avwis_ibm_structure tests/ibm/StructureTest.cpp)
     add_dependencies(avwis_ibm_checks avwis_ibm_structure)
     target_compile_features(avwis_ibm_structure PRIVATE cxx_std_17)
@@ -225,7 +232,8 @@ if (BUILD_TESTING)
         if (NOT AMReX_MPI AND NOT AMReX_CUDA)
             avwis_ibm_test(avwis_ibm_step_budget tests/ibm/ComovingBudget.cpp
                 "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/step_budget_audit.py"
-                --exe $<TARGET_FILE:avwis_ibm_flow> --control-exe $<TARGET_FILE:avwis_ibm_step_budget> --require-direct
+                --exe $<TARGET_FILE:avwis_ibm_flow> --control-exe $<TARGET_FILE:avwis_ibm_step_budget>
+                --require-direct --require-reaction
                 --work-root "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(avwis_ibm_step_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi

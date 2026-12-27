@@ -15,6 +15,10 @@ def audit(args, work, initial, event, remap):
     def solve(name, command, first, last, *options):
         path = work/f"{name}.csv"
         mode = ["ibm.open_sweep=1"] if args.open_sweep else []
+        if args.wall_extrapolation:
+            mode.append("ibm.wall_extrapolation=1")
+        if args.reaction:
+            mode.append("ibm.fsi_force=reaction")
         run(command+[str(CASES/"fsi_cylinder.in"), f"ibm.steps={last}", f"ibm.output={path}",
                      f"ibm.initial_displacement=0 {initial} 0", f"ibm.mirror_remap={int(remap)}",
                      *mode, *options], work, name)
@@ -26,7 +30,7 @@ def audit(args, work, initial, event, remap):
     second = [args.cpu] if args.cpu_only else ["mpiexec", "-n", str(args.ranks), args.mpi]
     third = [args.cpu] if args.cpu_only else [args.cuda]
     ref = solve("reference", [args.cpu], 0, 6, *snapshot("continuous"))
-    translation(ref, initial, True)
+    translation(ref, initial, True, reaction=args.reaction)
     changed = [i for i, row in enumerate(ref) if row["newly_covered"] or row["newly_revealed"]]
     check(changed == [3] and ref[3][event] == 8, "expected an eight-cell switch on step three")
     prefix = solve("cpu", [args.cpu], 0, 2, "ibm.checkpoint=before")
@@ -35,7 +39,7 @@ def audit(args, work, initial, event, remap):
     tail = solve("tail" if args.cpu_only else "cuda", third, 4, 6, "ibm.max_grid_size=12",
                  "ibm.restart=after", *snapshot("resumed"))
     chain = prefix+middle+tail
-    translation(chain, initial, True)
+    translation(chain, initial, True, reaction=args.reaction)
     maxima = {"structure": 0., "loads": 0., "other": 0.}
     for a, b in zip(chain, ref):
         check(a.keys() == b.keys(), "schema changed on restart")
@@ -51,6 +55,19 @@ def audit(args, work, initial, event, remap):
                 group = "structure"
             maxima[group] = max(maxima[group], abs(a[key]-value))
             close(a[key], value, 1.e-8 if group == "loads" else 2.e-10, key, 1.e-10)
+    if args.reaction:
+        # Independent cell momentum, pressure and mask checks at the actual
+        # FSI switch. No prescribed trajectory is used for these two states.
+        from step_budget_audit import load, peak, step
+        before = load(work/"before", prefix[-1], args.open_sweep)
+        after = load(work/"after", middle[0], args.open_sweep)
+        check(("wall-extrapolation-v1" in (work/"after"/"Header").read_text()) == args.wall_extrapolation,
+              "wrong wall discretization")
+        audit_step = step(before, after, args.open_sweep)
+        maxima["reaction_balance"] = peak(audit_step["reaction"]["global_balance"])
+        maxima["surface_balance"] = peak(audit_step["surface_after_boundary"])
+        maxima["reaction_after_capacity"] = peak(audit_step["reaction_after_capacity"])
+        maxima["surface_after_capacity"] = peak(audit_step["momentum_after_capacity"])
     if args.open_sweep:
         from regular_translation_restart import LIMITS, field
         for key in ("Velocity", "Pressure", "Fx", "Fy", "Fz"):
@@ -60,7 +77,10 @@ def audit(args, work, initial, event, remap):
     keys = ("step", "position_y", "velocity_y", "pressure_force_y", "viscous_force_y",
             "Cd", "Cl", "projection_iterations", "fsi_iterations", "fsi_residual",
             "newly_covered", "newly_revealed")
+    if args.reaction:
+        keys += ("reaction_force_y",)
     return dict(initial=initial, event=event, mirror_remap=remap, open_sweep=args.open_sweep,
+                reaction=args.reaction, wall_extrapolation=args.wall_extrapolation,
                 backends="cpu" if args.cpu_only else "cpu-mpi-cuda", max_difference=maxima,
                 positions=[r["position_y"] for r in chain[2:5]], lift=[r["Cl"] for r in chain[2:5]],
                 reference=[{k: r[k] for k in keys} for r in ref[2:5]],
@@ -74,6 +94,8 @@ if __name__ == "__main__":
         parser.add_argument("--"+name, type=Path, required=name == "cpu")
     parser.add_argument("--ranks", type=int, default=4)
     parser.add_argument("--open-sweep", action="store_true", help="test the coupled open_sweep mode")
+    parser.add_argument("--reaction", action="store_true", help="use the discrete interface force for FSI")
+    parser.add_argument("--wall-extrapolation", action="store_true", help="extrapolate the viscous wall neighbor")
     parser.add_argument("--cpu-only", action="store_true", help="change box layouts on the CPU")
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument("--work-root", type=Path)
@@ -88,7 +110,7 @@ if __name__ == "__main__":
         args.work = args.work.resolve()
         args.work.mkdir(parents=True)
     results = []
-    for remap in ((True,) if args.open_sweep else (False, True)):
+    for remap in ((True,) if args.open_sweep or args.reaction or args.wall_extrapolation else (False, True)):
         for q, event in ((.0245, "newly_revealed"), (-.027, "newly_covered")):
             if args.work:
                 scratch = args.work/(event+("-mirror" if remap else ""))
