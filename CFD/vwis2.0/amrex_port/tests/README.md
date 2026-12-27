@@ -53,6 +53,8 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 | [近壁面通量增量](ibm/rotor_budget.py) | `avwis_ibm_rotor_increment` | 用 NumPy 从两步原场独立重建镜像速度、通量增量与松弛，按固壁、新开和持续连通三类面逐项核算 |
 | [偏心轴压力矩](ibm/RotorPressure.cpp) | `avwis_ibm_rotor_pressure` | 三档网格上核对解析压力矩、阶梯壁面求积和压力常数平移 |
 | [旋转圆柱剪切矩](ibm/RotatingShear.cpp) | `avwis_ibm_rotating_shear` | 用给定的切向速度场和圆柱解析阻力矩检查三档网格、三档采样及两种剪切重构，另核对反转和共转 |
+| [圆柱从静止起转](ibm/RotatingSpinup.cpp) | `avwis_ibm_rotating_spinup` | 转速从零平滑增大。在相同的几何和网格上分别用计算速度和解析速度求取黏性矩，检查静止初场、散度与末阶段取矩 |
+| [独立转轴外矩](ibm/shaft_applied.py) | `avwis_ibm_shaft_applied` | 保持期、正负外矩、轴功、两种反馈、零值与重启兼容性。串行 CPU 另用独立二分法核对释放首步 |
 | [流体角冲量](ibm/rotor_budget.py) | `avwis_ibm_rotor_budget` | 有 NumPy 的串行 CPU 构建从相邻检查点和掩码重算各项。独立脚本也支持四进程 MPI 和单卡 CUDA |
 | [轴向离散反力](ibm/axial_reaction.py) | `avwis_ibm_axial_reaction` | 有 NumPy 的串行 CPU 构建只测 32 格的静止、正反向与冲量。全窗误差趋势需另跑三档 |
 | [轴向剪切解析力](../../_Docs/verification/轴向剪切载荷与功.md) | `avwis_ibm_exact_load_fast` | 有 NumPy 的串行 CPU 构建检查两档。完整三档从头运行 `exact_load.py`，省略 `--quick` |
@@ -66,6 +68,8 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 [转轴强耦合复算](../../_Docs/verification/转轴强耦合与面约束分解.md#复算)给出新的脚本参数。`rotor_restart.py --implicit --persistent` 同时改变后端和分块，比较转轴状态与全场。`rotor_torque_study.py --release-against` 读取已有增量历史，按相同的释放时刻和步长对照两种反馈时序。
 
 [采样距离和松弛的复算](../../_Docs/verification/转子采样距离与转轴松弛.md#复算)用 `rotor_torque_study.py --revolution 72 480` 读取单圈。生成轨迹时可另加 `--load-offset`。起转对照用 `--release-against` 加 `--aitken`。联合续算用 `rotor_restart.py --implicit --persistent --aitken --load-offset 1.25`。
+
+[起转圆柱与轴功复算](../../_Docs/verification/旋转剪切与外加轴矩.md#复算)用 [spinup_audit.py](ibm/spinup_audit.py) 核对圆柱历史，整圈用 `rotor_torque_study.py --revolution 72 480 --shear-stages`。生成轨迹时可加 `--quadratic`。[rotor_stage_audit.py](ibm/rotor_stage_audit.py) 读取相邻检查点和同一步的掩码，用 NumPy 独立复算四个阶段的黏性矩。
 
 [逐叶片分解](ibm/rotor_face_split.py)读取 `rotor_budget.py` 保存的逐步原场，核对持续连通面的两项速度修正。[表面积分](ibm/rotor_surface_split.py)从同一目录的压力、速度和三角形重建逐片力矩。用 `--range 1:10 --range 161:170` 可核对两个窗口。需要保留各窗口前一步的检查点与 CSV。 可重复传入 `--offset`，在同一批原场上分别积分。脚本只用检查点记录的实际采样距离核对 CSV。
 

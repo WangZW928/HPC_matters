@@ -221,8 +221,10 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 | `rotor_omega`、`rotor_angle` | 指定角速度即启用旋转，零值也有效。角速度用 rad/时间单位，初始转角用 rad，默认转角为零。不可同时平移或使用 `stationary_increment` |
 | `rotor_inertia` | 省略时保持给定转速。指定正转动惯量时，流体转矩反馈给转轴。密度取 1，惯量和阻尼须与流体单位一致 |
 | `generator_damping` | 需同时指定转动惯量。非负线性阻尼，默认零。仅模拟转轴上的阻力矩 |
+| `shaft_applied_torque` | 作用于独立 x 轴的常量力矩，正值沿 +x，默认零。仅用于有正惯量的单个转子。保持初速结束后生效 |
 | `rotor_hold_steps` | 有惯量时先按初速运行的步数，默认 1，最小 1。设为 $m$ 时，第 $m+1$ 步首次更新转速。第 0 步投影载荷不反馈 |
 | `rotor_reaction` | 默认 0。设为 1 时记录正时间步的流体角动量、各项角冲量和离散反力矩，不改变载荷来源 |
+| `rotor_shear_stages` | 设为 1 时记录四个阶段绕当前轴的黏性矩，默认 0。要求单个闭合定轴转子、均匀直角网格、三角面载荷和标准投影 |
 | `shaft_torque` | 默认 `surface`。选 `reaction` 时须指定正惯量，程序自动记录反力矩，不能同时显式设置 `rotor_reaction=0` |
 | `shaft_iterations` | 有惯量的单体 x 轴转子每步最多试算几次。默认 1，直接使用上一步的流体转矩。取 2 或更大值时，在本步内迭代 |
 | `shaft_tolerance`、`shaft_relaxation` | 只在迭代时指定。前者为绝对力矩容差，默认 $10^{-9}$，须为有限正数。后者为松弛系数，默认 0.5，取值 $(0,1]$ |
@@ -230,7 +232,11 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 
 x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
 
-x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的转矩和按中点转速计算的阻尼耗功。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的流体转矩和按中点转速计算的阻尼耗功。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+
+`ibm.shaft_applied_torque` 非零时，另写 `shaft_applied_torque` 与 `shaft_applied_power`。保持初速时均为零。释放后，外矩正负按轴向约定，功率正负由外矩和中点角速度的乘积决定。外矩不计入流体转矩、`aero_power` 或 `Cp`。续算时要保留外矩的值。设为零和省略该项使用相同的历史格式。原版结构转动路径 `ibm.rfsi=1` 仍用 `ibm.applied_moment`。
+
+打开 `ibm.rotor_shear_stages=1` 后，`rotor_shear_predicted`、`rotor_shear_mirrored`、`rotor_shear_provisional`、`rotor_shear_projected` 依次为预测、镜像插值、临时面通量重构、投影后重构的黏性矩。最后一列应与同轴 `viscous_moment_*` 一致。第 0 行记录初始化，累计功从第 1 步开始算。每次试步都增加取样和归约，只有接受步写入 CSV。续算时可单独开关这项诊断。
 
 短测 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_rotor$' --no-tests=error --output-on-failure` 检查镜像起转、载荷方向和轴系功。完整试验另用下列命令，输出一整圈和八组起转历史。复核已有结果时省略 `--exe`。
 
@@ -293,6 +299,8 @@ done
 释放后先以上一步流体力矩估计当前转速和转角。每次试算均从上一步已接受的流场出发。`shaft_iterations` 输出本步实际试算次数，`shaft_residual` 输出所选流体力矩与 `torque_used` 的绝对差。程序在松弛前判断收敛，锁轴阶段两列均为零。耗尽试算次数时，程序报告残差并退出，CSV 和流场图只保留已接受的步，终点检查点不会写出。
 
 要启用 Aitken 松弛，在上面的命令中加 `ibm.shaft_aitken=1` 并换一个输出文件名。每个物理步都从 0.65 开始，后续权重限制在 $[0.1,1.2]$。新增的 `shaft_weight` 是产生接受试步时所用的最后一个权重。保持初速或第一次试算即收敛时，该列为零。[转轴对照](../../../_Docs/verification/转子采样距离与转轴松弛.md)分别核对两种力矩反馈。
+
+例如在上面的命令中追加 `ibm.shaft_applied_torque=-0.03 ibm.rotor_shear_stages=1`。第 41 步起，转轴同时承受当步迭代的流体转矩、沿 −x 的恒定外矩和线性阻尼。外矩不会随转向反号。[旋转剪切与外加轴矩](../../../_Docs/verification/旋转剪切与外加轴矩.md#复算)给出带外矩的接续计算与功的核对方法。
 
 [转轴强耦合与面约束分解](../../../_Docs/verification/转轴强耦合与面约束分解.md)给出独立求根、整圈轴功和步长对照。
 
