@@ -141,10 +141,31 @@ void run(std::string const& checkpoint)
     Advance limited(geometry,cells,mapping,limited_options);
     limited.initialize_bodies(dt,{});
 
+    // Both spanwise forces are divergence-free and must start from the
+    // accepted zero spanwise velocity, even when a candidate is pending.
+    acceleration.setVal(spanwise_acceleration,2,1,0);
+    check_report(limited.trial_forced(dt,acceleration),domain.numPts(),inlet);
+    check(limited.has_trial(),"Successful forced trial did not publish a candidate");
+    check_constant(limited.trial_velocity(),2,dt*spanwise_acceleration,roundoff);
+    rejected<std::logic_error>([&] { limited.checkpoint(checkpoint,"actuator-advance-v1","pending"); },
+                               "Checkpoint accepted a pending forced trial");
+
+    acceleration.setVal(-spanwise_acceleration,2,1,0);
+    check_report(limited.trial_forced(dt,acceleration),domain.numPts(),inlet);
+    check_constant(limited.trial_velocity(),2,-dt*spanwise_acceleration,roundoff);
+    compare(flow,limited,0);
+    limited.reject_trial();
+    check(!limited.has_trial(),"Rejected forced trial left a candidate");
+    rejected<std::logic_error>([&] { limited.trial_velocity(); },"Rejected forced trial exposed velocity");
+    compare(flow,limited,0);
+
     MultiFab scalar(cells,mapping,1,0);
     MultiFab wrong_layout(alternate,alternate_mapping,3,0);
-    rejected<std::invalid_argument>([&] { limited.advance_forced(dt,scalar); },
+    check_report(limited.trial_forced(dt,acceleration),domain.numPts(),inlet);
+    rejected<std::invalid_argument>([&] { limited.trial_forced(dt,scalar); },
                                     "Scalar acceleration was accepted");
+    check(!limited.has_trial(),"Invalid acceleration left an older candidate pending");
+    compare(flow,limited,0);
     rejected<std::invalid_argument>([&] { limited.advance_forced(dt,wrong_layout); },
                                     "Acceleration on a different box layout was accepted");
     rejected<std::invalid_argument>([&] { limited.advance_forced(0,acceleration); },
@@ -153,20 +174,33 @@ void run(std::string const& checkpoint)
     rejected<std::invalid_argument>([&] { limited.advance_forced(dt,acceleration); },
                                     "Nonfinite valid cell acceleration was accepted");
 
+    acceleration.setVal(0,1,1,0);
+    check_report(limited.trial_forced(dt,acceleration),domain.numPts(),inlet);
     acceleration.setVal(0,0,3,0);
     // A constant x acceleration requires a pressure gradient to enforce the
     // inlet flux. A one-iteration projection cannot recover that gradient.
     acceleration.setVal(1,0,1,0);
-    rejected<std::runtime_error>([&] { limited.advance_forced(dt,acceleration); },
+    rejected<std::runtime_error>([&] { limited.trial_forced(dt,acceleration); },
                                  "One-iteration projection unexpectedly succeeded");
     check(!limited.has_trial(),"Failed forced step left a trial pending");
+    rejected<std::logic_error>([&] { limited.accept_trial(); },"Failed forced step could still be accepted");
     compare(flow,limited,0);
 
-    auto const projected = flow.advance_forced(dt,acceleration);
+    Advance direct(geometry,cells,mapping,options);
+    direct.initialize_bodies(dt,{});
+    compare(direct,flow,0);
+    check_report(direct.advance_forced(dt,acceleration),domain.numPts(),inlet);
+    auto const projected = flow.trial_forced(dt,acceleration);
     check_report(projected,domain.numPts(),inlet);
     check(projected.projection.initial_divergence > projection_tolerance &&
           projected.projection.iterations > 1,
           "The longitudinal forcing did not reach projection");
+    compare(limited,flow,0);
+    compare(direct.tags(),flow.trial_tags(),0);
+    compare(direct.velocity(),flow.trial_velocity(),32*projection_tolerance);
+    compare(direct.pressure(),flow.trial_pressure(),32*projection_tolerance);
+    flow.accept_trial();
+    compare(direct,flow,32*projection_tolerance);
     check_uniform(flow,inlet,0,32*projection_tolerance);
     check(std::abs(flow.pressure().min(0)-(0.5*h-length)) <= 32*projection_tolerance &&
           std::abs(flow.pressure().max(0)+0.5*h) <= 32*projection_tolerance,

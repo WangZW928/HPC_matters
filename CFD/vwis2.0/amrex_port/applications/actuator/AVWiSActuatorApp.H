@@ -21,6 +21,8 @@ struct Config {
     double applied_torque = 0;
     int hold_steps = 0;
     double scale = 1;
+    double kernel_width = 0;
+    bool correct_loads = false;
     double sweep_radius = 0;
     int plot_interval = 0;
     std::string plot_dir;

@@ -35,6 +35,42 @@ void triple(amrex::ParmParse const& pp, char const* name, std::array<T,3>& value
     std::copy(items.begin(),items.end(),value.begin());
 }
 
+struct AirfoilRow {
+    int id;
+    Polar data;
+};
+
+struct TipRow {
+    double radius, tsr, pitch_deg;
+    int blades;
+    double axial, tangential;
+};
+
+template <typename Row>
+bool read_columns(std::istream& in, Row& row)
+{
+    double a, b, c;
+    if (!(in >> a >> b >> c)) return false;
+    row = {a,b,c};
+    return true;
+}
+
+bool read_columns(std::istream& in, Element& row)
+{
+    return bool(in >> row.radius >> row.width >> row.chord >> row.twist_deg >> row.foil);
+}
+
+bool read_columns(std::istream& in, AirfoilRow& row)
+{
+    return bool(in >> row.id) && read_columns(in,row.data);
+}
+
+bool read_columns(std::istream& in, TipRow& row)
+{
+    return bool(in >> row.radius >> row.tsr >> row.pitch_deg >> row.blades
+                   >> row.axial >> row.tangential);
+}
+
 // Read tables once. Every rank must construct exactly the same source points.
 template <typename Row>
 void read_table(std::string const& path, std::vector<Row>& rows)
@@ -63,14 +99,69 @@ void read_table(std::string const& path, std::vector<Row>& rows)
         std::istringstream fields(line.substr(0,line.find('#')));
         fields >> std::ws;
         if (fields.eof()) continue;
-        double a, b, c;
+        Row row{};
         std::string excess;
-        if (!(fields >> a >> b >> c) || fields >> excess) {
-            throw std::invalid_argument("Expected three columns in "+path+" at line "+std::to_string(number));
+        if (!read_columns(fields,row) || fields >> excess) {
+            throw std::invalid_argument("Invalid actuator table "+path+" at line "+std::to_string(number));
         }
-        rows.push_back({a,b,c});
+        rows.push_back(row);
     }
     if (rows.empty()) throw std::invalid_argument("Empty actuator table "+path);
+}
+
+void read_elements(amrex::ParmParse const& pp, Parameters& p)
+{
+    std::string elements, airfoils;
+    scalar(pp,"elements",elements);
+    scalar(pp,"airfoils",airfoils);
+    if (elements.empty() || airfoils.empty()) {
+        throw std::invalid_argument("Supply both actuator.elements and actuator.airfoils");
+    }
+    read_table(elements,p.elements);
+    std::vector<AirfoilRow> rows;
+    read_table(airfoils,rows);
+    for (auto const& row : rows) {
+        if (row.id < 1 || static_cast<std::size_t>(row.id) > p.airfoils.size()+1) {
+            throw std::invalid_argument("Airfoil tables require consecutive IDs starting from one");
+        }
+        if (static_cast<std::size_t>(row.id) == p.airfoils.size()+1) p.airfoils.emplace_back();
+        if (static_cast<std::size_t>(row.id) != p.airfoils.size()) {
+            throw std::invalid_argument("Group the airfoil rows by increasing ID");
+        }
+        p.airfoils.back().push_back(row.data);
+    }
+}
+
+// A BEM velocity-ratio table describes one prescribed operating point.
+// A freely rotating shaft would require a new table as its speed changes.
+void read_tip_ratios(amrex::ParmParse const& pp, Config& c)
+{
+    if (!pp.contains("tip_ratios")) return;
+    std::string path;
+    scalar(pp,"tip_ratios",path);
+    auto& p = c.model;
+    if (path.empty() || p.elements.empty() || c.inertia != 0) {
+        throw std::invalid_argument("actuator.tip_ratios requires fixed speed and tabulated elements");
+    }
+    std::vector<TipRow> rows;
+    read_table(path,rows);
+    auto const matches = [](double x, double y) {
+        return std::isfinite(x) && std::isfinite(y) && std::abs(x-y) <= 1.e-10*std::max(1.,std::abs(y));
+    };
+    double const tsr = c.rotor.omega*p.radius/c.flow.inlet_velocity;
+    if (rows.size() != p.elements.size()) {
+        throw std::invalid_argument("Expected one tip correction per element");
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto const& row = rows[i];
+        auto& e = p.elements[i];
+        if (!matches(row.radius,e.radius) || !matches(row.tsr,tsr) ||
+            !matches(row.pitch_deg,p.pitch_deg) || row.blades != p.blades) {
+            throw std::invalid_argument("Incompatible tip correction radius, TSR, pitch or blade count");
+        }
+        e.axial_ratio = row.axial;
+        e.tangential_ratio = row.tangential;
+    }
 }
 
 void check_paths(Config const& c)
@@ -100,8 +191,10 @@ void check_paths(Config const& c)
 void check_grid(Config& c)
 {
     auto const& p = c.model;
-    double chord = p.sections.empty() ? p.chord : 0;
-    for (auto const& section : p.sections) chord = std::max(chord,section.chord);
+    double const chord = max_chord(p);
+    if (!std::isfinite(c.kernel_width) || c.kernel_width < 0) {
+        throw std::invalid_argument("actuator.kernel_width must be finite and nonnegative");
+    }
     c.sweep_radius = p.model == Model::Surface ? std::hypot(p.radius,0.5*chord) : p.radius;
     double courant = 0;
     for (int d = 0; d < 3; ++d) {
@@ -111,8 +204,10 @@ void check_grid(Config& c)
         }
         double const h = length/c.cells[d];
         double const r = d == 0 ? (p.model == Model::Surface ? 0.5*chord : 0) : c.sweep_radius;
-        if (p.center[d]-r < c.lo[d]+2*h || p.center[d]+r > c.hi[d]-2*h) {
-            throw std::invalid_argument("Actuator sweep requires a two-cell margin");
+        double const width = c.kernel_width == 0 ? h : c.kernel_width;
+        if (width < h) throw std::invalid_argument("actuator.kernel_width below the grid spacing");
+        if (p.center[d]-r < c.lo[d]+2*width || p.center[d]+r > c.hi[d]-2*width) {
+            throw std::invalid_argument("Actuator sweep requires a margin of two kernel widths");
         }
         if (d == 0) courant += c.flow.inlet_velocity*c.dt/h;
         courant += 2*c.flow.viscosity*c.dt/(h*h);
@@ -148,9 +243,11 @@ Config read_config()
     triple(pp,"center",p.center);
     scalar(pp,"radius",p.radius);
     scalar(pp,"hub_radius",p.hub_radius);
-    scalar(pp,"radial",p.radial);
-    if (p.model == Model::Disk) {
-        scalar(pp,"azimuthal",p.azimuthal);
+    bool const table = pp.contains("elements") || pp.contains("airfoils");
+    if (table) read_elements(pp,p);
+    else scalar(pp,"radial",p.radial);
+    if (p.model == Model::Disk) scalar(pp,"azimuthal",p.azimuthal);
+    if (p.model == Model::Disk && !table) {
         std::string curve;
         scalar(pp,"disk_curve",curve);
         if (curve.empty()) {
@@ -166,14 +263,15 @@ Config read_config()
             scalar(pp,"chordwise",p.chordwise);
             if (p.chordwise < 2) throw std::invalid_argument("Surface requires actuator.chordwise >= 2");
         }
-        std::string sections, polar;
-        scalar(pp,"sections",sections);
-        scalar(pp,"polar",polar);
-        if (sections.empty()) scalar(pp,"chord",p.chord);
-        read_table(sections,p.sections);
-        read_table(polar,p.polar);
+        if (!table) {
+            std::string sections, polar;
+            scalar(pp,"sections",sections);
+            scalar(pp,"polar",polar);
+            if (sections.empty()) scalar(pp,"chord",p.chord);
+            read_table(sections,p.sections);
+            read_table(polar,p.polar);
+        }
     }
-    validate(p);
     triple(pp,"n_cell",c.cells);
     triple(pp,"prob_lo",c.lo);
     triple(pp,"prob_hi",c.hi);
@@ -194,15 +292,18 @@ Config read_config()
     scalar(pp,"applied_torque",c.applied_torque);
     scalar(pp,"hold_steps",c.hold_steps);
     scalar(pp,"scale",c.scale);
+    scalar(pp,"kernel_width",c.kernel_width);
+    std::string coupling = "explicit";
+    scalar(pp,"coupling",coupling);
+    if (coupling == "predict_correct") c.correct_loads = true;
+    else if (coupling != "explicit") {
+        throw std::invalid_argument("actuator.coupling must be explicit or predict_correct");
+    }
     scalar(pp,"plot_interval",c.plot_interval);
     scalar(pp,"plot_dir",c.plot_dir);
     scalar(pp,"output",c.output);
     scalar(pp,"checkpoint",c.checkpoint);
     scalar(pp,"restart",c.restart);
-    for (auto const& prefix : {"actuator","ibm"}) {
-        auto const unused = amrex::ParmParse::getUnusedInputs(prefix);
-        if (!unused.empty()) throw std::invalid_argument("Unexpected input "+unused.front());
-    }
     if (c.steps < 0 || c.steps == std::numeric_limits<int>::max() ||
         c.max_grid_size < 4 || !std::isfinite(c.dt) || c.dt <= 0 || !std::isfinite(c.dt*c.steps) ||
         !std::isfinite(c.flow.inlet_velocity) || c.flow.inlet_velocity <= 0 ||
@@ -214,6 +315,12 @@ Config read_config()
     }
     if (c.output.empty() || c.plot_interval < 0 || (c.plot_interval > 0) != !c.plot_dir.empty()) {
         throw std::invalid_argument("Supply actuator.output and pair plot_dir with a positive plot_interval");
+    }
+    read_tip_ratios(pp,c);
+    validate(p);
+    for (auto const& prefix : {"actuator","ibm"}) {
+        auto const unused = amrex::ParmParse::getUnusedInputs(prefix);
+        if (!unused.empty()) throw std::invalid_argument("Unexpected input "+unused.front());
     }
     check_grid(c);
     check_paths(c);
@@ -239,6 +346,21 @@ std::string signature(Config const& c)
     for (auto s : p.polar) key << ' ' << s.alpha_deg << ' ' << s.cl << ' ' << s.cd;
     key << ' ' << p.disk_curve.size();
     for (auto s : p.disk_curve) key << ' ' << s.tsr << ' ' << s.ct << ' ' << s.cq;
+    // Leave the v1 key byte-for-byte identical for existing checkpoints.
+    if (c.kernel_width != 0) key << " width " << c.kernel_width;
+    if (c.correct_loads) key << " predict-correct-v1";
+    if (!p.elements.empty()) {
+        key << " elements-v1 " << p.elements.size();
+        for (auto const& e : p.elements) {
+            key << ' ' << e.radius << ' ' << e.width << ' ' << e.chord
+                << ' ' << e.twist_deg << ' ' << e.foil << ' ' << e.axial_ratio << ' ' << e.tangential_ratio;
+        }
+        key << ' ' << p.airfoils.size();
+        for (auto const& foil : p.airfoils) {
+            key << ' ' << foil.size();
+            for (auto const& s : foil) key << ' ' << s.alpha_deg << ' ' << s.cl << ' ' << s.cd;
+        }
+    }
     return key.str();
 }
 

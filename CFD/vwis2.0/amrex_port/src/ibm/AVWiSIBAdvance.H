@@ -234,6 +234,9 @@ public:
     // Ghost values are ignored.
     // The accepted state is replaced only after successful projection.
     AdvanceReport advance_forced(double dt, amrex::MultiFab const& acceleration);
+    // Same forcing contract as advance_forced. Each attempt invalidates any
+    // pending trial and starts from the last accepted state.
+    AdvanceReport trial_forced(double dt, amrex::MultiFab const& acceleration);
     AdvanceReport trial_bodies(double dt, std::vector<BodyMotion> const& motions);
     bool has_trial() const noexcept;
     bool interface_reaction_enabled() const noexcept;

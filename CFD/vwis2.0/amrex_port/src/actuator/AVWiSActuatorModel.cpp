@@ -17,7 +17,7 @@ bool finite(Vec const& v)
 
 std::size_t point_count(Parameters const& p)
 {
-    auto count = static_cast<std::size_t>(p.radial);
+    auto const count = static_cast<std::size_t>(radial_count(p));
     // Three scalar components per point in the MPI velocity reduction.
     auto const limit = static_cast<std::size_t>(std::numeric_limits<int>::max()/3);
     int const circumferential = p.model == Model::Disk ? p.azimuthal : p.blades;
@@ -36,32 +36,99 @@ auto upper_sample(std::vector<T> const& table, double key, GetKey get_key)
                             [&](double x, T const& row) { return x < get_key(row); });
 }
 
-Section blade_section(Parameters const& p, double radius)
+Element blade_element(Parameters const& p, double radius, double width)
 {
-    if (p.sections.empty()) return {radius,p.chord,0.0};
+    if (p.sections.empty()) return {radius,width,p.chord,0.0,0};
 
     auto const upper = upper_sample(p.sections,radius,[](Section const& s) { return s.radius; });
     auto const& lo = upper[-1];
     auto const& hi = *upper;
     double const weight = (radius-lo.radius)/(hi.radius-lo.radius);
-    return {radius,(1.0-weight)*lo.chord+weight*hi.chord,
-            (1.0-weight)*lo.twist_deg+weight*hi.twist_deg};
+    return {radius,width,(1.0-weight)*lo.chord+weight*hi.chord,
+            (1.0-weight)*lo.twist_deg+weight*hi.twist_deg,0};
 }
 
-Polar coefficients(Parameters const& p, double alpha_deg)
+Polar coefficients(std::vector<Polar> const& table, double alpha_deg)
 {
-    if (p.polar.empty()) {
+    if (table.empty()) {
         // Synthetic full-angle polar for cases without measured airfoil data.
         double const alpha = alpha_deg*(pi/180.0);
         double const s = std::sin(alpha);
         return {alpha_deg,pi*std::sin(2.0*alpha),0.01+1.5*s*s};
     }
 
-    auto const upper = upper_sample(p.polar,alpha_deg,[](Polar const& row) { return row.alpha_deg; });
+    auto const upper = upper_sample(table,alpha_deg,[](Polar const& row) { return row.alpha_deg; });
     auto const& lo = upper[-1];
     auto const& hi = *upper;
     double const weight = (alpha_deg-lo.alpha_deg)/(hi.alpha_deg-lo.alpha_deg);
     return {alpha_deg,(1.0-weight)*lo.cl+weight*hi.cl,(1.0-weight)*lo.cd+weight*hi.cd};
+}
+
+void validate_polar(std::vector<Polar> const& table)
+{
+    double previous_alpha = -std::numeric_limits<double>::infinity();
+    for (auto const& row : table) {
+        if (!std::isfinite(row.alpha_deg) || row.alpha_deg <= previous_alpha ||
+            (std::isfinite(previous_alpha) && !std::isfinite(row.alpha_deg-previous_alpha)) ||
+            !std::isfinite(row.cl) || !std::isfinite(row.cd) || row.cd < 0.0) {
+            throw std::invalid_argument(
+                "Actuator polar needs strictly increasing angles, finite lift and nonnegative drag");
+        }
+        previous_alpha = row.alpha_deg;
+    }
+    if (table.empty() || table.front().alpha_deg > -180.0 || table.back().alpha_deg < 180.0) {
+        throw std::invalid_argument("Actuator polar must cover angles from -180 to 180 degrees");
+    }
+}
+
+void validate_elements(Parameters const& p)
+{
+    if (!p.sections.empty() || !p.polar.empty() || !p.disk_curve.empty()) {
+        throw std::invalid_argument("Actuator blade elements cannot use sections, polar or a disk coefficient table");
+    }
+    if (p.model != Model::Line && p.model != Model::Surface && p.model != Model::Disk) {
+        throw std::invalid_argument("Unknown actuator model");
+    }
+    if (p.blades < 1 || !std::isfinite(p.pitch_deg) ||
+        (p.model == Model::Disk && p.azimuthal < 1) ||
+        (p.model == Model::Surface && p.chordwise < 1)) {
+        throw std::invalid_argument("Actuator blade needs finite pitch and positive quadrature sizes");
+    }
+    point_count(p);
+    auto const foil_count = p.airfoils.size();
+    // Check neighboring edges to the precision of the supplied radial geometry.
+    auto const tolerance = 1.0e-8*p.radius;
+    double previous_radius = p.hub_radius;
+    double previous_edge = p.hub_radius;
+    for (auto const& row : p.elements) {
+        if (!std::isfinite(row.radius) || row.radius <= previous_radius || row.radius >= p.radius ||
+            !std::isfinite(row.width) || !(row.width > 0.0) ||
+            !std::isfinite(row.chord) || !(row.chord > 0.0) || !std::isfinite(row.twist_deg)) {
+            throw std::invalid_argument(
+                "Actuator blade elements need increasing interior radii, positive width and chord and finite twist");
+        }
+        if (row.foil < 1 || static_cast<std::size_t>(row.foil) > foil_count) {
+            throw std::invalid_argument("Actuator blade element airfoil index is out of range");
+        }
+        if (!std::isfinite(row.axial_ratio) || row.axial_ratio <= 0.0 ||
+            !std::isfinite(row.tangential_ratio) || row.tangential_ratio <= 0.0) {
+            throw std::invalid_argument("Actuator blade element velocity ratios must be positive and finite");
+        }
+
+        double const inner_edge = row.radius-0.5*row.width;
+        double const outer_edge = row.radius+0.5*row.width;
+        if (!(inner_edge < row.radius && row.radius < outer_edge) ||
+            !std::isfinite(outer_edge) || outer_edge <= previous_edge ||
+            std::abs(inner_edge-previous_edge) > tolerance) {
+            throw std::invalid_argument("Actuator blade elements must be contiguous from hub to tip");
+        }
+        previous_radius = row.radius;
+        previous_edge = outer_edge;
+    }
+    if (std::abs(previous_edge-p.radius) > tolerance) {
+        throw std::invalid_argument("Actuator blade elements must extend to the tip");
+    }
+    for (auto const& table : p.airfoils) validate_polar(table);
 }
 
 DiskPoint disk_coefficients(Parameters const& p, double omega, double axial)
@@ -118,19 +185,28 @@ void for_disk_points(Parameters const& p, Visit visit)
 }
 
 template <typename Visit>
-void for_blade_sections(Parameters const& p, double angle, Visit visit)
+void for_blade_elements(Parameters const& p, double angle, Visit visit)
 {
-    double const phase = std::remainder(angle,2.0*pi);
-    double const dr = (p.radius-p.hub_radius)/p.radial;
-    for (int blade = 0; blade < p.blades; ++blade) {
-        double const azimuth = phase+2.0*pi*blade/p.blades;
+    bool const disk = p.model == Model::Disk;
+    double const phase = disk ? 0.0 : std::remainder(angle,2.0*pi);
+    double const dr = p.elements.empty() ? (p.radius-p.hub_radius)/p.radial : 0.0;
+    int const directions = disk ? p.azimuthal : p.blades;
+    for (int direction = 0; direction < directions; ++direction) {
+        double const azimuth = disk ? 2.0*pi*(direction+0.5)/p.azimuthal
+                                    : phase+2.0*pi*direction/p.blades;
         double const cy = std::cos(azimuth);
         double const sz = std::sin(azimuth);
-        for (int strip = 0; strip < p.radial; ++strip) {
-            auto const section = blade_section(p,p.hub_radius+(strip+0.5)*dr);
+        auto const visit_element = [&](Element const& element) {
             double const beta_deg = std::remainder(p.pitch_deg,360.0)
-                                  + std::remainder(section.twist_deg,360.0);
-            visit(section,dr,beta_deg,cy,sz);
+                                  + std::remainder(element.twist_deg,360.0);
+            visit(element,beta_deg,cy,sz);
+        };
+        if (p.elements.empty()) {
+            for (int strip = 0; strip < p.radial; ++strip) {
+                visit_element(blade_element(p,p.hub_radius+(strip+0.5)*dr,dr));
+            }
+        } else {
+            for (auto const& element : p.elements) visit_element(element);
         }
     }
 }
@@ -154,11 +230,41 @@ void add_force(Loading& result, Vec const& force, Vec const& velocity)
 
 } // namespace
 
+int radial_count(Parameters const& p)
+{
+    if (p.elements.empty()) return p.radial;
+    if (p.elements.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("Actuator blade element count exceeds the radial count limit");
+    }
+    return static_cast<int>(p.elements.size());
+}
+
+double max_chord(Parameters const& p)
+{
+    double chord = 0.0;
+    if (!p.elements.empty()) {
+        for (auto const& element : p.elements) chord = std::max(chord,element.chord);
+    } else if (!p.sections.empty()) {
+        for (auto const& section : p.sections) chord = std::max(chord,section.chord);
+    } else {
+        chord = p.chord;
+    }
+    return chord;
+}
+
 void validate(Parameters const& p)
 {
     if (!finite(p.center) || !std::isfinite(p.hub_radius) || !std::isfinite(p.radius) ||
-        p.hub_radius < 0.0 || !(p.radius > p.hub_radius) || p.radial < 1) {
+        p.hub_radius < 0.0 || !(p.radius > p.hub_radius) || (p.elements.empty() && p.radial < 1)) {
         throw std::invalid_argument("Actuator needs a finite center and positive rotor span and radial count");
+    }
+
+    if (!p.elements.empty()) {
+        validate_elements(p);
+        return;
+    }
+    if (!p.airfoils.empty()) {
+        throw std::invalid_argument("Actuator airfoils require a blade element table");
     }
 
     switch (p.model) {
@@ -206,19 +312,7 @@ void validate(Parameters const& p)
             throw std::invalid_argument("Actuator blade section table must cover the hub through the tip");
         }
 
-        double previous_alpha = -std::numeric_limits<double>::infinity();
-        for (auto const& row : p.polar) {
-            if (!std::isfinite(row.alpha_deg) || row.alpha_deg <= previous_alpha ||
-                (std::isfinite(previous_alpha) && !std::isfinite(row.alpha_deg-previous_alpha)) ||
-                !std::isfinite(row.cl) || !std::isfinite(row.cd) || row.cd < 0.0) {
-                throw std::invalid_argument(
-                    "Actuator polar needs strictly increasing angles, finite lift and nonnegative drag");
-            }
-            previous_alpha = row.alpha_deg;
-        }
-        if (!p.polar.empty() && (p.polar.front().alpha_deg > -180.0 || p.polar.back().alpha_deg < 180.0)) {
-            throw std::invalid_argument("Actuator polar must cover angles from -180 to 180 degrees");
-        }
+        if (!p.polar.empty()) validate_polar(p.polar);
         break;
     }
     default:
@@ -234,23 +328,23 @@ std::vector<Vec> points(Parameters const& p, double angle)
 
     std::vector<Vec> result;
     result.reserve(point_count(p));
-    if (p.model == Model::Disk) {
+    if (p.model == Model::Disk && p.elements.empty()) {
         for_disk_points(p,[&](double relative_radius, double cy, double sz) {
             double const r = p.radius*relative_radius;
             append_point(result,{p.center[0],p.center[1]+r*cy,p.center[2]+r*sz});
         });
     } else {
         int const chordwise = p.model == Model::Surface ? p.chordwise : 1;
-        for_blade_sections(p,angle,[&](Section const& section, double, double beta_deg, double cy, double sz) {
+        for_blade_elements(p,angle,[&](Element const& element, double beta_deg, double cy, double sz) {
             double const beta = beta_deg*(pi/180.0);
-            double const dx = -section.chord*std::sin(beta);
-            double const dt = section.chord*std::cos(beta);
+            double const dx = -element.chord*std::sin(beta);
+            double const dt = element.chord*std::cos(beta);
             for (int j = 0; j < chordwise; ++j) {
                 double const fraction = (j+0.5)/chordwise-0.5;
                 double const tangent = fraction*dt;
                 append_point(result,{p.center[0]+fraction*dx,
-                                     p.center[1]+section.radius*cy-tangent*sz,
-                                     p.center[2]+section.radius*sz+tangent*cy});
+                                     p.center[1]+element.radius*cy-tangent*sz,
+                                     p.center[2]+element.radius*sz+tangent*cy});
             }
         });
     }
@@ -272,7 +366,7 @@ Loading evaluate(Parameters const& p, double angle, double omega, std::vector<Ve
     Loading result;
     result.fluid_forces.reserve(count);
     std::size_t sample = 0;
-    if (p.model == Model::Disk) {
+    if (p.model == Model::Disk && p.elements.empty()) {
         double const inverse_count = 1.0/count;
         double axial = 0.0;
         for (auto const& u : velocity) axial += u[0]*inverse_count;
@@ -301,7 +395,8 @@ Loading evaluate(Parameters const& p, double angle, double omega, std::vector<Ve
     } else {
         int const chordwise = p.model == Model::Surface ? p.chordwise : 1;
         double const weight = 1.0/chordwise;
-        for_blade_sections(p,angle,[&](Section const& section, double dr, double beta_deg, double cy, double sz) {
+        double const blade_weight = p.model == Model::Disk ? static_cast<double>(p.blades)/p.azimuthal : 1.0;
+        for_blade_elements(p,angle,[&](Element const& element, double beta_deg, double cy, double sz) {
             double axial = 0.0;
             double tangent = 0.0;
             for (int j = 0; j < chordwise; ++j) {
@@ -310,23 +405,25 @@ Loading evaluate(Parameters const& p, double angle, double omega, std::vector<Ve
                 tangent += weight*(-u[1]*sz+u[2]*cy);
             }
 
-            double const counter_rotation = omega*section.radius-tangent;
-            double const speed = std::hypot(axial,counter_rotation);
+            double const corrected_axial = element.axial_ratio*axial;
+            double const counter_rotation = element.tangential_ratio*(omega*element.radius-tangent);
+            double const speed = std::hypot(corrected_axial,counter_rotation);
             if (!std::isfinite(speed)) {
                 throw std::invalid_argument("Actuator relative speed exceeds the finite range");
             }
             Vec fluid_force{};
             if (speed > 0.0) {
-                double const phi_deg = std::atan2(axial,counter_rotation)*(180.0/pi);
+                double const phi_deg = std::atan2(corrected_axial,counter_rotation)*(180.0/pi);
                 double const alpha_deg = std::remainder(phi_deg-beta_deg,360.0);
-                auto const polar = coefficients(p,alpha_deg);
-                double const scale = (0.5*section.chord*dr)*speed;
-                double const rotor_axial = scale*(polar.cl*counter_rotation+polar.cd*axial);
-                double const rotor_tangent = scale*(polar.cl*axial-polar.cd*counter_rotation);
+                auto const& table = element.foil == 0 ? p.polar : p.airfoils[element.foil-1];
+                auto const polar = coefficients(table,alpha_deg);
+                double const scale = (0.5*element.chord*element.width)*speed*blade_weight;
+                double const rotor_axial = scale*(polar.cl*counter_rotation+polar.cd*corrected_axial);
+                double const rotor_tangent = scale*(polar.cl*corrected_axial-polar.cd*counter_rotation);
                 fluid_force = {-weight*rotor_axial,weight*rotor_tangent*sz,-weight*rotor_tangent*cy};
                 // Equal chord weights center the strip load. The tangential chord
                 // offset is collinear with that force, so it adds no shaft moment.
-                result.torque += section.radius*rotor_tangent;
+                result.torque += element.radius*rotor_tangent;
             }
 
             for (int j = 0; j < chordwise; ++j) {

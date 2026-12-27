@@ -1766,17 +1766,21 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             predict_momentum(geometry_plan,walls,dt);
             if (acceleration) MultiFab::Saxpy(predicted,dt,*acceleration,0,0,3,0);
         }
-        predicted.FillBoundary(geometry.periodicity(),false);
+        // In an all-fluid level the predictor only supplies valid cells
+        // to candidate.velocity, whose halos are filled before face carry.
+        if (!bodies.empty()) predicted.FillBoundary(geometry.periodicity(),false);
         // Triangle load stencils stay inside XY and use periodic halos in Z.
         if (shear.recorded) shear.predicted = shaft_shear(predicted);
         if (geometry_plan.observer) geometry_plan.observer->capture(predicted);
         MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
-        for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
-            apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
-                                walls.view(mfi),law);
-            if (sweeping && report.newly_revealed) {
-                release_stencils(candidate.velocity,predicted,mfi,recovery[mfi.LocalIndex()],
-                                 walls.host.front().base);
+        if (!bodies.empty()) {
+            for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
+                apply_interpolation(candidate.velocity,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
+                                    walls.view(mfi),law);
+                if (sweeping && report.newly_revealed) {
+                    release_stencils(candidate.velocity,predicted,mfi,recovery[mfi.LocalIndex()],
+                                     walls.host.front().base);
+                }
             }
         }
         fill_velocity_halos(geometry,candidate.velocity,inlet);
@@ -1946,6 +1950,14 @@ AdvanceReport Advance::advance_bodies(double dt, Motions const& motions)
 
 AdvanceReport Advance::advance_forced(double dt, MultiFab const& acceleration)
 {
+    auto const report = trial_forced(dt,acceleration);
+    accept_trial();
+    return report;
+}
+
+AdvanceReport Advance::trial_forced(double dt, MultiFab const& acceleration)
+{
+    reject_trial();
     if (!impl_->bodies.empty()) throw std::logic_error("Cell acceleration requires an all-fluid IBM level");
     impl_->require_initialized();
     auto const& velocity = impl_->accepted.velocity;
@@ -1957,9 +1969,7 @@ AdvanceReport Advance::advance_forced(double dt, MultiFab const& acceleration)
     if (!acceleration.is_finite(0,3,0)) {
         throw std::invalid_argument("IBM acceleration must be finite in all valid cells");
     }
-    auto const report = impl_->step(false,dt,{},&acceleration);
-    accept_trial();
-    return report;
+    return impl_->step(false,dt,{},&acceleration);
 }
 
 AdvanceReport Advance::trial(double dt, Vec const& displacement, Vec const& wall_velocity,

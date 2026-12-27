@@ -22,6 +22,18 @@ struct Polar {
     double cd;
 };
 
+struct Element {
+    double radius; // Radial midpoint.
+    double width;  // Spanwise length.
+    double chord;
+    double twist_deg;
+    int foil;      // One-based index into airfoils.
+    // Dimensionless multipliers for the sampled axial and relative tangential
+    // velocities used to calculate blade loads.
+    double axial_ratio = 1.0;
+    double tangential_ratio = 1.0;
+};
+
 struct DiskPoint {
     double tsr;
     double ct;
@@ -29,7 +41,7 @@ struct DiskPoint {
 };
 
 // Unit density, fixed +x shaft. Lengths are in the flow's physical units.
-// Section twist adds to the collective pitch. Disk coefficients reference
+// Blade twist adds to the collective pitch. Disk coefficients reference
 // the annular area and disk-averaged axial speed, with signed torque along +x.
 struct Parameters {
     Model model = Model::Line;
@@ -49,6 +61,13 @@ struct Parameters {
     // Signed omega*radius/abs(mean axial velocity), in increasing order.
     // Empty uses disk_ct and disk_cq. Out-of-range TSR uses the nearest endpoint.
     std::vector<DiskPoint> disk_curve;
+    // Increasing contiguous strips from hub to tip.
+    // Together with airfoils, this replaces radial, chord, sections and polar.
+    // The disk uses local blade-element loading in fixed azimuthal sectors
+    // with weights blades/azimuthal instead of disk_ct, disk_cq or disk_curve.
+    std::vector<Element> elements;
+    // Increasing angle in degrees, covering [-180,180] in each table.
+    std::vector<std::vector<Polar>> airfoils;
 };
 
 struct Loading {
@@ -59,6 +78,9 @@ struct Loading {
 };
 
 void validate(Parameters const& parameters);
+// Number of radial quadrature points per blade or disk sector.
+int radial_count(Parameters const& parameters);
+double max_chord(Parameters const& parameters);
 // Angle in radians from +y toward +z. The disk has fixed quadrature points.
 std::vector<Vec> points(Parameters const& parameters, double angle);
 // Supply the accepted flow sampled at points(parameters,angle). Omega is in rad/time.

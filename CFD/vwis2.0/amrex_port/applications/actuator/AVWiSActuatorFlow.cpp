@@ -102,6 +102,53 @@ int restore(Config const& c, std::string const& extra, ibm::Rotor& rotor)
     return step;
 }
 
+// The disk stays fixed. In prescribed-speed mode a blade endpoint predicted
+// for the corrector is also the next accepted sampling geometry.
+class Source {
+public:
+    Source(Config const& config, amrex::Geometry const& geometry)
+        : config_(config), geometry_(geometry) {}
+
+    Loading sample(ibm::Rotor const& rotor, amrex::MultiFab const& velocity)
+    {
+        auto const& p = config_.model;
+        if (!transfer_ || (p.model != Model::Disk && rotor.angle != angle_)) {
+            transfer_.emplace(geometry_,velocity,points(p,rotor.angle),config_.kernel_width);
+            angle_ = rotor.angle;
+        }
+        auto load = evaluate(p,rotor.angle,rotor.omega,transfer_->sample(velocity));
+        if (config_.scale != 1) {
+            for (auto& force : load.fluid_forces) {
+                for (auto& component : force) component *= config_.scale;
+            }
+            for (auto& component : load.rotor_force) component *= config_.scale;
+            load.torque *= config_.scale;
+            load.fluid_power *= config_.scale;
+        }
+        return load;
+    }
+
+    void spread(Loading const& load, amrex::MultiFab& acceleration) const
+    {
+        transfer_->spread(load.fluid_forces,acceleration);
+    }
+
+private:
+    Config const& config_;
+    amrex::Geometry const& geometry_;
+    std::optional<Transfer> transfer_;
+    double angle_ = 0;
+};
+
+ibm::ShaftStep next_shaft(Config const& c, ibm::Rotor const& rotor, int step, double moment)
+{
+    std::optional<double> torque;
+    if (c.inertia > 0 && step >= c.hold_steps) torque = moment;
+    auto next = ibm::advance_shaft(rotor,c.dt,c.inertia,c.generator_damping,torque,c.applied_torque);
+    check_travel(c,next.rotor.omega);
+    return next;
+}
+
 void run()
 {
     auto const c = read_config();
@@ -114,6 +161,8 @@ void run()
     amrex::DistributionMapping const distribution(boxes);
     ibm::Advance flow(geometry,boxes,distribution,c.flow);
     amrex::MultiFab acceleration(boxes,distribution,3,0);
+    amrex::MultiFab predicted_force;
+    if (c.correct_loads) predicted_force.define(boxes,distribution,3,0);
     ibm::ShaftStep shaft{c.rotor};
     ibm::AdvanceReport report{};
     int start = 0;
@@ -129,30 +178,31 @@ void run()
         check_io(!IOProcessor() || std::filesystem::create_directory(c.plot_dir,error),c.plot_dir);
     }
     History history(c.output);
-    std::optional<Transfer> transfer;
+    Source source(c,geometry);
     for (int step = start; step <= c.steps; ++step) {
         // Recompute loads from the accepted velocity and rotor pose. Restart
         // duplicates this evaluation only, without writing the endpoint twice.
         auto const& rotor = shaft.rotor;
-        if (!transfer || c.model.model != Model::Disk) {
-            transfer.emplace(geometry,flow.velocity(),points(c.model,rotor.angle));
-        }
-        auto load = evaluate(c.model,rotor.angle,rotor.omega,transfer->sample(flow.velocity()));
-        for (auto& force : load.fluid_forces) for (auto& component : force) component *= c.scale;
-        for (auto& component : load.rotor_force) component *= c.scale;
-        load.torque *= c.scale;
-        load.fluid_power *= c.scale;
+        auto const load = source.sample(rotor,flow.velocity());
         bool const emit = step != start || c.restart.empty();
         bool const plot = emit && c.plot_interval && (step%c.plot_interval == 0 || step == c.steps);
-        if (step < c.steps || plot) transfer->spread(load.fluid_forces,acceleration);
+        if (step < c.steps || plot) source.spread(load,acceleration);
         if (emit) history.append(row(c,step,shaft,load,report.projection));
         if (plot) write_plot(c,step,geometry,flow,acceleration);
         if (step == c.steps) break;
 
-        std::optional<double> torque;
-        if (c.inertia > 0 && step >= c.hold_steps) torque = load.torque;
-        auto const next = ibm::advance_shaft(rotor,c.dt,c.inertia,c.generator_damping,torque,c.applied_torque);
-        check_travel(c,next.rotor.omega);
+        auto next = next_shaft(c,rotor,step,load.torque);
+        if (c.correct_loads) {
+            // Average grid forces after spreading at each pose. Averaging
+            // point forces first would apply both loads at the same angle.
+            flow.trial_forced(c.dt,acceleration);
+            auto const endpoint = source.sample(next.rotor,flow.trial_velocity());
+            source.spread(endpoint,predicted_force);
+            flow.reject_trial();
+            acceleration.mult(0.5,0,3,0);
+            amrex::MultiFab::Saxpy(acceleration,0.5,predicted_force,0,0,3,0);
+            next = next_shaft(c,rotor,step,0.5*load.torque+0.5*endpoint.torque);
+        }
         report = flow.advance_forced(c.dt,acceleration);
         shaft = next;
     }
@@ -177,7 +227,9 @@ int main(int argc, char** argv)
         if (option == "-h" || option == "--help") {
             std::puts("Usage: avwis_actuator_flow cases/actuator/{line,surface,disk}.in [actuator.name=value ...]\n"
                       "Use a new actuator.output path. Optional actuator.plot_dir and actuator.plot_interval\n"
-                      "write AMReX fields. For shaft feedback set actuator.inertia > 0.");
+                      "write AMReX fields. For shaft feedback set actuator.inertia > 0.\n"
+                      "Use actuator.elements with actuator.airfoils for tabulated blade elements.\n"
+                      "Optional actuator.coupling=predict_correct averages both load endpoints.");
             return 0;
         }
     }
