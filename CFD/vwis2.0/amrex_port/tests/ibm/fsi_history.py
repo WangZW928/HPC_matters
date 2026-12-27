@@ -43,7 +43,7 @@ def force(row):
     return row["pressure_force_y"]+row["viscous_force_y"]
 
 
-def audit(path, n):
+def audit(path, n, require_equations=False):
     with path.open(encoding="ascii", newline="") as stream:
         rows = [{k: float(x) for k, x in row.items()} for row in csv.DictReader(stream)]
     check(len(rows) == 6*n+1, f"{path}: truncated history")
@@ -54,6 +54,11 @@ def audit(path, n):
     close(rows[0][y], q_ref, 1.e-15, "initial position")
     close(rows[0][v], v_ref, 1.e-15, "initial velocity")
     displacement_error = velocity_error = max_defect = 0.
+    columns = {f"fsi_{name}_residual_{axis}" for name in ("q", "v") for axis in "xyz"}
+    reported = columns.intersection(rows[0])
+    check(reported == columns or (not reported and not require_equations),
+          f"{path}: incomplete equation residuals")
+    max_q = max_v = 0.
     crossings = []
     for step, row in enumerate(rows):
         check(all(math.isfinite(x) for x in row.values()), "nonfinite FSI response")
@@ -73,6 +78,16 @@ def audit(path, n):
         defect = max(abs((b+speed)/a-row[y]),abs(speed-row[v]))
         close(defect, row["fsi_residual"], 2.e-12, "fixed-point defect")
         max_defect = max(max_defect, defect)
+        if reported:
+            rq = (3*row[y]-4*old[y]+q0-2*dt*row[v])/3
+            acceleration = MU*force(row)-2*DAMP*R*row[v]-R**2*row[y]
+            rv = (3*row[v]-4*old[v]+v0-2*dt*acceleration)/3
+            for name, expected in (("q", rq), ("v", rv)):
+                for axis in "xyz":
+                    value = row[f"fsi_{name}_residual_{axis}"]
+                    close(value, expected if axis == "y" else 0., 2.e-12, "signed BDF2 residual")
+                    check(abs(value) <= TOL, "translation equation above tolerance")
+            max_q, max_v = max(max_q, abs(rq)), max(max_v, abs(rv))
         q0, v0 = old[y], old[v]
         q_ref, v_ref = reference(q_ref,v_ref,force(old),force(row),dt)
         displacement_error = max(displacement_error,abs(q_ref-row[y]))
@@ -93,11 +108,13 @@ def audit(path, n):
                       displacement_amplitude=abs(q), lift_amplitude=abs(lift),
                       lift_phase_rad=phase, position_reference_linf=displacement_error,
                       velocity_reference_linf=velocity_error, max_defect=max_defect,
+                      max_q_residual=max_q if reported else None,
+                      max_v_residual=max_v if reported else None,
                       max_iterations=int(max(r["fsi_iterations"] for r in rows)),
                       mask_events=int(sum(r["newly_covered"]+r["newly_revealed"] for r in rows)))
 
 
-def study(work, exe):
+def study(work, exe, require_equations=False):
     if exe:
         work.mkdir(parents=True)
         run([sys.executable, "-B", str(CASES/"make_cylinder.py"), "cylinder.ucd"],work,"cylinder")
@@ -111,7 +128,7 @@ def study(work, exe):
                  f"ibm.steps={6*n}",f"ibm.dt={PERIOD/n}"]
             with path.with_suffix(".log").open("x") as log:
                 subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True)
-        history[n], result = audit(path,n)
+        history[n], result = audit(path,n,require_equations or exe is not None)
         report["trajectories"].append(result)
     for n in GRID[:-1]:
         output = {"coarse": n, "fine": 2*n}
@@ -126,6 +143,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--exe", type=Path, help="omit to analyze three completed histories")
+    parser.add_argument("--require-equations", action="store_true",
+                        help="reject old histories without the signed BDF2 columns")
     args = parser.parse_args()
-    print(json.dumps(study(args.work.resolve(),args.exe.resolve() if args.exe else None),
+    print(json.dumps(study(args.work.resolve(),args.exe.resolve() if args.exe else None,
+                           args.require_equations),
                      indent=2,allow_nan=False))

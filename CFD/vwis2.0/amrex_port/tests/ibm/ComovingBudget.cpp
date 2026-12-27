@@ -33,11 +33,17 @@ int main(int argc, char** argv)
         out << std::setprecision(17);
         out << "mode,step,time,position_x,position_y,position_z,velocity_x,velocity_y,velocity_z,"
                "pressure_force_x,pressure_force_y,pressure_force_z,viscous_force_x,viscous_force_y,"
-               "viscous_force_z,initial_divergence,divergence,newly_revealed,newly_covered\n";
+               "viscous_force_z,initial_divergence,divergence,newly_revealed,newly_covered,"
+               "momentum_budget_recorded";
+        for (auto stage : {"start","predicted","carried","contracted","implicit","projected"}) {
+            for (char axis : {'x','y','z'}) out << ",momentum_" << stage << '_' << axis;
+        }
+        out << '\n';
         for (int mode : {0,1}) {
             AdvanceOptions options;
             options.mirror_remap = true;
             options.open_sweep = mode == 1;
+            options.momentum_budget = true;
             Advance flow(grid,boxes,mapping,cylinder,options);
             Vec const speed{1.,0.,0.};
             // Two integer translations keep the net binary capacity
@@ -55,7 +61,14 @@ int main(int argc, char** argv)
                 for (auto x : forces.pressure_force) out << ',' << x;
                 for (auto x : forces.viscous_force) out << ',' << x;
                 out << ',' << result.projection.initial_divergence << ',' << result.projection.divergence
-                    << ',' << result.newly_revealed << ',' << result.newly_covered << '\n';
+                    << ',' << result.newly_revealed << ',' << result.newly_covered;
+                auto const& budget = result.momentum_budget;
+                out << ',' << budget.recorded;
+                for (auto const* stage : {&budget.start,&budget.predicted,&budget.carried,
+                                          &budget.contracted,&budget.implicit,&budget.projected}) {
+                    for (auto x : *stage) out << ',' << x;
+                }
+                out << '\n';
             }
         }
     } catch (std::exception const& error) {

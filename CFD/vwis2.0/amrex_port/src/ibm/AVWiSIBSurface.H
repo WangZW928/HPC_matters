@@ -56,7 +56,9 @@ public:
     // True for a transverse triangle intersection strictly between the
     // endpoints. Triangle edges and vertices count, coplanar segments do not.
     // Unlike an inside/outside parity test this detects two crossings too.
-    bool crosses(Vec const& a, Vec const& b) const;
+    // Optionally include only intersections in a closed subinterval of the
+    // segment, given by fractions in [0,1] measured from a toward b.
+    bool crosses(Vec const& a, Vec const& b, double first = 0, double last = 1) const;
 
     /**
      * Use odd parity for closed shells, including points on their boundaries.
@@ -85,7 +87,8 @@ private:
     void find_nearest(std::size_t node, Vec const& q, Hit& hit,
                       long double& distance_squared) const;
     bool ray_parity(std::size_t node, Vec const& q) const;
-    bool segment_crosses(std::size_t node, Vec const& a, Vec const& b) const;
+    bool segment_crosses(std::size_t node, Vec const& a, Vec const& b,
+                         double first, double last) const;
 
     Surface m_surface;
     bool m_closed = true;

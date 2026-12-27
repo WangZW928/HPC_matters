@@ -4,9 +4,11 @@
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Print.H>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -236,6 +238,42 @@ void run(std::string const& dir)
                   std::abs(la.moment[d]-lb.moment[d]) < 1.e-8,"FSI load mismatch");
         }
     };
+    // A stiff position term can leave a resolvable state-to-state defect
+    // below the outer tolerance while the velocity equation still fails it.
+    auto stiff = coupling;
+    stiff.structure.red_vel = 2.e5;
+    stiff.structure_solve = StructureSolve::Direct;
+    auto const guess = solve_structure_trial(stiff.structure,a,dt,la.force,la.moment,
+                                             stiff.structure_solve);
+    control.trial(dt,guess.displacement,guess.velocity);
+    auto const sampled = BodyLoad::total(integrate_loads(grid,blade,guess.displacement,guess.velocity,
+        structure_center(stiff,guess),control.trial_tags(),control.trial_velocity(),
+        control.trial_pressure(),options.viscosity,ShearScheme::LinearFit,{},blade.planar_sheet()));
+    control.reject_trial();
+    auto const raw = solve_structure_trial(stiff.structure,a,dt,sampled.force,sampled.moment,
+                                           stiff.structure_solve);
+    double const outer = structure_residual(guess,raw);
+    double const q = guess.displacement[0], v = guess.velocity[0], r = stiff.structure.red_vel;
+    double const bdf = std::abs((3*v - 2*dt*(stiff.structure.mu_s*sampled.force[0]-r*r*q))/3);
+    stiff.tolerance = 2*outer;
+    check(outer > 0 && bdf > 100*stiff.tolerance,"stiff example did not isolate the equation defect");
+    rejected<std::runtime_error>([&] {
+        couple(retry,grid,blade,options.viscosity,ShearScheme::LinearFit,stiff,dt,a,la);
+    },"equation defect accepted despite exceeding the coupling tolerance");
+    check(!retry.has_trial(),"equation failure retained candidate");
+    compare(control,retry);
+    same();
+
+    auto nonfinite = la;
+    nonfinite.force[0] = std::numeric_limits<double>::infinity();
+    rejected<std::invalid_argument>([&] {
+        solve(retry,a,nonfinite);
+    },"nonfinite structural input accepted");
+    check(!retry.has_trial() && std::isinf(nonfinite.force[0]) &&
+          nonfinite.moment == la.moment,"nonfinite failure exposed candidate");
+    compare(control,retry);
+    same();
+
     bool exhausted = false;
     try {
         solve(retry,a,la);

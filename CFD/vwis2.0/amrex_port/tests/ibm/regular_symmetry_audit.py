@@ -128,10 +128,41 @@ def refinement(command, work, reference, refresh):
     return result
 
 
+def drag_series(command, work, grids):
+    """Compare equal grid ratios without requiring an uncorrected reference run."""
+    steps = 24
+    levels = [(n, steps) for n in grids]
+    result = {}
+    for refresh, mode in enumerate(("frozen", "refresh")):
+        history = {}
+        for n, count in levels:
+            name = f"{mode}-{n}"
+            params = dict(OPTIONS, regular_symmetry=1, regular_refresh=refresh, output=name+".csv",
+                          n_cell=f"{6*n} {4*n} {n//2}", max_grid_size=64, steps=count, dt=END/count)
+            run(command+[str(CASE)]+[f"ibm.{k}={v}" for k, v in params.items()], work, name)
+            history[n, count] = inspect(work/params["output"], n, count, "legacy_cn", refresh=bool(refresh))
+        entry = compare(history, "space", levels=levels)
+        entry["checks"] = [history[level][0] for level in levels]
+        result[mode] = entry
+        print(mode, "Cd", entry["trace_rms"]["Cd"], flush=True)
+    decreases = all(entry["trace_rms"]["Cd"]["trend"] == "decreasing_difference"
+                    for entry in result.values())
+    result["drag_decreases"] = decreases
+    with (work/"drag.json").open("x") as out:
+        json.dump(result, out, allow_nan=False, indent=2)
+        out.write("\n")
+    return decreases
+
+
 def audit(args, work):
     prefix = [] if args.ranks == 1 else ["mpiexec", "-n", str(args.ranks)]
     cmd = prefix+[str(args.exe.resolve())]
     run([sys.executable, "-B", str(CASES/"make_cylinder.py"), "cylinder.ucd"], work, "mesh")
+    if args.drag_grids:
+        decreases = drag_series(cmd, work, args.drag_grids)
+        if args.require_drag_decrease:
+            check(decreases, "drag RMS differences must decrease with both forcing updates")
+        return
     controls(cmd, work)
     if args.space:
         check((work/"cylinder.ucd").read_bytes() == (args.reference/"cylinder.ucd").read_bytes(),
@@ -154,11 +185,22 @@ if __name__ == "__main__":
     group.add_argument("--work", type=Path, help="new directory to retain results")
     group.add_argument("--work-root", type=Path, help="parent of a temporary directory")
     parser.add_argument("--ranks", type=int, default=1)
-    parser.add_argument("--space", action="store_true")
+    studies = parser.add_mutually_exclusive_group()
+    studies.add_argument("--space", action="store_true")
+    studies.add_argument("--drag-grids", nargs=3, type=int, metavar=("COARSE", "MIDDLE", "FINE"),
+                         help="run two fixed-window drag series with an equal grid ratio")
+    parser.add_argument("--require-drag-decrease", action="store_true",
+                        help="require decreasing Cd RMS differences in both --drag-grids series")
     parser.add_argument("--reference", type=Path, help="regular_refresh_audit output from this backend")
     args = parser.parse_args()
     if args.ranks < 1 or args.space != bool(args.reference):
         parser.error("use positive ranks and supply --space and --reference together")
+    if args.require_drag_decrease and not args.drag_grids:
+        parser.error("--require-drag-decrease needs --drag-grids")
+    if args.drag_grids:
+        a, b, c = args.drag_grids
+        if not (8 <= a < b < c and a*c == b*b and all(n % 2 == 0 for n in args.drag_grids)):
+            parser.error("use three increasing even resolutions >= 8 with equal refinement ratios")
     if args.work_root:
         with tempfile.TemporaryDirectory(dir=args.work_root.resolve()) as tmp:
             audit(args, Path(tmp))

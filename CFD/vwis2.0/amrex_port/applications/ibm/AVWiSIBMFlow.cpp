@@ -1,16 +1,10 @@
-#include "AVWiSIBAdvance.H"
-#include "AVWiSIBMultiCoupling.H"
-#include "AVWiSIBLoads.H"
-#include "AVWiSIBShaft.H"
-#include "AVWiSIBSurface.H"
-#include "AVWiSIBSurfaceStats.H"
+#include "AVWiSIBMApp.H"
 #include "AVWiSMetricData.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MFParallelFor.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_PlotFileUtil.H>
 #include <AMReX_Print.H>
 
@@ -25,7 +19,6 @@
 #include <locale>
 #include <memory>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -36,392 +29,7 @@ namespace {
 
 using namespace avwis::ibm;
 
-struct Config {
-    std::string surface, output, plot_dir, id;
-    UcdTransform transform;
-    bool thin = false;
-    Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
-    std::array<int,3> n_cell;
-    AdvanceOptions advance;
-    ShearScheme shear_scheme = ShearScheme::LinearFit;
-    LoadScheme load_scheme = LoadScheme::Triangles;
-    int max_grid_size = 16;
-    int plot_interval = 0;
-    int steps;
-    double dt, reference_area;
-    double motion_period = 1;
-    double y_stretch = 0;
-    Rotor rotor{};
-    double inertia = 0;
-    double damping = 0;
-    int rotor_hold_steps = 1;
-    std::optional<CouplingOptions> coupling;
-    StructureState initial{};
-    std::string restart, checkpoint;
-    std::string surface_dir;
-    int surface_interval = 0;
-    SurfaceFormat surface_format = SurfaceFormat::csv;
-};
-
-template <typename T>
-void read_scalar(amrex::ParmParse const& inputs, char const* name, T& value, bool required = true)
-{
-    if (inputs.countval(name) == 1) {
-        inputs.get(name,value);
-    } else if (required || inputs.contains(name)) {
-        throw std::runtime_error(std::string("IBM input requires one value for ibm.")+name);
-    }
-}
-
-template <typename T>
-std::array<T,3> read_vector(amrex::ParmParse const& inputs, char const* name)
-{
-    if (inputs.countval(name) != 3) {
-        throw std::runtime_error(std::string("IBM input requires three values for ibm.")+name);
-    }
-    std::vector<T> values;
-    inputs.getarr(name,values);
-    return {values[0],values[1],values[2]};
-}
-
-bool positive(double value)
-{
-    return std::isfinite(value) && value > 0;
-}
-
-bool has_motion(Vec const& amplitude)
-{
-    return amplitude[0] != 0 || amplitude[1] != 0 || amplitude[2] != 0;
-}
-
-double angular_frequency(Config const& config)
-{
-    return has_motion(config.motion_amplitude) ? 2*std::acos(-1.0)/config.motion_period : 0;
-}
-
-void read_surface_output(Config& config, amrex::ParmParse const& global)
-{
-    if (!global.contains("surface_dir") && !global.contains("surface_interval") &&
-        !global.contains("surface_format")) return;
-    read_scalar(global,"surface_dir",config.surface_dir);
-    read_scalar(global,"surface_interval",config.surface_interval);
-    std::string format = "csv";
-    read_scalar(global,"surface_format",format,false);
-    if (format == "tecplot") config.surface_format = SurfaceFormat::tecplot;
-    else if (format != "csv") throw std::invalid_argument("ibm.surface_format requires csv or tecplot");
-    if (config.surface_interval <= 0 || config.surface_dir.empty() ||
-        config.surface_dir == config.plot_dir || config.surface_dir == config.output ||
-        config.surface_dir == config.checkpoint || config.surface_dir == config.restart) {
-        throw std::invalid_argument("IBM surface output requires a positive interval and a separate directory");
-    }
-    if (global.contains("bodies") || config.thin || config.rotor.enabled || config.coupling ||
-        has_motion(config.motion_amplitude) || config.y_stretch != 0 || config.advance.legacy_regular ||
-        config.advance.legacy_cn || config.advance.mirror_remap || config.advance.viscosity <= 0 ||
-        config.load_scheme != LoadScheme::Triangles) {
-        throw std::invalid_argument("IBM surface statistics require one stationary closed body, positive "
-            "viscosity, uniform fluid projection and triangle loads without mirror remap");
-    }
-    config.advance.surface_statistics = true;
-}
-
-Config read_config(std::string const& name)
-{
-    amrex::ParmParse const global("ibm");
-    amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
-    Config config{};
-    config.id = name.empty() ? "body" : name;
-    read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);
-    if (inputs.contains("offset")) config.transform.offset = read_vector<double>(inputs,"offset");
-    read_scalar(inputs,"surface",config.surface);
-    int thin = 0;
-    read_scalar(inputs,"thin",thin,false);
-    if (thin != 0 && thin != 1) throw std::invalid_argument("IBM thin must be 0 or 1");
-    config.thin = thin != 0;
-    read_scalar(inputs,"output",config.output);
-    config.prob_lo = read_vector<double>(global,"prob_lo");
-    config.prob_hi = read_vector<double>(global,"prob_hi");
-    config.moment_center = read_vector<double>(inputs,"moment_center");
-    // The center is already in grid units and shares the body's translation.
-    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.transform.offset[d];
-    config.n_cell = read_vector<int>(global,"n_cell");
-    if (inputs.contains("motion_amplitude")) {
-        config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
-    }
-    read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
-    read_scalar(global,"max_grid_size",config.max_grid_size,false);
-    read_scalar(global,"y_stretch",config.y_stretch,false);
-    if (!std::isfinite(config.y_stretch) || std::abs(config.y_stretch) >= 1) {
-        throw std::invalid_argument("ibm.y_stretch must be finite and strictly between -1 and 1");
-    }
-    read_scalar(global,"steps",config.steps);
-    read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
-    read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
-    int wallfunction = 0;
-    read_scalar(global,"wallfunction",wallfunction,false);
-    if (wallfunction != 0 && wallfunction != 1) {
-        throw std::invalid_argument("ibm.wallfunction requires 0 or 1");
-    }
-    config.advance.wallfunction = wallfunction != 0;
-    read_scalar(global,"roughness_size",config.advance.roughness_size,false);
-    int remap = 0;
-    read_scalar(global,"mirror_remap",remap,false);
-    if (remap != 0 && remap != 1) throw std::invalid_argument("ibm.mirror_remap requires 0 or 1");
-    config.advance.mirror_remap = remap != 0;
-    int sweep = 0;
-    read_scalar(global,"open_sweep",sweep,false);
-    if (sweep != 0 && sweep != 1) throw std::invalid_argument("ibm.open_sweep requires 0 or 1");
-    if (sweep && !remap) throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
-    config.advance.open_sweep = sweep != 0;
-    if (config.advance.stationary_increment && config.advance.persistent_increment) {
-        throw std::runtime_error("IBM increment modes are mutually exclusive");
-    }
-    if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
-        throw std::runtime_error("IBM stationary_increment requires a fixed body");
-    }
-    read_scalar(global,"dt",config.dt);
-    read_scalar(inputs,"reference_area",config.reference_area);
-    std::string load_scheme = "triangles";
-    read_scalar(global,"load_scheme",load_scheme,false);
-    if (load_scheme == "legacy_faces") {
-        config.load_scheme = LoadScheme::LegacyFaces;
-        if (config.thin) {
-            throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
-        }
-        if (global.contains("shear_scheme")) {
-            throw std::invalid_argument("ibm.shear_scheme is only valid for triangle loads");
-        }
-    } else if (load_scheme != "triangles") {
-        throw std::invalid_argument("ibm.load_scheme requires triangles or legacy_faces");
-    }
-    std::string shear = "linear_fit";
-    read_scalar(global,"shear_scheme",shear,false);
-    if (shear == "quadratic") {
-        config.shear_scheme = ShearScheme::Quadratic;
-    } else if (shear != "linear_fit") {
-        throw std::runtime_error("ibm.shear_scheme requires linear_fit or quadratic");
-    }
-    bool const plot_requested = global.contains("plot_interval") || global.contains("plot_dir");
-    if (plot_requested) {
-        read_scalar(global,"plot_interval",config.plot_interval);
-        read_scalar(global,"plot_dir",config.plot_dir);
-        if (config.plot_interval <= 0 || config.plot_dir.empty()) {
-            throw std::runtime_error("IBM plots require a positive interval and a new plot directory");
-        }
-    }
-    read_scalar(global,"inlet_velocity",config.advance.inlet_velocity,false);
-    read_scalar(global,"viscosity",config.advance.viscosity,false);
-    read_scalar(global,"projection_tolerance",config.advance.projection_tolerance,false);
-    read_scalar(global,"projection_max_iterations",config.advance.projection_max_iterations,false);
-    if (inputs.contains("rotor_omega")) {
-        config.rotor.enabled = true;
-        config.rotor.center = config.moment_center;
-        read_scalar(inputs,"rotor_omega",config.rotor.omega);
-        read_scalar(inputs,"rotor_angle",config.rotor.angle,false);
-        // The same right-handed axis convention is used for rfsi below.
-        // The prescribed shaft defaults to the streamwise x direction.
-        read_scalar(inputs,"rotdir",config.rotor.axis,false);
-        config.rotor.validate();
-        if (config.rotor.axis != 0 && (inputs.contains("rotor_inertia") ||
-            inputs.contains("generator_damping") || inputs.contains("rotor_hold_steps"))) {
-            throw std::invalid_argument("IBM generator and inertia options require the x-axis rotor");
-        }
-        if (has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
-            throw std::runtime_error("IBM rotor requires zero translation and moving-wall mode");
-        }
-        if (inputs.contains("rotor_inertia")) {
-            read_scalar(inputs,"rotor_inertia",config.inertia);
-            read_scalar(inputs,"generator_damping",config.damping,false);
-            read_scalar(inputs,"rotor_hold_steps",config.rotor_hold_steps,false);
-            if (config.rotor_hold_steps < 1) {
-                throw std::runtime_error("IBM rotor_hold_steps must be at least one");
-            }
-            if (!positive(config.inertia) || !std::isfinite(config.damping) || config.damping < 0) {
-                throw std::runtime_error("IBM rotor requires positive inertia and nonnegative damping");
-            }
-        }
-    }
-    int fsi = 0, rfsi = 0;
-    read_scalar(inputs,"fsi",fsi,false);
-    read_scalar(inputs,"rfsi",rfsi,false);
-    if (fsi < 0 || fsi > 1 || rfsi < 0 || rfsi > 1 || (fsi && rfsi)) {
-        throw std::invalid_argument("Choose a translating or rotating FSI body");
-    }
-    int legacy = 0;
-    read_scalar(inputs,"legacy_force_scaling",legacy,false);
-    if (legacy < 0 || legacy > 1 || (legacy && !fsi)) {
-        throw std::invalid_argument("ibm.legacy_force_scaling requires 0 or 1 and can only enable scaling for translation");
-    }
-    if (fsi || rfsi) {
-        if (config.rotor.enabled || has_motion(config.motion_amplitude) || config.advance.stationary_increment) {
-            throw std::invalid_argument("FSI requires a moving wall without prescribed motion");
-        }
-        auto& model = config.coupling.emplace();
-        model.center = config.moment_center;
-        model.legacy_force_scaling = legacy != 0;
-        auto& structure = model.structure;
-        read_scalar(inputs,"mu_s",structure.mu_s);
-        read_scalar(inputs,"damp",structure.damp);
-        read_scalar(inputs,"red_vel",structure.red_vel,fsi != 0);
-        read_scalar(global,"str",model.iterations,false);
-        read_scalar(global,"str_tol",model.tolerance,false);
-        read_scalar(global,"relaxation",model.relaxation,false);
-        read_scalar(global,"aitken",model.aitken,false);
-        if (fsi) {
-            structure.dgf = read_vector<int>(inputs,"dgf");
-            if (inputs.contains("initial_displacement")) {
-                config.initial.displacement = read_vector<double>(inputs,"initial_displacement");
-            }
-            if (inputs.contains("initial_velocity")) {
-                config.initial.velocity = read_vector<double>(inputs,"initial_velocity");
-            }
-            for (int d = 0; d < 3; ++d) {
-                if (!structure.dgf[d] && config.initial.velocity[d] != 0) {
-                    throw std::invalid_argument("Inactive FSI axis has nonzero initial speed");
-                }
-            }
-        } else {
-            read_scalar(inputs,"rotdir",structure.rotation_axis);
-            read_scalar(inputs,"initial_angle",config.initial.angle,false);
-            read_scalar(inputs,"initial_omega",config.initial.omega,false);
-            if (inputs.contains("applied_moment")) {
-                structure.applied_moment = read_vector<double>(inputs,"applied_moment");
-            }
-        }
-        model.validate();
-        if (!config.initial.finite()) throw std::invalid_argument("Non-finite FSI initial state");
-    }
-    std::string projection = "fluid";
-    read_scalar(global,"projection_scheme",projection,false);
-    if (projection == "legacy_regular") {
-        if (config.y_stretch != 0) {
-            throw std::invalid_argument("ibm.y_stretch cannot be combined with legacy_regular");
-        }
-        if (config.load_scheme != LoadScheme::LegacyFaces) {
-            throw std::invalid_argument("legacy_regular requires explicit ibm.load_scheme=legacy_faces");
-        }
-        if (global.contains("bodies") || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude)) {
-            throw std::invalid_argument("legacy_regular requires one fixed body or a single translating FSI body");
-        }
-        config.advance.legacy_regular = true;
-        std::string seed = "uniform";
-        read_scalar(global,"regular_start",seed,false);
-        if (seed != "uniform" && seed != "projected") {
-            throw std::invalid_argument("ibm.regular_start requires uniform or projected");
-        }
-        config.advance.projected_regular_start = seed == "projected";
-    } else if (projection != "fluid") {
-        throw std::invalid_argument("ibm.projection_scheme requires fluid or legacy_regular");
-    } else if (global.contains("regular_start")) {
-        throw std::invalid_argument("ibm.regular_start requires ibm.projection_scheme=legacy_regular");
-    }
-    if (global.contains("legacy_imm")) {
-        if (!config.advance.legacy_regular) {
-            throw std::invalid_argument("ibm.legacy_imm requires ibm.projection_scheme=legacy_regular");
-        }
-        read_scalar(global,"legacy_imm",config.advance.legacy_imm);
-    }
-    std::string momentum = "explicit";
-    read_scalar(global,"momentum_scheme",momentum,false);
-    if (momentum == "legacy_cn") {
-        config.advance.legacy_cn = true;
-        read_scalar(global,"momentum_tolerance",config.advance.momentum_tolerance,false);
-        read_scalar(global,"momentum_max_iterations",config.advance.momentum_max_iterations,false);
-    } else if (momentum != "explicit") {
-        throw std::invalid_argument("ibm.momentum_scheme requires explicit or legacy_cn");
-    } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
-        throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
-    }
-    int les = 0;
-    read_scalar(global,"regular_les",les,false);
-    if (les != 0 && les != 1) throw std::invalid_argument("ibm.regular_les requires 0 or 1");
-    config.advance.regular_les = les != 0;
-    if (global.contains("regular_wall")) {
-        std::string style;
-        read_scalar(global,"regular_wall",style);
-        if (style == "integral") config.advance.regular_wall = RegularWallModel::Integral;
-        else if (style == "power") config.advance.regular_wall = RegularWallModel::Power;
-        else throw std::invalid_argument("ibm.regular_wall requires integral or power");
-    }
-    if (les && (fsi || rfsi)) throw std::invalid_argument("ibm.regular_les requires a stationary body");
-    int symmetry = 0;
-    read_scalar(global,"regular_symmetry",symmetry,false);
-    if (symmetry != 0 && symmetry != 1) throw std::invalid_argument("ibm.regular_symmetry requires 0 or 1");
-    if (symmetry && fsi) throw std::invalid_argument("ibm.regular_symmetry requires a stationary body");
-    config.advance.regular_symmetry = symmetry != 0;
-    int refresh = 0;
-    read_scalar(global,"regular_refresh",refresh,false);
-    if (refresh != 0 && refresh != 1) throw std::invalid_argument("ibm.regular_refresh requires 0 or 1");
-    config.advance.regular_refresh = refresh != 0;
-    if (refresh && fsi) throw std::invalid_argument("ibm.regular_refresh requires a stationary body");
-    if (config.advance.legacy_regular && fsi) {
-        if (!config.advance.legacy_cn || config.advance.projected_regular_start) {
-            throw std::invalid_argument("regular translation requires legacy_cn and uniform startup");
-        }
-        if (has_motion(config.initial.displacement) || has_motion(config.initial.velocity)) {
-            throw std::invalid_argument("regular translation requires zero initial displacement and velocity");
-        }
-        std::string mode;
-        read_scalar(global,"regular_translation",mode,false);
-        if (mode == "moving_wall") {
-            config.advance.regular_translation = RegularTranslation::MovingWall;
-        } else if (mode == "native_replay") {
-            if (config.coupling->iterations != 1) {
-                throw std::invalid_argument("native_replay is diagnostic only and requires ibm.str=1");
-            }
-            config.advance.regular_translation = RegularTranslation::NativeReplay;
-        } else {
-            throw std::invalid_argument("choose ibm.regular_translation=moving_wall or native_replay");
-        }
-    } else if (global.contains("regular_translation")) {
-        throw std::invalid_argument("ibm.regular_translation requires legacy_regular and ibm.fsi=1");
-    }
-    read_scalar(global,"restart",config.restart,false);
-    read_scalar(global,"checkpoint",config.checkpoint,false);
-    if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
-        (global.contains("restart") && config.restart.empty()) ||
-        (!config.restart.empty() && config.restart == config.checkpoint)) {
-        throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
-    }
-    if (sweep && (config.y_stretch != 0 || config.rotor.enabled || rfsi || global.contains("bodies"))) {
-        throw std::invalid_argument("ibm.open_sweep requires a single translating body on a uniform grid");
-    }
-    if (config.y_stretch != 0) {
-        if (global.contains("bodies") || config.thin || config.rotor.enabled ||
-            has_motion(config.motion_amplitude) || config.coupling) {
-            throw std::invalid_argument("ibm.y_stretch requires one stationary closed body without thin mode or FSI");
-        }
-        if (config.advance.wallfunction || config.advance.mirror_remap ||
-            config.load_scheme != LoadScheme::Triangles) {
-            throw std::invalid_argument("ibm.y_stretch requires triangle loads without a wall profile or mirror remap");
-        }
-        if (plot_requested || !config.restart.empty() || !config.checkpoint.empty()) {
-            throw std::invalid_argument("ibm.y_stretch supports CSV output only, without plots or checkpoint/restart");
-        }
-    }
-    double const inlet = config.advance.inlet_velocity;
-    double const force_scale = 0.5*config.reference_area*inlet*inlet;
-    if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
-        config.max_grid_size <= 0 || !positive(config.dt) ||
-        !std::isfinite(config.steps*config.dt) || !positive(config.reference_area) ||
-        (config.rotor.enabled && config.rotor.axis == 0 && !positive(force_scale*inlet)) ||
-        !positive(force_scale) || !positive(config.motion_period) ||
-        !std::isfinite(config.advance.viscosity) || config.advance.viscosity < 0 ||
-        !positive(config.advance.projection_tolerance) || config.advance.projection_max_iterations <= 0) {
-        throw std::runtime_error("Invalid IBM input for time integration, output, material properties or force normalization");
-    }
-    double const omega = angular_frequency(config);
-    for (int d = 0; d < 3; ++d) {
-        double const amplitude = std::abs(config.motion_amplitude[d]);
-        if (config.n_cell[d] <= 0 || !std::isfinite(config.prob_lo[d]) || !std::isfinite(config.prob_hi[d]) ||
-            !positive(config.prob_hi[d]-config.prob_lo[d]) ||
-            !std::isfinite(config.moment_center[d]-amplitude) ||
-            !std::isfinite(config.moment_center[d]+amplitude) || !std::isfinite(amplitude*omega)) {
-            throw std::runtime_error("Invalid IBM Cartesian bounds, cell counts, center or sinusoidal motion");
-        }
-    }
-    read_surface_output(config,global);
-    return config;
-}
+using namespace avwis::ibm::app;
 
 SurfaceSearch load_surface(Config const& config)
 {
@@ -486,123 +94,18 @@ Motion motion_at(Config const& config, double time)
     return motion;
 }
 
-// The driver owns time, force and structural histories. Grid, surface, fluid
-// controls, accepted pose and face fields are covered by Advance::checkpoint.
-struct History {
-    int step = 0;
-    StructureHistory structure;
-    BodyLoad load;
-};
-
-void put_state(std::ostream& os, StructureState const& s)
-{
-    for (double q : s.displacement) os << ' ' << q;
-    for (double v : s.velocity) os << ' ' << v;
-    os << ' ' << s.angle << ' ' << s.omega;
-}
-
-std::string signature(Config const& c)
-{
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << std::setprecision(std::numeric_limits<double>::max_digits10)
-       << "ibm-flow-v1 " << c.dt << ' ' << c.reference_area << ' ' << int(c.shear_scheme)
-       << ' ' << c.motion_period << ' ' << c.rotor.enabled << ' ' << c.rotor.angle
-       << ' ' << c.rotor.omega << ' ' << c.inertia << ' ' << c.damping << ' ' << c.rotor_hold_steps;
-    for (double x : c.moment_center) os << ' ' << x;
-    for (double x : c.motion_amplitude) os << ' ' << x;
-    // Older prescribed rotors always used x. Preserve their signature.
-    if (c.rotor.enabled && c.rotor.axis != 0) os << " prescribed-axis-v1 " << c.rotor.axis;
-    if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
-    if (c.coupling) {
-        auto const& m = *c.coupling;
-        auto const& s = m.structure;
-        os << " fsi " << s.red_vel << ' ' << s.damp << ' ' << s.mu_s << ' ' << s.rotation_axis
-           << ' ' << m.iterations << ' ' << m.tolerance << ' ' << m.relaxation << ' ' << m.aitken;
-        for (int x : s.dgf) os << ' ' << x;
-        for (double x : s.applied_moment) os << ' ' << x;
-        put_state(os,c.initial);
-        if (m.legacy_force_scaling) os << " legacy-force-v1";
-    }
-    return os.str();
-}
-
-std::string save_history(History const& h)
-{
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << std::setprecision(std::numeric_limits<double>::max_digits10)
-       << (h.load.projected_area ? "history-v2 " : "history-v1 ") << h.step;
-    put_state(os,h.structure.accepted);
-    put_state(os,h.structure.previous);
-    for (auto const& v : {h.structure.previous_moment,h.load.force,h.load.moment}) {
-        for (double x : v) os << ' ' << x;
-    }
-    if (h.load.projected_area) {
-        for (double x : *h.load.projected_area) os << ' ' << x;
-    }
-    return os.str();
-}
-
-History restore_history(std::string const& text, Config const& c, BodyMotion const& fluid,
-                        Vec const& area)
-{
-    std::istringstream in(text);
-    in.imbue(std::locale::classic());
-    std::string version;
-    History h;
-    in >> version >> h.step;
-    for (auto p : {&h.structure.accepted,&h.structure.previous}) {
-        for (double& x : p->displacement) in >> x;
-        for (double& x : p->velocity) in >> x;
-        in >> p->angle >> p->omega;
-    }
-    for (auto v : {&h.structure.previous_moment,&h.load.force,&h.load.moment}) {
-        for (double& x : *v) in >> x;
-    }
-    bool const legacy = c.coupling && c.coupling->legacy_force_scaling;
-    if (legacy) {
-        for (double& x : h.load.projected_area.emplace()) in >> x;
-    }
-    if (!in || version != (legacy ? "history-v2" : "history-v1") || h.step < 0 || h.step >= c.steps ||
-        !h.structure.accepted.finite() || !h.structure.previous.finite() ||
-        !detail::finite_structure_vector(h.structure.previous_moment) ||
-        !detail::finite_structure_vector(h.load.force) || !detail::finite_structure_vector(h.load.moment)) {
-        throw std::runtime_error("Invalid IBM history or non-increasing final step");
-    }
-    in >> std::ws;
-    if (!in.eof()) throw std::runtime_error("Trailing IBM history data");
-    if (legacy && *h.load.projected_area != area) {
-        throw std::runtime_error("Legacy FSI projected area disagrees with checkpoint geometry");
-    }
-    if (c.rotor.enabled) {
-        auto const& saved = fluid.rotor;
-        if (!saved.enabled || saved.axis != c.rotor.axis || saved.center != c.rotor.center ||
-            (c.inertia == 0 && saved.omega != c.rotor.omega)) {
-            throw std::runtime_error("IBM checkpoint shaft disagrees with configured rotor");
-        }
-    }
-    if (c.coupling) {
-        auto const& body = h.structure.accepted;
-        auto const r = structure_rotor(*c.coupling,body);
-        auto const& f = fluid.rotor;
-        if (body.displacement != fluid.displacement || body.velocity != fluid.wall_velocity ||
-            r.enabled != f.enabled || r.axis != f.axis || r.angle != f.angle ||
-            r.omega != f.omega || r.center != f.center) {
-            throw std::runtime_error("FSI and fluid checkpoint states disagree");
-        }
-    }
-    return h;
-}
-
 class Csv {
 public:
-    Csv(std::string const& path, Rotor const& rotor, bool fsi, bool legacy, bool thin, LoadScheme method,
-        bool regular, bool cn, RegularTranslation translation)
-        : m_file(nullptr,std::fclose), m_path(path), m_thin(thin),
-          m_faces(method == LoadScheme::LegacyFaces), m_regular(regular), m_cn(cn),
-          m_translation(translation)
+    explicit Csv(Config const& config)
+        : m_file(nullptr,std::fclose), m_path(config.output), m_thin(config.thin),
+          m_faces(config.load_scheme == LoadScheme::LegacyFaces),
+          m_regular(config.advance.legacy_regular), m_cn(config.advance.legacy_cn),
+          m_translation(config.advance.regular_translation),
+          m_translation_residual(config.coupling && config.coupling->structure.rotation_axis < 0),
+          m_budget(config.advance.momentum_budget)
     {
+        auto const& path = config.output;
+        auto const& rotor = config.rotor;
         int error = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
             m_file.reset(std::fopen(path.c_str(),"wx"));
@@ -620,9 +123,9 @@ public:
             header += "xyz"[rotor.axis];
             if (rotor.axis == 0) header += ",aero_power,torque_used,generator_power,tsr,Ct,Cp";
         }
-        if (fsi) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
-        if (legacy) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
-        if (thin) header += ",thin_faces,thin_forced";
+        if (config.coupling) header += ",fsi_iterations,fsi_residual,fsi_angle,fsi_omega";
+        if (config.coupling && config.coupling->legacy_force_scaling) header += ",fsi_area_x,fsi_area_y,fsi_area_z";
+        if (m_thin) header += ",thin_faces,thin_forced";
         if (m_faces) header += ",native_raw_moment_x,native_raw_moment_y,native_raw_moment_z";
         if (m_regular) {
             header += ",regular_projected,regular_rejected_stencils,regular_raw_flux,regular_selected_area,"
@@ -630,6 +133,18 @@ public:
         }
         if (m_cn) header += ",momentum_iterations,momentum_residual";
         if (m_translation != RegularTranslation::Disabled) header += ",regular_native_replay";
+        if (m_translation_residual) {
+            header += ",fsi_q_residual_x,fsi_q_residual_y,fsi_q_residual_z"
+                      ",fsi_v_residual_x,fsi_v_residual_y,fsi_v_residual_z";
+        }
+        if (m_budget) {
+            header += ",momentum_budget_recorded";
+            for (auto stage : {"start","predicted","carried","contracted","implicit","projected"}) {
+                for (char axis : {'x','y','z'}) {
+                    header += std::string(",momentum_")+stage+"_"+axis;
+                }
+            }
+        }
         write(header+"\n");
     }
 
@@ -695,6 +210,20 @@ public:
             if (m_translation != RegularTranslation::Disabled) {
                 out << ',' << (m_translation == RegularTranslation::NativeReplay);
             }
+            if (m_translation_residual) {
+                vector(report.translation_residual.displacement);
+                vector(report.translation_residual.velocity);
+            }
+            if (m_budget) {
+                auto const& budget = state.momentum_budget;
+                out << ',' << budget.recorded;
+                vector(budget.start);
+                vector(budget.predicted);
+                vector(budget.carried);
+                vector(budget.contracted);
+                vector(budget.implicit);
+                vector(budget.projected);
+            }
             out << '\n';
             row = out.str();
         }
@@ -733,6 +262,8 @@ private:
     bool m_regular;
     bool m_cn;
     RegularTranslation m_translation;
+    bool m_translation_residual;
+    bool m_budget;
 };
 
 void create_output_directory(std::string const& path, std::string const& kind)
@@ -779,58 +310,6 @@ void write_plot(Config const& config, amrex::Geometry const& geometry, Advance c
     filename.imbue(std::locale::classic());
     filename << config.plot_dir << "/plt" << std::setfill('0') << std::setw(5) << step;
     WriteSingleLevelPlotfile(filename.str(),plot,{"u","v","w","p","ib_tag","div"},geometry,time,step);
-}
-
-std::vector<Config> read_bodies()
-{
-    amrex::ParmParse const global("ibm");
-    std::vector<std::string> names;
-    if (global.contains("bodies")) {
-        global.getarr("bodies",names);
-        if (names.size() < 2) throw std::invalid_argument("ibm.bodies requires at least two names");
-    } else {
-        names.emplace_back();
-    }
-    std::vector<Config> result;
-    std::set<std::string> ids, paths;
-    for (auto const& name : names) {
-        if ((names.size() > 1 && name.empty()) || !ids.insert(name).second ||
-            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-                != std::string::npos) {
-            throw std::invalid_argument("IBM body names must be distinct identifiers");
-        }
-        auto c = read_config(name);
-        if (!paths.insert(c.output).second) throw std::invalid_argument("IBM bodies require distinct outputs");
-        result.push_back(std::move(c));
-    }
-    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
-    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
-    return result;
-}
-
-std::string pack(std::vector<std::string> const& parts)
-{
-    if (parts.size() == 1) return parts.front();
-    std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text << "bodies-v1";
-    for (auto const& entry : parts) text << ' ' << std::quoted(entry);
-    return text.str();
-}
-
-std::vector<std::string> unpack(std::string const& text, std::size_t count)
-{
-    if (count == 1) return {text};
-    std::istringstream input(text);
-    input.imbue(std::locale::classic());
-    std::string version;
-    input >> version;
-    std::vector<std::string> parts(count);
-    for (auto& entry : parts) input >> std::quoted(entry);
-    if (!input || version != "bodies-v1") throw std::runtime_error("Invalid IBM body histories");
-    input >> std::ws;
-    if (!input.eof()) throw std::runtime_error("Trailing IBM body histories");
-    return parts;
 }
 
 void run()
@@ -932,12 +411,7 @@ void run()
     }
     std::vector<Csv> outputs;
     outputs.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        auto const& c = configs[i];
-        outputs.emplace_back(c.output,c.rotor,c.coupling.has_value(),
-                             models[i].legacy_force_scaling,c.thin,c.load_scheme,c.advance.legacy_regular,
-                             c.advance.legacy_cn,c.advance.regular_translation);
-    }
+    for (auto const& c : configs) outputs.emplace_back(c);
     double const inlet = config.advance.inlet_velocity;
     std::vector<BodyMotion> prescribed(count);
     for (int step = first; ; ++step) {
@@ -964,6 +438,9 @@ void run()
             auto const area = need_areas ? advance.body_projected_areas() : std::vector<Vec>{};
             for (std::size_t i = 0; i < count; ++i) {
                 loads[i] = BodyLoad::total(report.loads[i]);
+                // Only the force seeding the first weak predictor changes.
+                // A step-zero restart must carry this same seed.
+                if (configs[i].viscous_start) loads[i].force = report.loads[i].viscous_force;
                 if (models[i].legacy_force_scaling) loads[i].projected_area = area[i];
             }
         } else {
@@ -975,7 +452,8 @@ void run()
             auto const& state = advance.body_motions()[i];
             Motion motion{c.moment_center,state.displacement,state.wall_velocity};
             for (int d = 0; d < 3; ++d) motion.position[d] += state.displacement[d];
-            CouplingReport const one{report.flow,report.loads[i],report.iterations,report.residual};
+            CouplingReport const one{report.flow,report.loads[i],report.iterations,report.residual,
+                step == 0 ? TranslationResidual{} : report.translation_residuals.at(i)};
             double const scale = 0.5*c.reference_area*inlet*inlet;
             double const radius = std::sqrt(c.reference_area/std::acos(-1.0));
             outputs[i].append(step,time,motion,one,scale,inlet,radius,shafts[i],
@@ -1001,6 +479,19 @@ void run()
 
 int main(int argc, char** argv)
 {
+    for (int i = 1; i < argc; ++i) {
+        std::string const option(argv[i]);
+        if (option == "-h" || option == "--help") {
+            std::puts("Usage: avwis_ibm_flow inputs [ibm.name=value ...]\n"
+                      "Generate the surface in a fresh working directory with cases/ibm/make_cylinder.py\n"
+                      "or make_rotor.py. Relative paths use the working directory.\n"
+                      "Examples in cases/ibm: static_cylinder.in, fsi_cylinder.in, tandem.in, rotor.in\n"
+                      "ibm.steps is the final absolute step. ibm.restart reads a checkpoint directory.\n"
+                      "Use new, distinct paths for ibm.output, ibm.checkpoint and plot/surface directories.\n"
+                      "For named bodies use ibm.<name>.output. See cases/ibm/README.md.");
+            return 0;
+        }
+    }
     amrex::Initialize(argc,argv);
     int status = 0;
     try {

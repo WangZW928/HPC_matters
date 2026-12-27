@@ -14,6 +14,7 @@ struct MultiCouplingReport {
     std::vector<Loads> loads;
     int iterations = 0;
     double residual = 0;
+    std::vector<TranslationResidual> translation_residuals{};
 };
 
 namespace detail {
@@ -63,10 +64,6 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
         throw std::invalid_argument("FSI requires one set of inputs per IBM body");
     }
     auto const& common = options.front();
-    auto const structure_step = [&](std::size_t i, BodyLoad const& input) {
-        return structure_trial(options[i].structure,history[i],dt,
-                               input.structure_force(options[i].legacy_force_scaling),input.moment);
-    };
     bool need_areas = false;
     auto motions = prescribed;
     std::vector<Vec> centers(count);
@@ -80,7 +77,7 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
         need_areas = need_areas || option.legacy_force_scaling;
         aitken.emplace_back(common.relaxation,std::min(0.1,common.relaxation));
         if (detail::active_body(option.structure)) {
-            guess[i] = structure_step(i,load[i]);
+            guess[i] = detail::coupled_structure_trial(option,history[i],dt,load[i]);
         } else {
             auto const& p = prescribed[i];
             guess[i] = {p.displacement,p.wall_velocity,p.rotor.angle,p.rotor.omega};
@@ -88,6 +85,7 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
     }
 
     MultiCouplingReport result;
+    result.translation_residuals.resize(count);
     std::vector<BodyLoad> actual(count);
     try {
         for (int k = 0; k < common.iterations; ++k) {
@@ -101,15 +99,20 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
             auto const areas = need_areas ? flow.trial_body_projected_areas() : std::vector<Vec>{};
             result.iterations = k+1;
             result.residual = 0;
+            double translation_norm = 0;
             for (std::size_t i = 0; i < count; ++i) {
                 actual[i] = BodyLoad::total(result.loads[i]);
                 auto const& structure = options[i].structure;
                 if (!detail::active_body(structure)) continue;
                 if (options[i].legacy_force_scaling) actual[i].projected_area = areas[i];
-                raw[i] = structure_step(i,actual[i]);
-                result.residual = std::max(result.residual,structure_residual(guess[i],raw[i]));
+                auto const correction = detail::correct_structure(options[i],history[i],dt,
+                                                                  guess[i],load[i],actual[i]);
+                raw[i] = correction.raw;
+                result.residual = std::max(result.residual,correction.residual);
+                result.translation_residuals[i] = correction.translation;
+                translation_norm = std::max(translation_norm,correction.translation.norm());
             }
-            if (common.iterations == 1 || result.residual <= common.tolerance) {
+            if (detail::coupling_converged(common,result.residual,translation_norm)) {
                 // Stage all history shifts before the fluid commit. Afterwards
                 // both swaps are nonthrowing, including on a weak step.
                 auto next = history;

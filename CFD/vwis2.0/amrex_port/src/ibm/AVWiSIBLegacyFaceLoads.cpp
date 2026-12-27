@@ -19,7 +19,8 @@ namespace avwis::ibm {
 LegacyFaceLoads legacy_face_loads(amrex::Geometry const& geometry, Vec const& moment_center,
                                   amrex::MultiFab const& tags, amrex::MultiFab const& velocity,
                                   amrex::MultiFab const& pressure, double viscosity,
-                                  amrex::iMultiFab const* owners, int body)
+                                  amrex::iMultiFab const* owners, int body,
+                                  std::optional<double> periodic_z_midpoint)
 {
     using namespace amrex;
     Box const domain = geometry.Domain();
@@ -49,6 +50,21 @@ LegacyFaceLoads legacy_face_loads(amrex::Geometry const& geometry, Vec const& mo
         area[d] = h[(d+1)%3]*h[(d+2)%3];
         if (!std::isfinite(center[d]) || !(h[d] > 0) || !std::isfinite(area[d]) || !(area[d] > 0)) {
             throw std::invalid_argument("Invalid moment center or grid in legacy face loads");
+        }
+    }
+
+    bool const unwrap = periodic_z_midpoint.has_value();
+    Real const period = geometry.ProbLength(2);
+    Real wrapped_midpoint = 0, midpoint_to_center = 0;
+    if (unwrap) {
+        if (!(period > 0) || !std::isfinite(period)) {
+            throw std::invalid_argument("Invalid Z period in legacy face loads");
+        }
+        wrapped_midpoint = std::fmod(*periodic_z_midpoint-lower[2],period);
+        if (wrapped_midpoint < 0) wrapped_midpoint += period;
+        midpoint_to_center = *periodic_z_midpoint-moment_center[2];
+        if (!std::isfinite(wrapped_midpoint) || !std::isfinite(midpoint_to_center)) {
+            throw std::invalid_argument("Invalid periodic body midpoint in legacy face loads");
         }
     }
 
@@ -98,6 +114,15 @@ LegacyFaceLoads legacy_face_loads(amrex::Geometry const& geometry, Vec const& mo
                     Real const signed_area = side*area[d];
                     Real arm[] = {offset[0],offset[1],offset[2]};
                     arm[d] += 0.5*side*h[d];
+                    if (unwrap) {
+                        // Select the periodic image independently of the requested center.
+                        Real const z = (cell[2]-domain.smallEnd(2)+0.5)*h[2]
+                                       + (d == 2 ? 0.5*side*h[2] : 0);
+                        Real dz = z-wrapped_midpoint;
+                        if (dz >= 0.5*period) dz -= period;
+                        if (dz < -0.5*period) dz += period;
+                        arm[2] = midpoint_to_center+dz;
+                    }
                     totals[12+d] += area[d];
                     for (int c = 0; c < 3; ++c) {
                         Real const fp = c == d ? -p(q)*signed_area : 0;

@@ -3,6 +3,8 @@
 
 #include "AVWiSIBLoads.H"
 
+#include <optional>
+
 namespace amrex { class iMultiFab; }
 
 namespace avwis::ibm {
@@ -23,10 +25,14 @@ struct LegacyFaceLoads {
 // inter-box and periodic ghost layer. Nonperiodic walls must be separated
 // from the forced layer. With ownership, filter only the current forced cell.
 // Always use the shared tags for neighbors. Body indices start at zero.
+// For a compact body spanning the seam, supply its unwrapped world-frame Z
+// bounds midpoint to choose each face's periodic image for the moment arm.
+// Without a midpoint, use physical-domain face coordinates as in FSI.C.
 LegacyFaceLoads legacy_face_loads(amrex::Geometry const& geometry, Vec const& moment_center,
                                   amrex::MultiFab const& tags, amrex::MultiFab const& velocity,
                                   amrex::MultiFab const& pressure, double viscosity,
-                                  amrex::iMultiFab const* owners = nullptr, int body = 0);
+                                  amrex::iMultiFab const* owners = nullptr, int body = 0,
+                                  std::optional<double> periodic_z_midpoint = std::nullopt);
 
 } // namespace avwis::ibm
 #endif

@@ -84,6 +84,21 @@ struct AdvanceOptions {
     // Experimental translating body only. Requires mirror_remap. Smooth
     // image changes and transfer relative momentum when centers switch.
     bool open_sweep = false;
+    // Record solver-stage fluid momenta on positive-time mirror_remap steps.
+    bool momentum_budget = false;
+};
+
+struct MomentumBudget {
+    // Unit density, current fluid mask (including forced cells), globally
+    // summed. The first two values use cell velocities. The next three use
+    // the reconstruction on each face field at the indicated stage.
+    bool recorded = false;
+    Vec start{};
+    Vec predicted{};
+    Vec carried{};    // Predictor increments carried to faces.
+    Vec contracted{}; // Old wall-relative face flux contracted.
+    Vec implicit{};   // Mirror trace weighted, before pressure projection.
+    Vec projected{};  // Projected faces, reconstructed to cell centers.
 };
 
 struct AdvanceReport {
@@ -108,6 +123,7 @@ struct AdvanceReport {
     double regular_net = 0;
     int momentum_iterations = 0;
     double momentum_residual = 0;
+    MomentumBudget momentum_budget{};
 };
 
 // Single-level Cartesian incompressible flow with independent,

@@ -24,6 +24,7 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_GpuMemory.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_Reduce.H>
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -330,7 +332,10 @@ struct detail::AdvanceImpl {
     void prepare_velocity(GeometryPlan const& geometry_plan, std::vector<Recovery> const& recovery,
                           WallTable const& walls, WallLaw law);
     void predict_momentum(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
-    void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
+    void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt,
+                          bool record_momentum);
+    void record_before_projection(GeometryPlan const& geometry_plan, MomentumBudget& budget) const;
+    Vec record_after_reconstruction(GeometryPlan const& geometry_plan) const;
     void reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls);
     bool sweep_active(GeometryPlan const& geometry_plan) const noexcept
     {
@@ -363,6 +368,7 @@ struct detail::AdvanceImpl {
     State accepted;
     State candidate;
     FaceFlux mobility;
+    FaceFlux budget_flux;
     MultiFab start;
     MultiFab predicted;
     std::unique_ptr<GeometryPlan> plan;
@@ -457,6 +463,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.open_sweep && !options.mirror_remap) {
         throw std::invalid_argument("IBM open_sweep requires mirror_remap");
     }
+    if (options.momentum_budget && !options.mirror_remap) {
+        throw std::invalid_argument("IBM momentum_budget requires mirror_remap");
+    }
     if (options.mirror_remap &&
         (bodies.size() != 1 || bodies.front().thin || options.wallfunction || options.viscosity <= 0 ||
          options.stationary_increment || options.persistent_increment)) {
@@ -512,6 +521,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     if (options.mirror_remap) {
         for (int d = 0; d < 3; ++d) mobility[d].define(candidate.flux[d].boxArray(),mapping,1,0);
+    }
+    if (options.momentum_budget) {
+        for (int d = 0; d < 3; ++d) budget_flux[d].define(candidate.flux[d].boxArray(),mapping,2,0);
     }
     start.define(cells,mapping,3,image_radius);
     predicted.define(cells,mapping,3,image_radius);
@@ -1178,7 +1190,8 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
     }
 }
 
-void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt)
+void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls,
+                                           Real dt, bool record_momentum)
 {
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
@@ -1219,12 +1232,18 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                                         : amrex::Array4<Real const>{};
             const auto old_distance = remap && advance_existing ? plan->distance.const_array(mfi) : distance;
             const auto factor = remap ? mobility[d].array(mfi) : amrex::Array4<Real>{};
-            amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            // Pass the optional output explicitly. CUDA 11.8 cannot first
+            // capture an extended-lambda variable inside an if constexpr.
+            auto const flux_at = [=] AMREX_GPU_DEVICE(int i, int j, int k, auto record,
+                                                      amrex::Array4<Real> const& budget) noexcept {
+                constexpr bool recording = decltype(record)::value;
                 const IntVect right(i,j,k);
                 auto left = right;
                 --left[d];
                 Real integrated;
                 Real inverse = 1;
+                Real carried = 0, contracted = 0;
+                bool weighted_face = false;
                 if (d == 0 && i == lo[0]) {
                     integrated = face_area*inlet;
                 } else if (d == 0 && i == hi[0] + 1) {
@@ -1265,6 +1284,12 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                         ? old_flux(right)-removed
                           +face_area*(velocity-Real(0.5)*(before(left,d)+before(right,d)))
                         : face_area*velocity;
+                    if constexpr (recording) {
+                        carried = old_flux(right)
+                                + face_area*(velocity-Real(0.5)*(before(left,d)+before(right,d)));
+                        contracted = integrated;
+                        weighted_face = true;
+                    }
                     if (gap < band) {
                         // Both halves of the face dual volume contribute an
                         // implicit rate nu*max(1/d-1/band,0)^2. Multiply the
@@ -1309,10 +1334,94 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                 // The advector is complete. Each valid face now replaces
                 // only its own beta with the inverse used by projection.
                 if (remap) factor(right) = inverse;
-            });
+                if constexpr (recording) {
+                    budget(right,0) = weighted_face ? carried : integrated;
+                    budget(right,1) = weighted_face ? contracted : integrated;
+                }
+            };
+            if (record_momentum) {
+                auto const budget = budget_flux[d].array(mfi);
+                amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    flux_at(i,j,k,std::true_type{},budget);
+                });
+            } else {
+                amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    flux_at(i,j,k,std::false_type{},amrex::Array4<Real>{});
+                });
+            }
         }
         candidate.flux[d].OverrideSync(geometry.periodicity());
+        if (record_momentum) budget_flux[d].OverrideSync(geometry.periodicity());
     }
+}
+
+void detail::AdvanceImpl::record_before_projection(GeometryPlan const& geometry_plan,
+                                                    MomentumBudget& budget) const
+{
+    using Sum = amrex::ReduceOpSum;
+    amrex::ReduceOps<Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum> reduce;
+    amrex::ReduceData<double,double,double, double,double,double, double,double,double,
+                      double,double,double, double,double,double> data(reduce);
+    using Tuple = decltype(data)::Type;
+    const auto face_area = area;
+    for (amrex::MFIter mfi(geometry_plan.tags,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const auto tags = geometry_plan.tags.const_array(mfi);
+        const auto u0 = start.const_array(mfi);
+        const auto u1 = predicted.const_array(mfi);
+        const auto saved = face_views(budget_flux,mfi);
+        const auto implicit = face_views(candidate.flux,mfi);
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
+            const IntVect p(i,j,k);
+            if (tags(p) == solid_cell) return {};
+            Vector carried, contracted, weighted;
+            for (int d = 0; d < 3; ++d) {
+                auto upper = p;
+                ++upper[d];
+                carried[d] = Real(0.5)*(saved[d](p,0) + saved[d](upper,0))/face_area[d];
+                contracted[d] = Real(0.5)*(saved[d](p,1) + saved[d](upper,1))/face_area[d];
+                weighted[d] = Real(0.5)*(implicit[d](p) + implicit[d](upper))/face_area[d];
+            }
+            return {u0(p,0),u0(p,1),u0(p,2), u1(p,0),u1(p,1),u1(p,2),
+                    carried[0],carried[1],carried[2], contracted[0],contracted[1],contracted[2],
+                    weighted[0],weighted[1],weighted[2]};
+        });
+    }
+    const auto totals = data.value();
+    const double volume = spacing[0]*spacing[1]*spacing[2];
+    double sums[]{amrex::get<0>(totals),amrex::get<1>(totals),amrex::get<2>(totals),
+                  amrex::get<3>(totals),amrex::get<4>(totals),amrex::get<5>(totals),
+                  amrex::get<6>(totals),amrex::get<7>(totals),amrex::get<8>(totals),
+                  amrex::get<9>(totals),amrex::get<10>(totals),amrex::get<11>(totals),
+                  amrex::get<12>(totals),amrex::get<13>(totals),amrex::get<14>(totals)};
+    amrex::ParallelDescriptor::ReduceRealSum(sums,15);
+    for (int d = 0; d < 3; ++d) {
+        budget.start[d] = volume*sums[d];
+        budget.predicted[d] = volume*sums[3+d];
+        budget.carried[d] = volume*sums[6+d];
+        budget.contracted[d] = volume*sums[9+d];
+        budget.implicit[d] = volume*sums[12+d];
+    }
+}
+
+Vec detail::AdvanceImpl::record_after_reconstruction(GeometryPlan const& geometry_plan) const
+{
+    using Sum = amrex::ReduceOpSum;
+    amrex::ReduceOps<Sum,Sum,Sum> reduce;
+    amrex::ReduceData<double,double,double> data(reduce);
+    using Tuple = decltype(data)::Type;
+    for (amrex::MFIter mfi(candidate.velocity,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const auto tags = geometry_plan.tags.const_array(mfi);
+        const auto velocity = candidate.velocity.const_array(mfi);
+        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
+            if (tags(i,j,k) == solid_cell) return {};
+            return {velocity(i,j,k,0),velocity(i,j,k,1),velocity(i,j,k,2)};
+        });
+    }
+    const auto totals = data.value();
+    const double volume = spacing[0]*spacing[1]*spacing[2];
+    double sums[]{amrex::get<0>(totals),amrex::get<1>(totals),amrex::get<2>(totals)};
+    amrex::ParallelDescriptor::ReduceRealSum(sums,3);
+    return {volume*sums[0],volume*sums[1],volume*sums[2]};
 }
 
 void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls)
@@ -1655,7 +1764,10 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
                 throw std::runtime_error("Invalid IBM wall profile or roughness_size outside the logarithmic range");
             }
         }
-        provisional_flux(geometry_plan,walls,dt);
+        auto& budget = report.momentum_budget;
+        budget.recorded = options.momentum_budget && !initialize;
+        provisional_flux(geometry_plan,walls,dt,budget.recorded);
+        if (budget.recorded) record_before_projection(geometry_plan,budget);
 
         candidate.pressure.setVal(0);
         report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
@@ -1663,6 +1775,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
                                            options.projection_max_iterations,geometry_plan.cuts.get(),
                                            options.mirror_remap ? &mobility : nullptr,metric);
         reconstruct(geometry_plan,walls);
+        if (budget.recorded) budget.projected = record_after_reconstruction(geometry_plan);
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     if (options.legacy_cn) {
@@ -1962,6 +2075,30 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
     if (reference_centers.size() != bodies.size()) {
         throw std::invalid_argument("IBM loads require one reference moment center per body");
     }
+    std::vector<PlacedLoadSurface> surfaces;
+    if (!metric && method == LoadScheme::Triangles) {
+        surfaces.reserve(bodies.size());
+        double const period = geometry.ProbLength(2);
+        for (std::size_t id = 0; id < bodies.size(); ++id) {
+            auto const& motion = motions[id];
+            auto const& rotor = motion.rotor;
+            auto const& box = bounds[id];
+            Vec lower, upper;
+            for (int d = 0; d < 3; ++d) {
+                if (rotor.enabled && rotor.axis != d) {
+                    // The same validated swept disk encloses the accepted and trial poses.
+                    lower[d] = rotor.center[d]-accepted_radii[id];
+                    upper[d] = rotor.center[d]+accepted_radii[id];
+                } else {
+                    lower[d] = box.lower[d]+motion.displacement[d];
+                    upper[d] = box.upper[d]+motion.displacement[d];
+                }
+            }
+            bool const spans_period = (!rotor.enabled || rotor.axis == 2) &&
+                                      box.upper[2]-box.lower[2] >= period;
+            surfaces.push_back({*bodies[id].surface,lower,upper,motion.displacement,rotor,spans_period});
+        }
+    }
     std::vector<Loads> results;
     results.reserve(bodies.size());
     for (std::size_t id = 0; id < bodies.size(); ++id) {
@@ -1977,13 +2114,20 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
                 if (bodies[id].thin) {
                     throw std::invalid_argument("legacy_faces requires a resolved solid interior");
                 }
+                // A compact body's periodic image follows its geometry, even
+                // when the requested moment center is off the body.
+                std::optional<double> midpoint;
+                auto const& box = bounds[id];
+                if ((!motion.rotor.enabled || motion.rotor.axis == 2) &&
+                    box.upper[2]-box.lower[2] < geometry.ProbLength(2)) {
+                    midpoint = 0.5*(box.lower[2]+box.upper[2])+motion.displacement[2];
+                }
                 auto const face = legacy_face_loads(geometry,center,geometry_plan.tags,state.velocity,
-                    state.pressure,options.viscosity,geometry_plan.owner.get(),static_cast<int>(id));
+                    state.pressure,options.viscosity,geometry_plan.owner.get(),static_cast<int>(id),midpoint);
                 results.push_back(face.cartesian);
             } else {
-                results.push_back(integrate_loads(geometry,*bodies[id].surface,motion.displacement,
-                    motion.wall_velocity,center,geometry_plan.tags,state.velocity,state.pressure,
-                    options.viscosity,scheme,motion.rotor,bodies[id].surface->planar_sheet()));
+                results.push_back(integrate_loads(geometry,surfaces,id,motion.wall_velocity,center,
+                    geometry_plan.tags,state.velocity,state.pressure,options.viscosity,scheme));
             }
         } catch (std::runtime_error const& error) {
             throw std::runtime_error("IBM body " + bodies[id].id + " loads: " + error.what());

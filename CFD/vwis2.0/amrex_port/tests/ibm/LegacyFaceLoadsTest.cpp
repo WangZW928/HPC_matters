@@ -101,6 +101,38 @@ void manufactured(Geometry const& g, MultiFab& tags, MultiFab& vel, MultiFab& pr
     check(prism.cartesian.viscous_moment,{},"symmetric prism shear moment");
 }
 
+void compact_seam(Geometry const& g, MultiFab& tags, MultiFab& vel, MultiFab& pressure)
+{
+    // Two exposures of a compact body, at z = +/-h/2 in the image
+    // centered at zero. The affine pressure p = 10 + 2*x drives a
+    // nonzero force in x and its center of action is z = 0.
+    for (MFIter mfi(tags); mfi.isValid(); ++mfi) {
+        auto const t = tags.array(mfi);
+        auto const p = pressure.array(mfi);
+        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+            bool const row = j == 15 && (k == 0 || k == 3);
+            t(i,j,k) = row && i == 15 ? 1 : row && (i == 14 || i == 16) ? 0 : 3;
+            p(i,j,k) = 10+2*((i+.5)*h-2);
+        });
+    }
+    vel.setVal(0);
+    fill(g,tags,vel,pressure);
+    Vec const center{0,0,-h};
+    double const period = g.ProbLength(2);
+    auto const reference = legacy_face_loads(g,center,tags,vel,pressure,0,nullptr,0,0)
+                           .cartesian;
+    auto const image = legacy_face_loads(g,{0,0,center[2]+period},tags,vel,pressure,
+                                        0,nullptr,0,period).cartesian;
+    auto const recentered = legacy_face_loads(g,{0,0,center[2]+period},tags,vel,pressure,
+                                             0,nullptr,0,0).cartesian;
+    double const fx = -8*h*a;
+    check(reference.pressure_force,{fx,0,0},"compact body affine pressure force");
+    check(reference.pressure_moment,{0,h*fx,.5*h*fx},"compact body unwrapped moment");
+    check(image.pressure_force,reference.pressure_force,"periodic body force");
+    check(image.pressure_moment,reference.pressure_moment,"periodic body moment");
+    check(recentered.pressure_moment,{0,(h-period)*fx,.5*h*fx},"moment center translation");
+}
+
 void probe(char const* path, Geometry const& g, MultiFab& tags, MultiFab& vel, MultiFab& pressure)
 {
     // Test-only interchange. The Python fixture rotates the PETSc arrays
@@ -148,6 +180,7 @@ void run(char const* path)
     DistributionMapping const mapping(boxes);
     MultiFab t(boxes,mapping,1,1), u(boxes,mapping,3,1), p(boxes,mapping,1,1);
     manufactured(g,t,u,p);
+    compact_seam(g,t,u,p);
     if (path) probe(path,g,t,u,p);
 }
 

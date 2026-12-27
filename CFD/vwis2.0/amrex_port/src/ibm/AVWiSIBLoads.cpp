@@ -2,10 +2,10 @@
 #include "AVWiSIBMappedLoads.H"
 
 #include <AMReX_Array4.H>
+#include <AMReX_BLProfiler.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_GpuContainers.H>
-#include <AMReX_MFIter.H>
 #include <AMReX_MultiFab.H>
 #include <AMReX_ParallelDescriptor.H>
 
@@ -48,6 +48,7 @@ bool finite(Vec const& value)
 
 struct Stencil {
     int lower[3];
+    int local_box;
     double fraction[3];
 };
 
@@ -204,6 +205,82 @@ void check_mapped_side(amrex::Geometry const& grid, detail::MappedLoadGrid const
     }
 }
 
+struct LoadVisibility {
+    SurfaceSearch const& surface;
+    detail::Pose pose;
+    Vec lower, upper;
+    double period;
+    bool spans_period;
+
+    bool crosses(Vec a, Vec b) const
+    {
+        for (int d = 0; d < 2; ++d) {
+            if (std::max(a[d],b[d]) < lower[d] || std::min(a[d],b[d]) > upper[d]) return false;
+        }
+        if (a[2] > b[2]) std::swap(a,b);
+        double const first_image = std::ceil((a[2]-upper[2])/period);
+        double const last_image = std::floor((b[2]-lower[2])/period);
+        double const length = b[2]-a[2];
+        for (double image = first_image; image <= last_image; ++image) {
+            double const z_shift = image*period;
+            double first = 0, last = 1;
+            if (spans_period && length > 0) {
+                // Only the part of each image in the physical slab is present.
+                // Restrict the intersection rather than splitting the segment at
+                // the seam, which would exclude crossings at split endpoints.
+                first = std::max(0.,((lower[2]+z_shift)-a[2])/length);
+                last = std::min(1.,((upper[2]+z_shift)-a[2])/length);
+                if (first > last) continue;
+            }
+            auto from = subtract(a,pose.shift), to = subtract(b,pose.shift);
+            from[2] -= z_shift;
+            to[2] -= z_shift;
+            if (pose.rotating) {
+                from = pose.reference(from);
+                to = pose.reference(to);
+            }
+            if (surface.crosses(from,to,first,last)) return true;
+        }
+        return false;
+    }
+};
+
+void check_visibility(amrex::Geometry const& grid, Stencil const& stencil, Vec const& point,
+                      Vec const& location, Vec const& normal, double wall_offset,
+                      LoadVisibility const& self, bool check_self,
+                      std::vector<LoadVisibility> const& occluders)
+{
+    Vec origin = point;
+    for (int d = 0; d < 3; ++d) {
+        origin[d] += wall_offset*normal[d];
+    }
+
+    auto check_path = [&](Vec const& target, char const* failure) {
+        if (check_self && self.crosses(origin,target)) {
+            throw std::runtime_error(std::string(failure)+" the immersed surface");
+        }
+        for (auto const& other : occluders) {
+            if (other.crosses(origin,target)) {
+                throw std::runtime_error(std::string(failure)+" another immersed body");
+            }
+        }
+    };
+
+    check_path(location,"IBM load sample path is occluded by");
+    for (int n = 0; n < 8; ++n) {
+        Vec donor;
+        double weight = 1;
+        for (int d = 0; d < 3; ++d) {
+            int const high = (n>>d)&1;
+            double const fraction = stencil.fraction[d];
+            // Center coordinates in the same continuous image as the sample.
+            donor[d] = location[d]+(high-fraction)*grid.CellSize(d);
+            weight *= high ? fraction : 1-fraction;
+        }
+        if (weight != 0) check_path(donor,"IBM load donor path is occluded by");
+    }
+}
+
 std::vector<Vec> clip_z(std::vector<Vec> const& polygon, double plane, bool keep_above)
 {
     std::vector<Vec> result;
@@ -263,7 +340,8 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, SurfaceSearch const& se
                         Vec const& displacement, Vec const& moment_center,
                         amrex::MultiFab const& tags, ShearScheme shear_scheme,
                         Vec const& wall_velocity, Rotor const& rotor, bool two_sided,
-                        detail::MappedLoadGrid const* line)
+                        detail::MappedLoadGrid const* line,
+                        std::vector<detail::PlacedLoadSurface> const& surfaces, std::size_t body)
 {
     auto const& surface = search.surface();
     detail::Pose const pose(displacement,rotor);
@@ -272,9 +350,14 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, SurfaceSearch const& se
         for (Vec& point : points) point = pose.world(point);
     }
     auto const& oriented = rotor.enabled ? points : surface.points;
+    Vec lower = points.front();
+    for (int d = 0; d < 3; ++d) lower[d] += displacement[d];
+    Vec upper = lower;
     for (Vec& point : points) {
         for (int axis = 0; axis < 3; ++axis) {
             point[axis] += displacement[axis];
+            lower[axis] = std::min(lower[axis],point[axis]);
+            upper[axis] = std::max(upper[axis],point[axis]);
         }
         if (!finite(point) || point[0] < geometry.ProbLo(0) || point[0] > geometry.ProbHi(0)
             || point[1] < geometry.ProbLo(1) || point[1] > geometry.ProbHi(1)) {
@@ -288,11 +371,51 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, SurfaceSearch const& se
     double const z_lo = geometry.ProbLo(2);
     double const z_hi = geometry.ProbHi(2);
     bool const spans_period = (*z_limits.second)[2] - (*z_limits.first)[2] >= z_hi - z_lo;
-    if (spans_period && ((*z_limits.first)[2] + displacement[2] >= z_lo
-                         || (*z_limits.second)[2] + displacement[2] <= z_hi)) {
+    double const body_lo = (*z_limits.first)[2]+displacement[2];
+    double const body_hi = (*z_limits.second)[2]+displacement[2];
+    if (spans_period && (body_lo >= z_lo || body_hi <= z_hi)) {
         throw std::runtime_error("Spanning IBM load surface must extend beyond both Z boundaries");
     }
+    double const period = z_hi-z_lo;
+    if (spans_period) {
+        lower[2] = z_lo;
+        upper[2] = z_hi;
+    }
+    LoadVisibility const visibility{search,pose,lower,upper,period,spans_period};
+    double const scale = std::max({double(geometry.ProbLength(0)),
+                                   double(geometry.ProbLength(1)),period});
+    double const wall_offset = 128*std::numeric_limits<double>::epsilon()*scale;
 
+    std::vector<LoadVisibility> occluders;
+    if (surfaces.size() > 1) {
+        auto const h = geometry.CellSizeArray();
+        double const max_distance = 2.5*std::hypot(double(h[0]),double(h[1]),double(h[2]))
+                                   + wall_offset;
+        Vec reach_lo, reach_hi;
+        for (int d = 0; d < 3; ++d) {
+            // Normal displacement plus at most one cell of donor offset.
+            double const reach = max_distance+h[d];
+            reach_lo[d] = lower[d]-reach;
+            reach_hi[d] = upper[d]+reach;
+        }
+        for (std::size_t id = 0; id < surfaces.size(); ++id) {
+            if (id == body) continue;
+            auto const& other = surfaces[id];
+            if (other.upper[0] < reach_lo[0] || other.lower[0] > reach_hi[0] ||
+                other.upper[1] < reach_lo[1] || other.lower[1] > reach_hi[1]) continue;
+            Vec other_lo = other.lower, other_hi = other.upper;
+            if (other.spans_period) {
+                other_lo[2] = z_lo;
+                other_hi[2] = z_hi;
+            }
+            if (std::ceil((reach_lo[2]-other_hi[2])/period) >
+                std::floor((reach_hi[2]-other_lo[2])/period)) continue;
+            occluders.push_back({other.search,detail::Pose(other.displacement,other.rotor),
+                                other_lo,other_hi,period,other.spans_period});
+        }
+    }
+
+    BL_PROFILE("ibm::plan_samples");
     SamplePlan plan;
     auto const rank = amrex::ParallelDescriptor::MyProc();
     auto const& boxes = tags.boxArray();
@@ -374,6 +497,10 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, SurfaceSearch const& se
                     }
                     int const box = owners.front().first;
                     if (distribution[box] == rank) {
+                        if (!line && (!two_sided || !occluders.empty())) {
+                            check_visibility(geometry,stencil,point,location,outward,wall_offset,
+                                             visibility,!two_sided,occluders);
+                        }
                         double const sample_area = area / 3;
                         double const derivative_weight = shear_scheme == ShearScheme::Quadratic
                             ? sample_area * quadratic_weight[sample]
@@ -425,12 +552,91 @@ void accumulate(std::array<double, 13>& sums, Contribution const& contribution,
     sums[12] += contribution.area;
 }
 
+// Preserve the host summation order across boxes. The plan only contains
+// local boxes and the three input fields use the same distribution.
+int sample_plan(SamplePlan const& plan, amrex::MultiFab const& tags,
+                amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                double viscosity, std::array<double,13>& sums)
+{
+    BL_PROFILE("ibm::sample_loads");
+    if (plan.empty()) return 0;
+    int failed = 0;
+    auto const add = [&](Contribution const& contribution, SampleValue const& value) {
+        if (!value.fluid || !std::isfinite(value.pressure) ||
+            !finite({value.velocity[0],value.velocity[1],value.velocity[2]})) {
+            failed = 1;
+        } else {
+            accumulate(sums,contribution,value,viscosity);
+        }
+    };
+
+#ifdef AMREX_USE_GPU
+    // Bound scratch space independently of surface resolution. One transfer
+    // in each direction per batch, including batches spanning several boxes.
+    constexpr std::size_t batch_limit = 32768;
+    std::size_t capacity = 0;
+    for (auto const& entry : plan) {
+        capacity += std::min(batch_limit-capacity,entry.second.stencils.size());
+    }
+    amrex::Gpu::HostVector<Stencil> packed(capacity);
+    amrex::Gpu::HostVector<SampleValue> sampled(capacity);
+    amrex::Gpu::DeviceVector<Stencil> device_stencils(capacity);
+    amrex::Gpu::DeviceVector<SampleValue> device_values(capacity);
+    std::vector<Contribution const*> contributions(capacity);
+    auto const tag = tags.const_arrays();
+    auto const vel = velocity.const_arrays();
+    auto const p = pressure.const_arrays();
+    std::size_t count = 0;
+    auto const flush = [&]() {
+        BL_PROFILE("ibm::sample_batch");
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice,packed.begin(),packed.begin()+count,
+                         device_stencils.begin());
+        auto const* stencils = device_stencils.data();
+        auto* values = device_values.data();
+        amrex::ParallelFor(static_cast<amrex::Long>(count),
+                           [=] AMREX_GPU_DEVICE(amrex::Long i) noexcept {
+            auto const& stencil = stencils[i];
+            int const box = stencil.local_box;
+            values[i] = sample_fields(stencil,tag[box],vel[box],p[box]);
+        });
+        amrex::Gpu::copy(amrex::Gpu::deviceToHost,device_values.begin(),device_values.begin()+count,
+                         sampled.begin());
+        for (std::size_t i = 0; i < count; ++i) add(*contributions[i],sampled[i]);
+        count = 0;
+    };
+    for (auto const& entry : plan) {
+        int const box = tags.localindex(entry.first);
+        auto const& requests = entry.second;
+        for (std::size_t i = 0; i < requests.stencils.size(); ++i) {
+            packed[count] = requests.stencils[i];
+            packed[count].local_box = box;
+            contributions[count++] = &requests.contributions[i];
+            if (count == capacity) flush();
+        }
+    }
+    if (count != 0) flush();
+#else
+    for (auto const& entry : plan) {
+        int const box = entry.first;
+        auto const tag = tags.const_array(box);
+        auto const vel = velocity.const_array(box);
+        auto const p = pressure.const_array(box);
+        auto const& requests = entry.second;
+        for (std::size_t i = 0; i < requests.stencils.size(); ++i) {
+            add(requests.contributions[i],sample_fields(requests.stencils[i],tag,vel,p));
+        }
+    }
+#endif
+    return failed;
+}
+
 Loads integrate(amrex::Geometry const& geometry, SurfaceSearch const& search,
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
                       double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided,
-                      detail::MappedLoadGrid const* line)
+                      detail::MappedLoadGrid const* line,
+                      std::vector<detail::PlacedLoadSurface> const& surfaces = {}, std::size_t body = 0)
 {
     SamplePlan plan;
     std::string error;
@@ -446,7 +652,7 @@ Loads integrate(amrex::Geometry const& geometry, SurfaceSearch const& search,
         }
         if (line) line->require_layout(geometry,tags);
         plan = plan_samples(geometry, search, displacement, moment_center, tags,
-                            shear_scheme, wall_velocity, rotor,two_sided,line);
+                            shear_scheme,wall_velocity,rotor,two_sided,line,surfaces,body);
     } catch (std::exception const& failure) {
         error = failure.what();
     }
@@ -457,51 +663,8 @@ Loads integrate(amrex::Geometry const& geometry, SurfaceSearch const& search,
     }
 
     std::array<double, 13> sums{};
-#ifdef AMREX_USE_GPU
-    amrex::Gpu::DeviceVector<Stencil> device_stencils;
-    amrex::Gpu::DeviceVector<SampleValue> device_values;
-    std::vector<SampleValue> host_values;
-#endif
-    for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
-        auto const entry = plan.find(mfi.index());
-        if (entry == plan.end()) {
-            continue;
-        }
-
-        auto const& requests = entry->second;
-        auto const tag_data = tags.const_array(mfi);
-        auto const velocity_data = velocity.const_array(mfi);
-        auto const pressure_data = pressure.const_array(mfi);
-        auto const count = requests.stencils.size();
-#ifdef AMREX_USE_GPU
-        device_stencils.resize(count);
-        device_values.resize(count);
-        host_values.resize(count);
-        amrex::Gpu::copy(amrex::Gpu::hostToDevice, requests.stencils.begin(),
-                         requests.stencils.end(), device_stencils.begin());
-        auto const* stencils = device_stencils.data();
-        auto* values = device_values.data();
-        amrex::ParallelFor(static_cast<amrex::Long>(count),
-                           [=] AMREX_GPU_DEVICE(amrex::Long i) noexcept {
-            values[i] = sample_fields(stencils[i], tag_data, velocity_data, pressure_data);
-        });
-        amrex::Gpu::copy(amrex::Gpu::deviceToHost, device_values.begin(),
-                         device_values.end(), host_values.begin());
-#endif
-        for (std::size_t i = 0; i < count; ++i) {
-#ifdef AMREX_USE_GPU
-            auto const& value = host_values[i];
-#else
-            auto const value = sample_fields(requests.stencils[i], tag_data, velocity_data, pressure_data);
-#endif
-            if (!value.fluid || !std::isfinite(value.pressure)
-                || !finite({value.velocity[0], value.velocity[1], value.velocity[2]})) {
-                failed = 1;
-                continue;
-            }
-            accumulate(sums, requests.contributions[i], value, viscosity);
-        }
-    }
+    failed = sample_plan(plan,tags,velocity,pressure,viscosity,sums);
+    BL_PROFILE("ibm::reduce_loads");
     amrex::ParallelDescriptor::ReduceIntMax(failed);
     if (failed) {
         throw std::runtime_error("IBM load stencil contains solid, invalid tags or non-finite fields");
@@ -524,6 +687,18 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
 {
     return integrate(geometry,search,displacement,wall_velocity,moment_center,tags,
                      velocity,pressure,viscosity,shear_scheme,rotor,two_sided,nullptr);
+}
+
+Loads detail::integrate_loads(amrex::Geometry const& geometry,
+                              std::vector<PlacedLoadSurface> const& surfaces, std::size_t body,
+                              Vec const& wall_velocity, Vec const& moment_center, amrex::MultiFab const& tags,
+                              amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                              double viscosity, ShearScheme shear_scheme)
+{
+    auto const& current = surfaces.at(body);
+    return integrate(geometry,current.search,current.displacement,wall_velocity,moment_center,tags,
+                     velocity,pressure,viscosity,shear_scheme,current.rotor,current.search.planar_sheet(),
+                     nullptr,surfaces,body);
 }
 
 Loads detail::integrate_mapped_loads(amrex::Geometry const& geometry, MappedLoadGrid const& line,

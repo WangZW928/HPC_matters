@@ -116,8 +116,8 @@ def inspect(path, n, steps, scheme, *, refresh=False):
     return summary, points, data
 
 
-def compare(case, axis):
-    ordered = [case[level] for level in LEVELS[axis]]
+def compare(case, axis, *, levels=None):
+    ordered = [case[level] for level in (LEVELS[axis] if levels is None else levels)]
     scale = "h" if axis == "space" else "dt"
     values = [row[0][scale] for row in ordered]
     ratio = values[0]/values[1]

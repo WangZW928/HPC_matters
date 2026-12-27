@@ -117,6 +117,33 @@ void check_walls(Advance const& flow)
     check(error <= 1.e-13,"wrong body selected for cell or wall flux");
 }
 
+void check_independent_occlusion(amrex::Geometry const& grid, amrex::BoxArray const& cells,
+                                 amrex::DistributionMapping const& mapping)
+{
+    auto const block = cube(0.25);
+    Surface mesh;
+    mesh.points = {{0.01,-0.24,0.01},{0.01,0.24,0.01},
+                   {0.01,0.24,0.49},{0.01,-0.24,0.49}};
+    mesh.faces = {{0,1,2},{0,2,3}};
+    SurfaceSearch const sheet(std::move(mesh));
+    std::vector<Body> const pair{{"block",&block},{"sheet",&sheet,true}};
+    Advance flow(grid,cells,mapping,pair,{});
+    auto const report = flow.initialize_bodies(dt,{{{-0.75,0,0}},{}});
+    check(report.solid > 0 && report.thin_faces > 0,"occlusion fixture did not resolve both bodies");
+    // The block's +x surface is at -0.51. Its farther sample reaches
+    // x = 0.115 through the sheet, which has no solid cell centers.
+    bool failed = false;
+    try {
+        flow.body_loads({{0,0,0.25},{0.01,0,0.25}});
+    } catch (std::runtime_error const& error) {
+        std::string const reason = error.what();
+        failed = reason.find("sample path is occluded by another immersed body") != std::string::npos ||
+                 reason.find("sampling plan failed on another rank") != std::string::npos;
+        if (!failed) throw;
+    }
+    check(failed,"block load sampled through a distinct registered sheet");
+}
+
 void run(std::string const& path)
 {
     amrex::Box const domain({0,0,0},{23,11,7});
@@ -211,6 +238,7 @@ void run(std::string const& path)
     auto const tiny = cube(0.25,0.01);
     Advance unresolved(grid,cells,mapping,std::vector<Body>{{"a",&block},{"b",&tiny}},{});
     rejected<std::invalid_argument>([&] { unresolved.initialize_bodies(dt,close); },"unresolved body");
+    check_independent_occlusion(grid,cells,mapping);
 }
 
 } // namespace

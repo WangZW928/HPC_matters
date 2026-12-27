@@ -392,7 +392,7 @@ bool ray_crosses(Surface const& surface, Triangle const& triangle, Vec const& q)
 // Test inclusion in projection along the segment by oriented volumes,
 // avoiding divisions and a rounded intersection point at shared edges.
 bool transverse_intersection(Surface const& mesh, Triangle const& triangle,
-                             Vec const& start, Vec const& end)
+                             Vec const& start, Vec const& end, double first, double last)
 {
     auto const& a = mesh.points[triangle[0]];
     auto const& b = mesh.points[triangle[1]];
@@ -401,6 +401,10 @@ bool transverse_intersection(Surface const& mesh, Triangle const& triangle,
     long double const from = dot(normal,difference(start,a));
     long double const to = dot(normal,difference(end,a));
     if (!((from < 0 && to > 0) || (from > 0 && to < 0))) return false;
+    if (first != 0 || last != 1) {
+        auto const fraction = from/(from-to);
+        if (fraction < first || fraction > last) return false;
+    }
     auto const direction = difference(end,start);
     auto const u = difference(a,start), v = difference(b,start), w = difference(c,start);
     auto const ab = dot(direction,cross(u,v));
@@ -586,7 +590,8 @@ bool SurfaceSearch::ray_parity(std::size_t index, Vec const& q) const
     return odd;
 }
 
-bool SurfaceSearch::segment_crosses(std::size_t index, Vec const& a, Vec const& b) const
+bool SurfaceSearch::segment_crosses(std::size_t index, Vec const& a, Vec const& b,
+                                    double first, double last) const
 {
     Node const& node = m_nodes[index];
     for (int d = 0; d < 3; ++d) {
@@ -594,18 +599,24 @@ bool SurfaceSearch::segment_crosses(std::size_t index, Vec const& a, Vec const& 
             std::min(a[d],b[d]) > node.box.upper[d]) return false;
     }
     if (node.left != 0) {
-        return segment_crosses(node.left,a,b) || segment_crosses(node.right,a,b);
+        return segment_crosses(node.left,a,b,first,last) ||
+               segment_crosses(node.right,a,b,first,last);
     }
     for (auto i = node.begin; i < node.end; ++i) {
-        if (transverse_intersection(m_surface,m_surface.faces[m_face_order[i]],a,b)) return true;
+        if (transverse_intersection(m_surface,m_surface.faces[m_face_order[i]],a,b,first,last)) {
+            return true;
+        }
     }
     return false;
 }
 
-bool SurfaceSearch::crosses(Vec const& a, Vec const& b) const
+bool SurfaceSearch::crosses(Vec const& a, Vec const& b, double first, double last) const
 {
     if (!finite(a) || !finite(b)) throw std::invalid_argument("IBM segment endpoints must be finite");
-    return segment_crosses(0,a,b);
+    if (!(first >= 0 && first <= last && last <= 1)) {
+        throw std::invalid_argument("IBM segment query requires an ordered interval within [0,1]");
+    }
+    return segment_crosses(0,a,b,first,last);
 }
 
 bool SurfaceSearch::inside(Vec const& q) const

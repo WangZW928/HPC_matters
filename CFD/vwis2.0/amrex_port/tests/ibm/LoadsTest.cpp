@@ -5,13 +5,17 @@
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MultiFab.H>
+#include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Print.H>
 
 #include <array>
 #include <cmath>
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -271,6 +275,140 @@ void check_rotor_loads()
     }
 }
 
+void check_occluded_loads(amrex::Geometry const& grid, amrex::MultiFab& tags,
+                          amrex::MultiFab& velocity, amrex::MultiFab& pressure)
+{
+    // Each slab lies between adjacent z centers, so cell tags cannot
+    // detect either wall. The second slab obstructs the upper cap
+    // of the first through its image above the periodic seam.
+    tags.setVal(0,0,1,1);
+    velocity.setVal(0,0,3,1);
+    pressure.setVal(1,0,1,1);
+    SurfaceSearch const slab(prism({0.885,0.90}));
+    auto const outer = integrate_loads(grid,slab,
+                                       {},{},{},tags,velocity,pressure,0);
+    check_close(outer.area,1.5525,"single thin slab remains visible");
+    check_close(outer.pressure_force,{},"single thin slab constant pressure force");
+
+    auto check_slab = [&](double lo, double hi, char const* expected) {
+        auto mesh = prism({0.885,0.90});
+        auto const obstruction = prism({lo,hi});
+        int const offset = static_cast<int>(mesh.points.size());
+        mesh.points.insert(mesh.points.end(),obstruction.points.begin(),obstruction.points.end());
+        for (auto face : obstruction.faces) {
+            for (int& index : face) index += offset;
+            mesh.faces.push_back(face);
+        }
+        SurfaceSearch const surface(std::move(mesh));
+        try {
+            integrate_loads(grid,surface,{},{},{},tags,velocity,pressure,0);
+        } catch (std::runtime_error const& failure) {
+            // A different rank can own the blocked sample. The detailed
+            // diagnostic is reported on the owner, and all ranks fail.
+            std::string const reason = failure.what();
+            if (reason.find(expected) != std::string::npos ||
+                reason.find("sampling plan failed on another rank") != std::string::npos) {
+                return;
+            }
+            throw;
+        }
+        throw std::runtime_error("IBM accepted a load path through a thin periodic slab");
+    };
+
+    // The first sample is at z = 1.0875. Its upper donor is at z = 1.1875.
+    check_slab(0.008,0.02,"sample path is occluded");
+    check_slab(0.12,0.13,"donor path is occluded");
+
+    // Register both slabs as instances of one search. The second displacement
+    // places its obstacle below the physical seam, but its image blocks the ray.
+    using avwis::ibm::detail::PlacedLoadSurface;
+    auto place = [&](double dz) {
+        return PlacedLoadSurface{slab,{-0.5,-0.375,0.885+dz},{0.5,0.375,0.90+dz},
+                                 {0,0,dz},{},false};
+    };
+    auto load = [&](double dz) {
+        return avwis::ibm::detail::integrate_loads(grid,{place(0),place(dz)},0,
+            {},{},tags,velocity,pressure,0,ShearScheme::LinearFit);
+    };
+    check_close(load(0.5).area,outer.area,"distant registered body leaves the samples visible");
+    try {
+        load(-0.877);
+    } catch (std::runtime_error const& failure) {
+        std::string const reason = failure.what();
+        if (reason.find("sample path is occluded by another immersed body") != std::string::npos ||
+            reason.find("sampling plan failed on another rank") != std::string::npos) {
+            return;
+        }
+        throw;
+    }
+    throw std::runtime_error("IBM accepted a load path through a distinct translated body");
+}
+
+void check_batched_loads(amrex::Geometry const& grid, amrex::BoxArray const& boxes)
+{
+    // Split all edges at shared midpoints. The geometry and analytical
+    // load are independent of the number of coplanar triangles.
+    Surface mesh = prism({0.75,1});
+    for (int level = 0; level < 5; ++level) {
+        std::map<std::pair<int,int>,int> midpoints;
+        auto midpoint = [&](int a, int b) {
+            if (a > b) std::swap(a,b);
+            auto const [entry, inserted] =
+                midpoints.try_emplace({a,b},static_cast<int>(mesh.points.size()));
+            if (inserted) {
+                Vec point;
+                for (int d = 0; d < 3; ++d) point[d] = (mesh.points[a][d]+mesh.points[b][d])/2;
+                mesh.points.push_back(point);
+            }
+            return entry->second;
+        };
+        std::vector<avwis::ibm::Triangle> refined;
+        refined.reserve(4*mesh.faces.size());
+        for (auto const& t : mesh.faces) {
+            int const a = midpoint(t[0],t[1]);
+            int const b = midpoint(t[1],t[2]);
+            int const c = midpoint(t[2],t[0]);
+            refined.insert(refined.end(),{{t[0],a,c},{a,t[1],b},{c,b,t[2]},{a,b,c}});
+        }
+        mesh.faces = std::move(refined);
+    }
+    // The compact mesh is unclipped, with three points and two requests
+    // per triangle. Keep all requested boxes on one rank so MPI cannot
+    // divide the requests below the device batch size.
+    std::size_t const samples = 6*mesh.faces.size();
+    check_close(samples,73728,"dense prism sample count");
+    int const owner = amrex::ParallelDescriptor::IOProcessorNumber();
+    int const ranks = amrex::ParallelDescriptor::NProcs();
+    amrex::Vector<int> owners(boxes.size(),owner);
+    if (ranks > 1) {
+        for (int box = 0; box < boxes.size(); ++box) {
+            // This outer x strip owns no sample. Giving it to another rank
+            // tests nontrivial global-to-local indices and empty sample plans.
+            if (boxes[box].bigEnd(0) < grid.Domain().smallEnd(0)+8) {
+                owners[box] = (owner+1)%ranks;
+            }
+        }
+    }
+    amrex::DistributionMapping const distribution(std::move(owners));
+    amrex::MultiFab tags(boxes,distribution,1,1);
+    amrex::MultiFab velocity(boxes,distribution,3,1);
+    amrex::MultiFab pressure(boxes,distribution,1,1);
+    fill_fields(grid,tags,velocity,pressure,true,true);
+    SurfaceSearch const dense(std::move(mesh));
+    double const viscosity = 0.2;
+    auto const loads = integrate_loads(grid,dense,displacement,{0,0,fluid_reference_speed},
+                                       moment_center,tags,velocity,pressure,viscosity);
+    Vec const center{0.125,-0.125,1};
+    Vec const pressure_force{-0.375,0.140625,0};
+    Vec const viscous_force{0,0,viscosity*shear_rate*0.875};
+    check_close(loads.area,2.375,"batched load area");
+    check_close(loads.pressure_force,pressure_force,"batched pressure force");
+    check_close(loads.pressure_moment,moment(center,pressure_force),"batched pressure moment");
+    check_close(loads.viscous_force,viscous_force,"batched viscous force");
+    check_close(loads.viscous_moment,moment(center,viscous_force),"batched viscous moment");
+    amrex::Print() << "Dense prism samples " << samples << '\n';
+}
+
 void run_test()
 {
     check_rotor_loads();
@@ -331,6 +469,8 @@ void run_test()
                 "compact body moment uses the unwrapped lever arm");
 
     check_load_refinement();
+    check_batched_loads(geometry,boxes);
+    check_occluded_loads(geometry,tags,velocity,pressure);
 
     tags.setVal(3, 0, 1, 1);
     try {

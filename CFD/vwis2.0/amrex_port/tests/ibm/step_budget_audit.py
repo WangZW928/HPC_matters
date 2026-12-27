@@ -3,8 +3,9 @@
 All vectors are in laboratory coordinates. Impulses and work are integrated
 over one time step, with unit density. Surface forces in the input act on the
 body. The pressure correction is inverted from accepted integrated volume
-rates and the independently computed 64-gon distance. The implicit image
-layer is deliberately left as a measured aggregate, never fitted to a load.
+rates and the independently computed 64-gon distance. On newly generated
+runs, stage momenta from the solver are checked against the checkpoint-based
+decomposition. Historical runs can replay the inferred decomposition.
 """
 import argparse
 import csv
@@ -16,7 +17,7 @@ import tempfile
 
 import numpy as np
 
-from cylinder_audit import CASES, H, NX, NY, NZ, PERIOD, RADIUS, SIDES, rows, run, vector
+from cylinder_audit import CASES, COLUMNS, H, INTEGER_COLUMNS, NX, NY, NZ, PERIOD, RADIUS, SIDES, run, vector
 from regular_translation_restart import field
 from swept_flow_audit import EPS, first_transition
 from transition_audit import verify_motion
@@ -25,11 +26,39 @@ NU = 0.01
 A, V = H**2, H**3
 SHAPE = (NZ, NY, NX)
 INFLOW = np.array([1., 0., 0.])
+STAGE_FIELDS = ("start", "predicted", "carried", "contracted", "implicit", "projected")
+RECORDED = "momentum_budget_recorded"
+BUDGET_COLUMNS = {RECORDED} | {f"momentum_{stage}_{d}" for stage in STAGE_FIELDS for d in "xyz"}
+CONTROL_COLUMNS = {"mode", "step", "time", "initial_divergence", "divergence",
+                   "newly_revealed", "newly_covered"} | {
+                       f"{name}_{d}" for name in ("position", "velocity", "pressure_force", "viscous_force")
+                       for d in "xyz"}
 
 
 def require(ok, msg):
     if not ok:
         raise ValueError(msg)
+
+
+def budget_rows(path, columns):
+    with path.open(newline="", encoding="ascii") as stream:
+        reader = csv.DictReader(stream)
+        fields = reader.fieldnames or ()
+        require(len(fields) == len(set(fields)) and set(fields) in (columns, columns | BUDGET_COLUMNS),
+                f"{path}: unexpected CSV columns")
+        history = []
+        for values in reader:
+            require(set(values) == set(fields) and all(value is not None for value in values.values()),
+                    f"{path}: malformed CSV row")
+            row = {key: (int(value) if key in INTEGER_COLUMNS or key == RECORDED else float(value))
+                   for key, value in values.items() if key != "mode"}
+            require(all(math.isfinite(value) for value in row.values()), f"{path}: nonfinite CSV value")
+            if "mode" in values:
+                row["mode"] = values["mode"]
+            if RECORDED in row:
+                require(row[RECORDED] == int(row["step"] > 0), f"{path}: missing or invalid stage flag")
+            history.append(row)
+        return history
 
 
 def peak(x):
@@ -323,6 +352,79 @@ def faces(a, b, start, dt, coupled):
     return du_adv, du_visc, reconstruct(raw), reconstruct(carried), reconstruct(qstar), diag
 
 
+def carry_partition(a, b, start, increment, carry):
+    """Attribute the signed fluid impulse before contraction and mirror weighting."""
+    wall_persistent = np.zeros(3)
+    wall_new = np.zeros(3)
+    predictor_loss = np.zeros(3)
+    copies = (slice(None), slice(None), slice(None, -1))
+    counts = {name: np.zeros(3, dtype=int) for name in ("persistent_faces", "new_faces", "removed_faces")}
+    old_q = reconstruct(a["q"])
+    history = momentum(old_q-start, b["fluid"])
+    for d, unique in enumerate(copies):
+        old_l, old_r = pair(a["fluid"], d)
+        new_l, new_r = pair(b["fluid"], d)
+        face_slice = tuple(unique if axis == 2-d else slice(None) for axis in range(3))
+        old_wall = (old_l ^ old_r)[face_slice]
+        new_wall = (new_l ^ new_r)[face_slice]
+        old_flux = a["q"][d][face_slice]
+        persistent = old_wall & new_wall
+        added = new_wall & ~old_wall
+        counts["persistent_faces"][d] = np.count_nonzero(persistent)
+        counts["new_faces"][d] = np.count_nonzero(added)
+        counts["removed_faces"][d] = np.count_nonzero(old_wall & ~new_wall)
+        # The staircase face has exactly one fluid cell. Its reconstructed
+        # momentum contribution is h/2 times the normal volume rate, with
+        # both sides of the body using the same global component sign.
+        require(peak(old_flux[persistent]-A*a["wall"][d]) < 1.e-13,
+                "accepted flux on retained wall face differs from the old wall speed")
+        wall_persistent[d] = .5*V*counts["persistent_faces"][d]*(b["wall"][d]-a["wall"][d])
+        wall_new[d] = .5*H*np.sum(A*b["wall"][d]-old_flux[added])
+
+        # Arithmetic average of a predictor increment contributes half of
+        # the cell's impulse through each adjustable face. The other half
+        # is lost when that face is prescribed (immersed, inlet or slip).
+        left, right = pair(increment[..., d], d)
+        fluid_increment = np.where(new_l, left, right)[face_slice]
+        blocked = np.sum(fluid_increment[new_wall])
+        if d == 0:
+            blocked += np.sum(increment[:, :, 0, d])
+        if d == 1:
+            blocked += np.sum(increment[:, (0, -1), :, d])
+        predictor_loss[d] = -.5*V*blocked
+
+    remainder = carry-wall_persistent-wall_new
+    error = peak(remainder-history-predictor_loss)
+    require(error < 2.e-11, f"constraint-face carry partition differs by {error}")
+    return dict(fixed_mask=bool(np.array_equal(a["fluid"], b["fluid"])), **counts,
+                persistent_wall_impulse=wall_persistent, new_wall_impulse=wall_new,
+                remainder=remainder, projected_old_face_history=history,
+                predictor_stencil_loss=predictor_loss, closure=error)
+
+
+def direct_budget(row, checkpoints, previous, mask, stages, momentum_defect, capacity):
+    if not row.get(RECORDED):
+        return None
+    observed = {name: np.array(vector(row, "momentum_"+name)) for name in STAGE_FIELDS}
+    reference = {name: momentum(u, mask) for name, u in zip(STAGE_FIELDS, checkpoints)}
+    differences = {name: observed[name]-reference[name] for name in STAGE_FIELDS}
+    for name, difference in differences.items():
+        require(peak(difference) < 2.e-11,
+                f"step {row['step']}: direct {name} momentum differs from independent audit by {difference}")
+    impulses = {"remap": observed["start"]-previous}
+    impulses.update({name: observed[after]-observed[before]
+                     for name, before, after in zip(("predict", "carry", "contract", "implicit", "project"),
+                                                    STAGE_FIELDS, STAGE_FIELDS[1:])})
+    for name, impulse in impulses.items():
+        require(peak(impulse-stages[name]["impulse"]) < 5.e-11,
+                f"step {row['step']}: direct {name} impulse differs from independent audit")
+    # The accepted-state check above independently tests parity with the
+    # checkpoint. Preserve full surface force and exterior input as measured.
+    direct_defect = momentum_defect+differences["projected"]
+    return dict(momentum=observed, difference_from_checkpoint_audit=differences, impulse=impulses,
+                momentum_after_capacity=direct_defect-capacity)
+
+
 def step(a, b, coupled):
     n = int(b["row"]["step"])
     dt = b["row"]["time"]-a["row"]["time"]
@@ -386,12 +488,18 @@ def step(a, b, coupled):
     closure_m = peak(mismatch-sum(parts.values()))
     closure_k = abs(excess_k-math.fsum(energy.values()))
     require(max(closure_m, closure_k) < 5.e-11, "incomplete diagnostic partition")
-    return dict(step=n, dt=dt, mask=change, operators=face, stages=stages, delta_m=delta_m, delta_k=delta_k,
-                pressure_force=fp, viscous_force=fv, pressure_work_on_body=wb_p, viscous_work_on_body=wb_v,
-                body_work_trapezoid=trapezoid, wall_end=wall, momentum_defect=mismatch, energy_remainder=excess_k,
-                momentum_after_capacity=mismatch-change["capacity"],
-                energy_after_capacity=excess_k-change["cap_energy"],
-                impulse_parts=parts, work_parts=energy, bookkeeping_m=closure_m, bookkeeping_k=closure_k)
+    report = dict(step=n, dt=dt, mask=change, operators=face, stages=stages, delta_m=delta_m, delta_k=delta_k,
+                  pressure_force=fp, viscous_force=fv, pressure_work_on_body=wb_p, viscous_work_on_body=wb_v,
+                  body_work_trapezoid=trapezoid, wall_end=wall, momentum_defect=mismatch, energy_remainder=excess_k,
+                  momentum_after_capacity=mismatch-change["capacity"],
+                  energy_after_capacity=excess_k-change["cap_energy"],
+                  impulse_parts=parts, work_parts=energy, bookkeeping_m=closure_m, bookkeeping_k=closure_k)
+    report["carry_partition"] = carry_partition(a, b, start, da+dv, stages["carry"]["impulse"])
+    direct = direct_budget(b["row"], (start, pred, raw, carried, star, b["u"]),
+                           momentum(a["u"], a["fluid"]), mask, stages, mismatch, change["capacity"])
+    if direct is not None:
+        report["direct_momentum"] = direct
+    return report
 
 
 def flatten(item, prefix=""):
@@ -424,7 +532,7 @@ def launch_cases(args, folder, steps):
             case.mkdir()
             amplitude = first_transition()+sign*EPS
             command = launcher+[str(args.exe.resolve()), str(CASES/"oscillating_cylinder.in"),
-                                "ibm.surface=../cylinder.ucd", "ibm.mirror_remap=1",
+                                "ibm.surface=../cylinder.ucd", "ibm.mirror_remap=1", "ibm.momentum_budget=1",
                                 f"ibm.dt={PERIOD/steps}", f"ibm.motion_amplitude=0 {amplitude} 0"]
             if mode == "coupled":
                 command.append("ibm.open_sweep=1")
@@ -440,7 +548,7 @@ def threshold_states(path, mode, branch, steps):
     require(ids == list(range(steps//4-2, steps//4+2)), f"wrong threshold history in {path}")
     history, states = [], []
     for n in ids:
-        history += rows(path/f"{n}.csv")
+        history += budget_rows(path/f"{n}.csv", COLUMNS)
         require([r["step"] for r in history] == list(range(n+1)), "incomplete accepted trajectory")
         states.append(load(path/f"{n}.chk", history[-1], mode == "coupled"))
     amplitude = first_transition()+(EPS if branch == "high" else -EPS)
@@ -452,6 +560,11 @@ def threshold_states(path, mode, branch, steps):
 
 def check_uniform(report, new):
     n = report["step"]
+    if "direct_momentum" in report:
+        direct = report["direct_momentum"]
+        previous = V*new["fluid"].sum()*INFLOW
+        require(max(peak(value-previous) for value in direct["momentum"].values()) < 1.e-11 and
+                peak(direct["momentum_after_capacity"]) < 1.e-11, "nonzero directly recorded co-motion budget")
     net = {1: 0, 2: 0, 3: 16, 4: -16}[n]
     c = report["mask"]
     require(c["revealed"]-c["covered"] == net and c["revealed"]+c["covered"] > 0,
@@ -480,12 +593,24 @@ def compare(records, steps):
     def rates(r):
         dt = r["dt"]
         imp = r["impulse_parts"]
-        return dict(momentum_y=r["momentum_after_capacity"][1]/dt,
-                    energy=r["energy_after_capacity"]/dt,
-                    pressure_y=imp["pressure"][1]/dt, mobility_y=imp["mobility"][1]/dt,
-                    pressure_total_y=(imp["pressure"][1]+imp["mobility"][1])/dt,
-                    body_work=(r["pressure_work_on_body"]+r["viscous_work_on_body"])/dt,
-                    trapezoid=r["body_work_trapezoid"]/dt)
+        result = dict(momentum_y=r["momentum_after_capacity"][1]/dt,
+                      energy=r["energy_after_capacity"]/dt,
+                      pressure_y=imp["pressure"][1]/dt, mobility_y=imp["mobility"][1]/dt,
+                      pressure_total_y=(imp["pressure"][1]+imp["mobility"][1])/dt,
+                      body_work=(r["pressure_work_on_body"]+r["viscous_work_on_body"])/dt,
+                      trapezoid=r["body_work_trapezoid"]/dt)
+        split = r["carry_partition"]
+        result["carry_y"] = imp["carry"][1]/dt
+        for name in ("persistent_wall_impulse", "new_wall_impulse", "remainder",
+                     "projected_old_face_history", "predictor_stencil_loss"):
+            result[f"carry_{name}_y"] = split[name][1]/dt
+        if include_direct:
+            direct = r["direct_momentum"]
+            result["direct_momentum_y"] = direct["momentum_after_capacity"][1]/dt
+            for name, impulse in direct["impulse"].items():
+                result[f"direct_{name}_y"] = impulse[1]/dt
+        return result
+    include_direct = all("direct_momentum" in r for r in data.values() if r["branch"] != "uniform")
     summary = {}
     for mode in MODES:
         summary[mode] = []
@@ -518,8 +643,7 @@ def audit(args, out):
         control.mkdir()
         mesh = (fields/"coupled"/"cylinder.ucd").resolve()
         run([str(args.control_exe.resolve()), f"control.surface={mesh}"], control, "comoving")
-    with (control/"control.csv").open() as stream:
-        uniform = list(csv.DictReader(stream))
+    uniform = budget_rows(control/"control.csv", CONTROL_COLUMNS)
     require(len(uniform) in ((10,) if args.control_exe else (6, 10)), "incomplete co-motion control")
     if len(uniform) == 6:
         print("Replaying integer displacements only. Half-cell capacity controls were not recorded.", flush=True)
@@ -528,8 +652,7 @@ def audit(args, out):
         coupled = mode == "coupled"
         for branch in ("uniform", *BRANCH):
             if branch == "uniform":
-                data = [{k: float(v) for k, v in row.items() if k != "mode"}
-                        for row in uniform if row["mode"] == mode]
+                data = [row for row in uniform if row["mode"] == mode]
                 require([row["step"] for row in data] == list(range(len(uniform)//2)),
                         "invalid co-motion sequence")
                 states = [load(control/f"{mode}{i}.chk", row, coupled) for i, row in enumerate(data)]
@@ -537,6 +660,8 @@ def audit(args, out):
                 states = threshold_states(fields/mode/branch, mode, branch, steps)
             for old, new in zip(states, states[1:]):
                 report = step(old, new, coupled)
+                if args.require_direct or (args.control_exe if branch == "uniform" else args.exe):
+                    require("direct_momentum" in report, f"missing direct budget at {mode}/{branch}/{report['step']}")
                 if branch == "uniform":
                     check_uniform(report, new)
                 else:
@@ -552,7 +677,8 @@ def audit(args, out):
                                                     default=lambda x: x.tolist())+"\n")
     flat = [flatten(r) for r in records]
     with (out/"budget.csv").open("x", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(flat[0]))
+        columns = list(dict.fromkeys(key for row in flat for key in row))
+        writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
         writer.writerows(flat)
     print("Finished", len(records), "physical step budgets", flush=True)
@@ -571,6 +697,7 @@ if __name__ == "__main__":
     destination.add_argument("--work-root", type=Path, help="parent of a temporary working directory")
     parser.add_argument("--steps", type=int, choices=(64, 128))
     parser.add_argument("--ranks", type=int, default=1)
+    parser.add_argument("--require-direct", action="store_true", help="require recorded momenta in all input CSVs")
     args = parser.parse_args()
     if args.ranks < 1 or (args.fields and args.ranks != 1):
         parser.error("use positive --ranks only with --exe")

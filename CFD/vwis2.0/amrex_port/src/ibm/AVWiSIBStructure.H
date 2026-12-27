@@ -68,40 +68,57 @@ struct StructureHistory {
     Vec previous_moment{};       // Fluid moment used at the last commit.
 };
 
-// Each coupling iterate reads the same two physical time levels. The
-// caller supplies this iterate's fluid force and moment about the body center.
-// Keep the physical step size fixed across both history levels (BDF2).
-inline StructureState structure_trial(StructureOptions const& options,
-                                      StructureHistory const& history, double dt,
-                                      Vec const& force, Vec const& moment = {})
+enum class StructureSolve { Checked23, Direct };
+
+struct TranslationResidual {
+    Vec displacement{};
+    Vec velocity{};
+
+    double norm() const
+    {
+        double result = 0;
+        for (int d = 0; d < 3; ++d) {
+            result = std::max({result,std::abs(displacement[d]),std::abs(velocity[d])});
+        }
+        return result;
+    }
+};
+
+namespace detail {
+
+inline void validate_structure_trial(StructureOptions const& options, StructureHistory const& history,
+                                     double dt, Vec const& force, Vec const& moment)
 {
     options.validate();
-    auto const& n = history.accepted;
-    auto const& old = history.previous;
-    if (!std::isfinite(dt) || 0.5*dt <= 0 || !n.finite() || !old.finite() ||
-        !detail::finite_structure_vector(history.previous_moment) ||
-        !detail::finite_structure_vector(force) || !detail::finite_structure_vector(moment)) {
+    if (!std::isfinite(dt) || 0.5*dt <= 0 || !history.accepted.finite() ||
+        !history.previous.finite() || !finite_structure_vector(history.previous_moment) ||
+        !finite_structure_vector(force) || !finite_structure_vector(moment)) {
         throw std::invalid_argument("Invalid FSI time step, history or load");
     }
+}
 
-    StructureState next = n;
+// FSI::CalculateFSIPosition: 23 pseudo-time sweeps on both BDF2 equations.
+// The spring uses q from BEFORE the position update.
+inline void sweep_translation(StructureOptions const& options, StructureHistory const& history,
+                              double dt, double force, int d, double& q, double& v)
+{
+    auto const& n = history.accepted;
+    auto const& old = history.previous;
     double const h = 0.5*dt;
     double const r = options.red_vel;
-    for (int d = 0; d < 3; ++d) {
-        if (!options.dgf[d]) continue;
-
-        // FSI::CalculateFSIPosition: 23 pseudo-time sweeps on both
-        // BDF2 equations. The spring uses q from BEFORE the position update.
-        double& q = next.displacement[d];
-        double& v = next.velocity[d];
-        for (int i = 0; i < 23; ++i) {
-            double const q_old = q;
-            q = q - 0.25*(3*q - 4*n.displacement[d] + old.displacement[d]) + h*v;
-            v = v - 0.25*(3*v - 4*n.velocity[d] + old.velocity[d])
-                + h*(-2*options.damp*r*v - r*r*q_old + options.mu_s*force[d]);
-        }
+    for (int i = 0; i < 23; ++i) {
+        double const q_old = q;
+        q = q - 0.25*(3*q - 4*n.displacement[d] + old.displacement[d]) + h*v;
+        v = v - 0.25*(3*v - 4*n.velocity[d] + old.velocity[d])
+            + h*(-2*options.damp*r*v - r*r*q_old + options.mu_s*force);
     }
+}
 
+inline StructureState rotation_trial(StructureOptions const& options, StructureHistory const& history,
+                                     double dt, Vec const& moment)
+{
+    auto const& n = history.accepted;
+    StructureState next = n;
     int const axis = options.rotation_axis;
     if (axis >= 0) {
         // FSI::CalculateFSIRotation: the applied moment is added once.
@@ -110,10 +127,144 @@ inline StructureState structure_trial(StructureOptions const& options,
                               + options.applied_moment[axis];
         double const b = axis == 0 ? options.damp*dt : 0;
         next.omega = (1-b)/(1+b)*n.omega + dt/(1+b)*(options.mu_s*torque);
-        next.angle = n.angle + h*(next.omega+n.omega);
+        next.angle = n.angle + (0.5*dt)*(next.omega+n.omega);
+    }
+    return next;
+}
+
+inline bool representable_structure_scalar(long double value)
+{
+    return std::abs(value) <= std::numeric_limits<double>::max();
+}
+
+struct TranslationEquation {
+    long double step, damping, spring, drive;
+    long double n_q, n_v, old_q, old_v;
+
+    TranslationEquation(StructureOptions const& options, StructureHistory const& history,
+                        double dt, double force, int d)
+        : step((2.L/3)*dt), damping(2.L*options.damp*options.red_vel),
+          spring(static_cast<long double>(options.red_vel)*options.red_vel),
+          drive(static_cast<long double>(options.mu_s)*force),
+          n_q(history.accepted.displacement[d]), n_v(history.accepted.velocity[d]),
+          old_q(history.previous.displacement[d]), old_v(history.previous.velocity[d]) {}
+
+    // Multiplying BDF2 by 2*dt/3 gives residuals in displacement and
+    // velocity units. Use differences of time levels before scaling.
+    std::array<long double,2> residual(long double q, long double v) const
+    {
+        return {(q-n_q) + (old_q-n_q)/3 - step*v,
+                (v-n_v) + (old_v-n_v)/3 + step*(damping*v + spring*q - drive)};
+    }
+
+    bool resolved(long double q, long double v) const
+    {
+        auto const defect = residual(q,v);
+        if (!std::isfinite(defect[0]) || !std::isfinite(defect[1])) return false;
+
+        // Bound the remaining defect at the scale of the equation terms.
+        // This inner check is independent of the outer coupling tolerance.
+        long double const rounding = 16*std::numeric_limits<double>::epsilon();
+        long double const q_scale = std::max({1.L,std::abs(q),std::abs(n_q),std::abs(old_q),
+                                             std::abs(step*v)});
+        long double const v_scale = std::max({1.L,std::abs(v),std::abs(n_v),std::abs(old_v),
+                                             std::abs(step*damping*v),std::abs(step*spring*q),
+                                             std::abs(step*drive)});
+        return std::isfinite(q_scale) && std::isfinite(v_scale) &&
+            std::abs(defect[0]) <= rounding*q_scale && std::abs(defect[1]) <= rounding*v_scale;
+    }
+
+    void solve(double& q, double& v) const
+    {
+        long double const rhs_q = n_q + (n_q-old_q)/3;
+        long double const rhs_v = n_v + (n_v-old_v)/3 + step*drive;
+        // System: [1,-step; c,d] * [q,v] = [rhs_q,rhs_v].
+        long double const c = step*spring;
+        long double const d = 1 + step*damping;
+        long double const determinant = d + step*c;
+        long double const next_q = (d*rhs_q + step*rhs_v)/determinant;
+        long double const next_v = (rhs_v - c*rhs_q)/determinant;
+        if (!std::isfinite(determinant) ||
+            !representable_structure_scalar(next_q) || !representable_structure_scalar(next_v)) {
+            throw std::runtime_error("Non-finite FSI translation solution");
+        }
+        q = static_cast<double>(next_q);
+        v = static_cast<double>(next_v);
+    }
+};
+
+} // namespace detail
+
+// Replay FSI.C with the original 23 sweeps, including finite iterates that
+// have not solved the BDF2 equations. Do not use this path to accept a step.
+inline StructureState structure_trial(StructureOptions const& options,
+                                      StructureHistory const& history, double dt,
+                                      Vec const& force, Vec const& moment = {})
+{
+    detail::validate_structure_trial(options,history,dt,force,moment);
+    auto next = detail::rotation_trial(options,history,dt,moment);
+    for (int d = 0; d < 3; ++d) {
+        if (options.dgf[d]) {
+            detail::sweep_translation(options,history,dt,force[d],d,next.displacement[d],next.velocity[d]);
+        }
     }
     if (!next.finite()) throw std::runtime_error("Non-finite FSI structure trial");
     return next;
+}
+
+// Each trial reads the same two accepted physical time levels with a fixed
+// step size. Preserve the replay result when its equations are resolved.
+inline StructureState solve_structure_trial(StructureOptions const& options,
+                                            StructureHistory const& history, double dt,
+                                            Vec const& force, Vec const& moment = {},
+                                            StructureSolve solver = StructureSolve::Checked23)
+{
+    detail::validate_structure_trial(options,history,dt,force,moment);
+    if (solver != StructureSolve::Checked23 && solver != StructureSolve::Direct) {
+        throw std::invalid_argument("Invalid FSI structure solver");
+    }
+    auto next = detail::rotation_trial(options,history,dt,moment);
+    for (int d = 0; d < 3; ++d) {
+        if (!options.dgf[d]) continue;
+
+        auto& q = next.displacement[d];
+        auto& v = next.velocity[d];
+        detail::TranslationEquation const equation(options,history,dt,force[d],d);
+        if (solver == StructureSolve::Checked23) {
+            detail::sweep_translation(options,history,dt,force[d],d,q,v);
+            if (equation.resolved(q,v)) continue;
+        }
+        equation.solve(q,v);
+        if (!equation.resolved(q,v)) {
+            throw std::runtime_error("FSI translation equations did not converge");
+        }
+    }
+    if (!next.finite()) throw std::runtime_error("Non-finite FSI structure trial");
+    return next;
+}
+
+// Evaluate the signed BDF2 defects of the state to be committed, using
+// the force actually applied to its structural equations. Inactive axes
+// contribute zero. The history still holds n and n-1.
+inline TranslationResidual translation_residual(StructureOptions const& options,
+                                                StructureHistory const& history, double dt,
+                                                Vec const& force, StructureState const& state)
+{
+    detail::validate_structure_trial(options,history,dt,force,{});
+    if (!state.finite()) throw std::runtime_error("Non-finite FSI candidate structure");
+    TranslationResidual result;
+    for (int d = 0; d < 3; ++d) {
+        if (!options.dgf[d]) continue;
+        detail::TranslationEquation const equation(options,history,dt,force[d],d);
+        auto const defect = equation.residual(state.displacement[d],state.velocity[d]);
+        if (!detail::representable_structure_scalar(defect[0]) ||
+            !detail::representable_structure_scalar(defect[1])) {
+            throw std::runtime_error("Non-finite FSI translation residual");
+        }
+        result.displacement[d] = static_cast<double>(defect[0]);
+        result.velocity[d] = static_cast<double>(defect[1]);
+    }
+    return result;
 }
 
 // Call exactly once after the coupled physical step succeeds. Pass by value

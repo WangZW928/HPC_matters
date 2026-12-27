@@ -62,6 +62,30 @@ bool same(BodyLoad const& a, BodyLoad const& b)
     return a.force == b.force && a.moment == b.moment && a.projected_area == b.projected_area;
 }
 
+void check_translation(TranslationResidual const& reported, StructureOptions const& options,
+                       StructureHistory const& history, StructureState const& state, Vec const& force,
+                       double tolerance)
+{
+    for (int d = 0; d < 3; ++d) {
+        if (!options.dgf[d]) {
+            check(reported.displacement[d] == 0 && reported.velocity[d] == 0,
+                  "inactive translation must report zero defects");
+            continue;
+        }
+        double const q = state.displacement[d], v = state.velocity[d];
+        double const r = options.red_vel;
+        double const acceleration = options.mu_s*force[d] - 2*options.damp*r*v - r*r*q;
+        double const q_defect = (3*q - 4*history.accepted.displacement[d] + history.previous.displacement[d]
+                                 - 2*dt*v)/3;
+        double const v_defect = (3*v - 4*history.accepted.velocity[d] + history.previous.velocity[d]
+                                 - 2*dt*acceleration)/3;
+        check(std::abs(reported.displacement[d]-q_defect) < 1.e-14 &&
+              std::abs(reported.velocity[d]-v_defect) < 1.e-14 &&
+              std::max(std::abs(q_defect),std::abs(v_defect)) <= tolerance,
+              "reported BDF2 defects disagree with the applied structural load");
+    }
+}
+
 void run()
 {
     amrex::Box const domain({0,0,0},{23,11,7});
@@ -158,8 +182,10 @@ void run()
         check(state.displacement == applied.displacement && state.velocity == applied.wall_velocity &&
               state.angle == applied.rotor.angle && state.omega == applied.rotor.omega,
               "committed structure differs from its fluid trial");
-        if (i == 1) continue;
         Vec const force = i == 0 ? legacy_structure_force(load[i].force,after[i]) : load[i].force;
+        check_translation(strong.translation_residuals.at(i),controls[i].structure,committed[i],
+                          state,force,controls.front().tolerance);
+        if (i == 1) continue;
         auto const raw = structure_trial(controls[i].structure,committed[i],dt,force,load[i].moment);
         worst = std::max(worst,structure_residual(state,raw));
     }
@@ -173,6 +199,8 @@ void run()
     check(weak.iterations == 1,"weak step iterated");
     for (std::size_t i : {0u,2u}) {
         Vec const force = i == 0 ? legacy_structure_force(seed[i].force,after[i]) : seed[i].force;
+        check_translation(weak.translation_residuals.at(i),controls[i].structure,prior[i],
+                          history[i].accepted,force,1.e-14);
         auto const expected = structure_trial(controls[i].structure,prior[i],dt,force,seed[i].moment);
         check(same(history[i].accepted,expected) && history[i].previous_moment == seed[i].moment,
               "weak step used the wrong load level");
@@ -214,6 +242,8 @@ void run()
     auto const a = couple(single,grid,block,AdvanceOptions{}.viscosity,shear,option,dt,one,force);
     auto const b = couple_bodies(grouped,shear,{option},{{}},dt,history,load);
     check(a.iterations == b.iterations && a.residual == b.residual &&
+          a.translation_residual.displacement == b.translation_residuals.at(0).displacement &&
+          a.translation_residual.velocity == b.translation_residuals.at(0).velocity &&
           same(one,history.front()) && same(force,load.front()),"single-body FSI regression");
     amrex::Print() << "Multi-body strong iterations " << strong.iterations
                    << ", maximum residual " << strong.residual << '\n';

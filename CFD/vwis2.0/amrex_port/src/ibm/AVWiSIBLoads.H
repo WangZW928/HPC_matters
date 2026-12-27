@@ -3,6 +3,9 @@
 
 #include "AVWiSIBRotor.H"
 
+#include <cstddef>
+#include <vector>
+
 namespace amrex {
 class Geometry;
 class MultiFab;
@@ -38,6 +41,8 @@ struct Loads {
  * a valid-box layout, with correctly filled inter-box and periodic halos one cell
  * deep. The tag values 0 and 1 denote fluid, and 3 denotes solid. A sampling
  * stencil that uses a solid, invalid, or out-of-domain XY cell fails the call.
+ * For a closed surface on the uniform grid, paths from the quadrature point
+ * to the sample and its nonzero donors must be clear of the periodic surface.
  */
 Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
                       Vec const& displacement, Vec const& wall_velocity,
@@ -46,6 +51,25 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit,
                       Rotor const& rotor = {}, bool two_sided = false);
 
+namespace detail {
+
+struct PlacedLoadSurface {
+    SurfaceSearch const& search;
+    Vec lower, upper; // Conservative world-space bounds before periodic wrapping.
+    Vec displacement;
+    Rotor rotor;
+    bool spans_period;
+};
+
+// All ranks supply the same placements in registration order. Only other
+// instances can occlude the current body, including instances sharing a search.
+Loads integrate_loads(amrex::Geometry const& geometry,
+                      std::vector<PlacedLoadSurface> const& surfaces, std::size_t body,
+                      Vec const& wall_velocity, Vec const& moment_center, amrex::MultiFab const& tags,
+                      amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
+                      double viscosity, ShearScheme shear_scheme);
+
+} // namespace detail
 } // namespace avwis::ibm
 
 #endif

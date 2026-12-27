@@ -1,0 +1,68 @@
+#ifndef AVWIS_IBM_APP_H_
+#define AVWIS_IBM_APP_H_
+
+#include "AVWiSIBMultiCoupling.H"
+#include "AVWiSIBShaft.H"
+#include "AVWiSIBSurfaceStats.H"
+
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace avwis::ibm::app {
+
+struct Config {
+    std::string surface, output, plot_dir, id;
+    UcdTransform transform;
+    bool thin = false;
+    Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
+    std::array<int,3> n_cell;
+    AdvanceOptions advance;
+    ShearScheme shear_scheme = ShearScheme::LinearFit;
+    LoadScheme load_scheme = LoadScheme::Triangles;
+    int max_grid_size = 16;
+    int plot_interval = 0;
+    int steps;
+    double dt, reference_area;
+    double motion_period = 1;
+    double y_stretch = 0;
+    Rotor rotor{};
+    double inertia = 0;
+    double damping = 0;
+    int rotor_hold_steps = 1;
+    std::optional<CouplingOptions> coupling;
+    StructureState initial{};
+    // Treat pressure from the initial projection as an impulse only if
+    // explicitly requested. Raw fluid loads remain observable in the CSV.
+    bool viscous_start = false;
+    std::string restart, checkpoint;
+    std::string surface_dir;
+    int surface_interval = 0;
+    SurfaceFormat surface_format = SurfaceFormat::csv;
+};
+
+// The driver owns time, force and structural histories. Grid, surface, fluid
+// controls, accepted pose and face fields are covered by Advance::checkpoint.
+struct History {
+    int step = 0;
+    StructureHistory structure;
+    BodyLoad load;
+};
+
+std::vector<Config> read_bodies();
+bool has_motion(Vec const& amplitude);
+double angular_frequency(Config const& config);
+bool positive(double value);
+
+// The body order in settings, history and signatures must be identical.
+std::string signature(Config const& config);
+std::string save_history(History const& history);
+History restore_history(std::string const& text, Config const& config,
+                        BodyMotion const& fluid, Vec const& area);
+std::string pack(std::vector<std::string> const& parts);
+std::vector<std::string> unpack(std::string const& text, std::size_t count);
+
+} // namespace avwis::ibm::app
+#endif

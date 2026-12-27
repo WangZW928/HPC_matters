@@ -11,8 +11,38 @@ from cylinder_audit import CASES, COLUMNS, DT, check, close, run
 from fsi_audit import DAMP, MU, R, V0, read, verify_defect
 
 
+def check_paths(command, work):
+    """Validate all destinations before creating the first body's CSV."""
+    run(command+["--help"], work, "help")
+    usage = (work/"help.log").read_text()
+    check("Usage: avwis_ibm_flow" in usage and "ibm.<name>.output" in usage, "missing driver help")
+    marker = work/"reserved"
+    marker.mkdir()
+    (marker/"data").write_bytes(b"existing data")
+    (work/"alias").symlink_to(marker, target_is_directory=True)
+    common = command+[str(CASES/"tandem.in"), "ibm.front.output=reserved/new.csv"]
+    conflict = "Overlapping IBM input/output paths"
+    for label, extra, error in (
+        ("csv_alias", ["ibm.rear.output=alias/new.csv"], conflict),
+        ("csv_existing", ["ibm.rear.output=reserved/data"], "Cannot create IBM CSV"),
+        ("csv_surface", ["ibm.rear.output=./cylinder.ucd"], conflict),
+        ("csv_restart", ["ibm.restart=alias"], conflict),
+        ("csv_checkpoint", ["ibm.checkpoint=./rear.csv"], conflict),
+        ("csv_plot", ["ibm.plot_dir=rear.csv", "ibm.plot_interval=1"], conflict),
+        ("existing_checkpoint", ["ibm.checkpoint=alias"], conflict),
+        ("new_parent", ["ibm.checkpoint=missing/chk"], "Cannot create new IBM checkpoint"),
+        ("bad_body", ["ibm.rear.dgf=1 0"], "IBM body rear:"),
+    ):
+        run(common+extra, work, label, error)
+        check(not (marker/"new.csv").exists() and not (work/"rear.csv").exists(),
+              f"{label} left partial output")
+        check((marker/"data").read_bytes() == b"existing data", f"{label} changed input data")
+
+
 def audit(command, work):
     run([sys.executable, "-B", str(CASES/"make_cylinder.py"), "cylinder.ucd"], work, "mesh")
+
+    check_paths(command, work)
 
     def solve(label, first=0, last=3, *extra, error=None):
         outputs = [work/f"{label}_{name}.csv" for name in ("front", "rear")]

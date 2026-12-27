@@ -27,9 +27,13 @@ target_link_libraries(avwis_ibm PUBLIC AMReX::amrex avwis_metric)
 target_compile_features(avwis_ibm PUBLIC cxx_std_17)
 avwis_enable_cuda(avwis_ibm DEVICE_LINK ${AVWIS_IBM_SOURCES})
 
-set(ibm_application applications/ibm/AVWiSIBMFlow.cpp)
+set(ibm_application
+    applications/ibm/AVWiSIBMFlow.cpp
+    applications/ibm/AVWiSIBMInput.cpp
+    applications/ibm/AVWiSIBMHistory.cpp)
 add_executable(avwis_ibm_flow ${ibm_application})
 target_link_libraries(avwis_ibm_flow PRIVATE avwis_ibm)
+target_include_directories(avwis_ibm_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
 
 if (BUILD_TESTING)
@@ -164,6 +168,7 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_advance tests/ibm/AdvanceTest.cpp)
     avwis_ibm_test(avwis_ibm_open_sweep tests/ibm/OpenSweepTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
+    avwis_ibm_test(avwis_ibm_pressure_loads tests/ibm/PressureLoadTest.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     add_test(NAME avwis_ibm_face_cli
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/face_cli_audit.py"
@@ -214,13 +219,11 @@ if (BUILD_TESTING)
         set_tests_properties(avwis_ibm_eb_reference PROPERTIES TIMEOUT 300)
     endif()
 
-    add_test(NAME avwis_ibm_swept_volume
-        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
     if (avwis_numpy_import_result STREQUAL "0")
         if (NOT AMReX_MPI AND NOT AMReX_CUDA)
             avwis_ibm_test(avwis_ibm_step_budget tests/ibm/ComovingBudget.cpp
                 "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/step_budget_audit.py"
-                --exe $<TARGET_FILE:avwis_ibm_flow> --control-exe $<TARGET_FILE:avwis_ibm_step_budget>
+                --exe $<TARGET_FILE:avwis_ibm_flow> --control-exe $<TARGET_FILE:avwis_ibm_step_budget> --require-direct
                 --work-root "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(avwis_ibm_step_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi
@@ -237,13 +240,15 @@ if (BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_flow_audit.py"
                 --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}" --steps 64)
         set_tests_properties(avwis_ibm_swept_flow PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+        add_test(NAME avwis_ibm_swept_volume
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_swept_cylinder.py")
+        add_test(NAME avwis_ibm_swept_projection
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_projection.py" --quick)
+        set_tests_properties(avwis_ibm_swept_projection PROPERTIES TIMEOUT 60 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+        add_test(NAME avwis_ibm_swept_history
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_history.py")
+        set_tests_properties(avwis_ibm_swept_history PROPERTIES TIMEOUT 120 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     endif()
-    add_test(NAME avwis_ibm_swept_projection
-        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_projection.py" --quick)
-    set_tests_properties(avwis_ibm_swept_projection PROPERTIES TIMEOUT 60 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
-    add_test(NAME avwis_ibm_swept_history
-        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/swept_history.py")
-    set_tests_properties(avwis_ibm_swept_history PROPERTIES TIMEOUT 120 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     add_test(NAME avwis_ibm_load_audit
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/test_load_audit.py")
     add_test(NAME avwis_ibm_rotor
