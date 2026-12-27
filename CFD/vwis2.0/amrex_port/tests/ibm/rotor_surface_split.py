@@ -1,0 +1,248 @@
+"""Rebuild three-blade surface moments and work from selected IBM checkpoints."""
+
+import argparse
+import csv
+from itertools import product
+import json
+import math
+from pathlib import Path
+import shlex
+
+import numpy as np
+
+from rotor_budget import (BLADE_LOWER, BLADE_UPPER, blade_frames, check_tags, close, read_state,
+                          require, rigid_velocity)
+
+
+MOMENTS = ("pressure_moment_x", "viscous_moment_x", "torque_x")
+FACES_PER_BLADE = 44
+NODES_PER_BLADE = 24
+
+
+def mesh(path):
+    records = [line.split('#', 1)[0].split() for line in path.read_text().splitlines()]
+    counts, *records = [record for record in records if record]
+    nodes, faces = 3*NODES_PER_BLADE, 3*FACES_PER_BLADE
+    require(list(map(int, counts)) == [nodes, faces, 0, 0, 0] and len(records) == nodes+faces,
+            "expected the three closed blades from make_rotor.py")
+    require(all(len(row) == 4 and int(row[0]) == i for i, row in enumerate(records[:nodes], 1)),
+            "unexpected UCD node records")
+    require(all(len(row) == 6 and int(row[0]) == i and row[2] == "tri"
+                for i, row in enumerate(records[nodes:], 1)), "unexpected UCD face records")
+    # Normalize signed zeros before matching the checkpoint's reference mesh.
+    points = np.array([list(map(float, row[1:])) for row in records[:nodes]]) + 0.
+    triangles = np.array([list(map(int, row[3:])) for row in records[nodes:]]) - 1
+    for blade, frame in enumerate(blade_frames(0.)):
+        first = blade*NODES_PER_BLADE
+        blade_points = points[first:first+NODES_PER_BLADE]
+        local = blade_points @ frame.T
+        require(np.allclose(local.min(axis=0), BLADE_LOWER, atol=2.e-14, rtol=0.) and
+                np.allclose(local.max(axis=0), BLADE_UPPER, atol=2.e-14, rtol=0.),
+                f"blade {blade}: unexpected rectangle")
+        start = blade*FACES_PER_BLADE
+        indices = triangles[start:start+FACES_PER_BLADE]
+        require(np.all((indices >= first) & (indices < first+NODES_PER_BLADE)),
+                f"blade {blade}: triangles must belong to one blade")
+        vertices = points[indices]
+        cross = np.cross(vertices[:, 1]-vertices[:, 0], vertices[:, 2]-vertices[:, 0])
+        outward = np.sum(cross*(vertices.mean(axis=1)-blade_points.mean(axis=0)), axis=-1)
+        require(np.all(np.isfinite(outward) & (outward != 0)), f"blade {blade}: degenerate triangles")
+        indices[outward < 0] = indices[outward < 0][:, [0, 2, 1]]
+
+    # The singleton checkpoint fingerprints the outward-oriented reference mesh.
+    checksum = 14695981039346656037
+    data = points.astype('<f8').tobytes() + triangles.astype('<i4').tobytes()
+    for byte in data:
+        checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return points[triangles].reshape(3, FACES_PER_BLADE, 3, 3), [nodes, faces, checksum]
+
+
+def header(work, step):
+    return (work / f"step-{step:04d}.chk" / "Header").read_text().splitlines()
+
+
+def configuration(lines, mesh_signature):
+    require(len(lines) == 9 and lines[0].startswith("avwis-ibm-checkpoint-v1 ") and
+            shlex.split(lines[0])[-2:] == ["3", "8"], "expected a singleton 3-D binary64 IBM checkpoint")
+    require(list(map(int, lines[1].split())) == mesh_signature, "rotor.ucd differs from checkpoint mesh")
+    domain = [line.split() for line in lines[2:5]]
+    require([int(axis[0]) for axis in domain] == [0, 0, 0] and
+            [int(axis[4]) for axis in domain] == [0, 0, 1], "unsupported grid origin or periodicity")
+    grid = tuple(int(axis[1])+1 for axis in domain)
+    factor = grid[0] // 36
+    require(factor > 0 and grid == (36*factor, 32*factor, 32*factor), "expected the rotor audit grid")
+    lower, upper = (np.array([float(axis[i]) for axis in domain]) for i in (2, 3))
+    require(np.array_equal(lower, [-1.4, -1.6, -1.6]) and np.array_equal(upper, [2.2, 1.6, 1.6]),
+            "unexpected rotor domain bounds")
+    options = lines[5].split()
+    require(len(options) == 6 and options[4] == '0' and options[5] in ('0', '1'),
+            "expected standard Cartesian flow with optional persistent increments")
+    viscosity = float(options[1])
+    signature = shlex.split(lines[6])[0].split()
+    require(len(signature) >= 17 and signature[0] == "ibm-flow-v1" and
+            signature[3] == '0' and signature[5] == '1' and list(map(float, signature[11:17])) == [0.]*6 and
+            "legacy-faces-v1" not in signature and "fsi" not in signature,
+            "expected default triangular loads and linear-fit shear on the fixed-center x-axis rotor")
+    dt = float(signature[1])
+    require(math.isfinite(dt) and dt > 0 and math.isfinite(viscosity) and viscosity >= 0,
+            "invalid timestep or viscosity")
+    return grid, lower, (upper-lower)/grid, dt, viscosity, options[5] == '1'
+
+
+def load_row(work, step, contract, dt):
+    label = f"step-{step:04d}"
+    lines = header(work, step)
+    require(len(lines) == 9 and lines[:7] == contract, f"{label}: checkpoint configuration changed")
+    history = shlex.split(lines[8])
+    require(len(history) == 1 and history[0].split()[1:2] == [str(step)],
+            f"{label}: checkpoint step differs from requested step")
+    motion = list(map(float, lines[7].split()))
+    require(len(motion) == 13 and motion[:11] == [0.]*9+[1., 0.], f"{label}: invalid accepted rotor pose")
+    with (work / f"{label}.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    require(len(rows) == 1, f"{label}: expected one accepted CSV row")
+    row = {key: float(value) for key, value in rows[0].items()}
+    require(row["step"] == step and all(map(math.isfinite, row.values())), f"{label}: invalid accepted history")
+    close(row["time"], step*dt, f"{label}: accepted time")
+    close(row["rotor_angle"], motion[11], f"{label}: checkpoint angle")
+    close(row["rotor_omega"], motion[12], f"{label}: checkpoint speed")
+    return row
+
+
+def trilinear(samples, tags, pressure, velocity, lower, spacing):
+    centered = (samples-lower)/spacing - .5
+    base = np.floor(centered).astype(int)
+    fraction = centered-base
+    p = np.zeros(samples.shape[:-1])
+    u = np.zeros_like(samples)
+    nz, ny, nx = tags.shape
+    for offset in product((0, 1), repeat=3):
+        x, y, z = np.moveaxis(base+offset, -1, 0)
+        weight = np.prod(np.where(offset, fraction, 1.-fraction), axis=-1)
+        require(np.all((0 <= x) & (x < nx) & (0 <= y) & (y < ny)), "sample stencil outside the XY grid")
+        index = (z % nz, y, x)
+        require(np.all((weight == 0) | (tags[index] != 3)), "sample stencil includes a solid donor")
+        p += weight*pressure[index]
+        u += weight[..., None]*velocity[index]
+    return p, u
+
+
+def integrate(reference, state, angle, omega, lower, spacing, viscosity):
+    tags, _, pressure, velocity = state
+    c, s = math.cos(angle), math.sin(angle)
+    rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    faces = reference @ rotation.T
+    cross = np.cross(faces[:, :, 1]-faces[:, :, 0], faces[:, :, 2]-faces[:, :, 0])
+    twice_area = np.linalg.norm(cross, axis=-1)
+    normal = cross/twice_area[..., None]
+    weight = twice_area[..., None]/6.
+    rule = (np.ones((3, 3)) + 3.*np.eye(3))/6.
+    points = rule @ faces
+
+    projected_width = np.abs(normal) @ spacing
+    distance = projected_width[..., None]*np.array([1.5, 2.5])
+    samples = points[..., None, :] + distance[:, :, None, :, None]*normal[:, :, None, None, :]
+    p, u = trilinear(samples, tags, pressure, velocity, lower, spacing)
+    relative = u-rigid_velocity(samples, omega)
+    n = normal[:, :, None, None, :]
+    tangent = relative - np.sum(relative*n, axis=-1, keepdims=True)*n
+
+    pressure_trace = 2.5*p[..., 0] - 1.5*p[..., 1]
+    projected = np.sum(tangent*distance[:, :, None, :, None], axis=-2)
+    derivative = projected / np.sum(distance**2, axis=-1)[..., None, None]
+    pressure_traction = -pressure_trace[..., None]*normal[:, :, None, :]
+    viscous_traction = viscosity*derivative
+
+    def shaft_moment(traction):
+        return np.sum(weight*np.cross(points, traction)[..., 0], axis=(1, 2))
+
+    area = np.sum(twice_area/2., axis=1)
+    pressure_moment, viscous_moment = shaft_moment(pressure_traction), shaft_moment(viscous_traction)
+    moments = np.column_stack((pressure_moment, viscous_moment, pressure_moment+viscous_moment))
+    slip = 2.5*tangent[..., 0, :] - 1.5*tangent[..., 1, :]
+    slip_rms = np.sqrt(np.sum(weight*np.sum(slip**2, axis=-1), axis=(1, 2))/area)
+    return area, moments, slip_rms
+
+
+def step_range(text):
+    try:
+        first, last = map(int, text.split(":"))
+        if 1 <= first <= last:
+            return first, last
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected inclusive FIRST:LAST with 1 <= FIRST <= LAST")
+
+
+def components(values, labels=MOMENTS):
+    return dict(zip(labels, map(float, values)))
+
+
+def analyze(work, ranges):
+    reference, mesh_signature = mesh(work / "rotor.ucd")
+    summary = work / "summary.json"
+    setup = json.loads(summary.read_text()) if summary.exists() else None
+    if not ranges:
+        saved = (int(p.stem.split('-')[1]) for p in work.glob("step-*.csv"))
+        last = setup["steps"] if setup is not None else max(saved, default=0)
+        require(last > 0, "expected at least one accepted advance")
+        ranges = [(1, last)]
+    anchor = header(work, ranges[0][0]-1)
+    grid, lower, spacing, dt, viscosity, persistent = configuration(anchor, mesh_signature)
+    if setup is not None:
+        require(setup["status"] == "PASS", "checkpoint budget audit did not pass")
+        require(tuple(setup["grid"]) == grid and setup.get("persistent", False) == persistent,
+                "summary grid or increment mode differs from the checkpoint")
+        close(setup["dt"], dt, "summary timestep")
+    xyz = np.meshgrid(*(lo + delta*(np.arange(n)+.5) for lo, delta, n in
+                        zip(lower[::-1], spacing[::-1], grid[::-1])), indexing="ij")
+    position = np.stack(xyz[::-1], axis=-1)
+
+    work_labels = ("pressure", "viscous", "total")
+    checked = (*MOMENTS, "wetted_area", "aero_power")
+    errors = dict.fromkeys(checked, 0.)
+    windows = []
+    for first, last in ranges:
+        previous = load_row(work, first-1, anchor[:7], dt)
+        steps = []
+        work_sum = np.zeros((3, 3))
+        for step in range(first, last+1):
+            row = load_row(work, step, anchor[:7], dt)
+            angle, omega = row["rotor_angle"], row["rotor_omega"]
+            state = read_state(work, step, grid)
+            check_tags(state[0], position, angle)
+            area, moments, slip = integrate(reference, state, angle, omega, lower, spacing, viscosity)
+            total = moments.sum(axis=0)
+            for key, modeled in zip(checked, (*total, area.sum(), total[2]*omega)):
+                close(float(modeled), row[key], f"step {step}: {key}")
+                errors[key] = max(errors[key], abs(float(modeled)-row[key]))
+            travel = angle-previous["rotor_angle"]
+            close(travel, .5*dt*(omega+previous["rotor_omega"]), f"step {step}: shaft travel")
+            step_work = travel*moments
+            work_sum += step_work
+            blades = [dict(blade=b, wetted_area=float(area[b]), moments=components(moments[b]),
+                           work=components(step_work[b], work_labels), tangent_slip_proxy_rms=float(slip[b]))
+                      for b in range(3)]
+            steps.append(dict(step=step, time=row["time"], angle=angle, angle_change=travel, blades=blades,
+                              moments=components(total), work=components(step_work.sum(axis=0), work_labels)))
+            previous = row
+        windows.append(dict(first=first, last=last, steps=steps,
+                            blades=[dict(blade=b, work=components(work_sum[b], work_labels)) for b in range(3)],
+                            work=components(work_sum.sum(axis=0), work_labels)))
+
+    return dict(grid=grid, dt=dt, viscosity=viscosity, persistent=persistent,
+                work_rule="current surface torque times accepted angular travel",
+                tangent_slip_proxy="area RMS of the two-sample linear extrapolation of wall-relative tangential velocity",
+                max_csv_error=errors, windows=windows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, required=True, help="directory with rotor.ucd and step archives")
+    parser.add_argument("--range", type=step_range, action="append", help="inclusive FIRST:LAST, repeatable")
+    args = parser.parse_args()
+    print(json.dumps(analyze(args.work, args.range), indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()
