@@ -33,6 +33,7 @@ struct Config {
     double inertia = 0;
     double damping = 0;
     int rotor_hold_steps = 1;
+    bool shaft_reaction = false;
     std::optional<CouplingOptions> coupling;
     StructureState initial{};
     // The weak predictor normally takes the full projected load. The
@@ -50,6 +51,7 @@ struct History {
     int step = 0;
     StructureHistory structure;
     BodyLoad load;
+    std::optional<double> shaft_reaction_torque;
 };
 
 std::vector<Config> read_bodies();

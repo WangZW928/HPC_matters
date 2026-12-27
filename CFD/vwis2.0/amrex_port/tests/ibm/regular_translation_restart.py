@@ -28,12 +28,14 @@ VECTOR = r"\((-?\d+),(-?\d+),(-?\d+)\)"
 BOX = re.compile(r"\("+VECTOR+" "+VECTOR+" "+VECTOR+r"\) (\d+)$")
 
 
-def field(path, name):
+def field(path, name, *, grid=None, max_width=None):
     """Read all native binary64 FABs, including nonzero origins and overlapping faces."""
     stagger = STAGGER.get(name, (0, 0, 0))
     components = {"Cell": 6, "Velocity": 3, "Inlet": 3}.get(name, 1)
     origin = (-1, 0, 0) if name == "Inlet" else (0, 0, 0)
-    shape = (1, NY, NZ) if name == "Inlet" else tuple(v+s for v, s in zip((NX, NY, NZ), stagger))
+    nx, ny, nz = grid if grid is not None else (NX, NY, NZ)
+    shape = (1, ny, nz) if name == "Inlet" else tuple(v+s for v, s in zip((nx, ny, nz), stagger))
+    largest_width = 0
     result = np.full((components, *shape[::-1]), np.nan)
     records = re.findall(r"FabOnDisk:\s+(\S+)\s+(\d+)", (path/(name+"_H")).read_text())
     check(records, f"{path}: missing {name} FABs")
@@ -49,6 +51,8 @@ def field(path, name):
             limits = [slice(a-o, b-o+1) for a, b, o in zip(data[:3], data[3:6], origin)]
             check(all(0 <= s.start < s.stop <= n for s, n in zip(limits, shape)),
                   f"{path}: invalid {name} bounds")
+            width = max(s.stop-s.start-extra for s, extra in zip(limits, stagger))
+            largest_width = max(largest_width, width)
             block = result[(slice(None), *limits[::-1])]
             values = np.fromfile(stream, dtype="<f8", count=block.size).reshape(block.shape)
         check(np.isfinite(values).all(), f"{path}: nonfinite {name} FAB")
@@ -57,6 +61,8 @@ def field(path, name):
               (name in STAGGER and np.array_equal(values[old], block[old]))),
               f"{path}: unexpected overlap or inconsistent {name} faces")
         block[:] = values
+    if max_width is not None:
+        check(largest_width == max_width, f"{path}: {name} maximum box width {largest_width}, expected {max_width}")
     check(np.isfinite(result).all(), f"{path}: incomplete {name} field")
     if name == "Fz":
         check(np.array_equal(result[:, 0], result[:, -1]), f"{path}: z seam differs")

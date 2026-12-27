@@ -20,6 +20,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBAdvance.cpp
     src/ibm/AVWiSIBMomentumBudget.cpp
     src/ibm/AVWiSIBReaction.cpp
+    src/ibm/AVWiSIBRotorReaction.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
     src/ibm/AVWiSIBLoads.cpp)
@@ -175,6 +176,7 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_open_sweep tests/ibm/OpenSweepTest.cpp)
     avwis_ibm_test(avwis_ibm_loads tests/ibm/LoadsTest.cpp)
     avwis_ibm_test(avwis_ibm_pressure_loads tests/ibm/PressureLoadTest.cpp)
+    avwis_ibm_test(avwis_ibm_rotor_pressure tests/ibm/RotorPressure.cpp)
     avwis_ibm_test(avwis_ibm_legacy_face_loads tests/ibm/LegacyFaceLoadsTest.cpp)
     add_test(NAME avwis_ibm_face_cli
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/face_cli_audit.py"
@@ -236,6 +238,10 @@ if (BUILD_TESTING)
                 --require-direct --require-reaction
                 --work-root "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(avwis_ibm_step_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+            add_test(NAME avwis_ibm_rotor_budget
+                COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_budget.py"
+                    --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(avwis_ibm_rotor_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi
                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_switch_restart.py"
                     --cpu $<TARGET_FILE:avwis_ibm_flow> --open-sweep --cpu-only
@@ -265,6 +271,10 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_rotor PROPERTIES TIMEOUT 300)
+    add_test(NAME avwis_ibm_rotor_feedback
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_feedback.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_rotor_feedback PROPERTIES TIMEOUT 600)
     add_test(NAME avwis_ibm_prescribed_axis
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/prescribed_axis_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

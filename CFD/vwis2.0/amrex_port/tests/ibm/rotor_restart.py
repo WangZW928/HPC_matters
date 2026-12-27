@@ -1,0 +1,135 @@
+"""Verify reaction-driven shaft and field restart across CPU, MPI and single-GPU CUDA."""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+import shlex
+import sys
+
+import numpy as np
+
+from cylinder_audit import INTEGER_COLUMNS, run
+from regular_translation_restart import LIMITS, field
+from rotor_feedback import CASES, DAMPING, HOLD, INERTIA, PREFIX, audit, close, require
+
+TORQUE = PREFIX + "torque"
+FIELDS = ("Velocity", "Pressure", "Fx", "Fy", "Fz")
+LAST_STEP = 10
+MPI_LAST = 4
+INITIAL_SPEED = 0.5
+
+
+def read_field(path, name, max_width):
+    grid = (36, 32, 32)
+    bounds = [tuple(map(int, line.split()[:2])) for line in (path / "Header").read_text().splitlines()[2:5]]
+    require(bounds == [(0, n-1) for n in grid], f"{path}: unexpected grid")
+    return field(path, name, grid=grid, max_width=max_width)
+
+
+def check_checkpoint(path, row):
+    header = (path / "Header").read_text().splitlines()
+    motion = list(map(float, header[-2].split()))
+    require(motion[9:11] == [1, 0], f"{path}: accepted x-axis rotor missing")
+    close(motion[11], row["rotor_angle"], f"{path}: accepted angle", 0.)
+    close(motion[12], row["rotor_omega"], f"{path}: accepted speed", 0.)
+    history = shlex.split(header[-1])
+    require(len(history) == 1, f"{path}: malformed singleton history")
+    version, step, *payload = history[0].split()
+    require(version == "history-v3" and int(step) == row["step"], f"{path}: incorrect feedback history")
+    close(float(payload[-1]), row[TORQUE], f"{path}: serialized reaction torque", 0.)
+    close(float(payload[-4]), row["torque_x"], f"{path}: serialized surface torque", 0.)
+
+
+def compare_rows(reference, actual):
+    differences = {}
+    for expected, row in zip(reference, actual):
+        require(row.keys() == expected.keys(), "CSV schema changed across backends")
+        for key, value in expected.items():
+            if key in ("projection_iterations", "fallback_stencils"):
+                continue
+            if key in INTEGER_COLUMNS or key == PREFIX + "recorded":
+                limit = 0.
+            elif "force" in key or "moment" in key or key in (
+                    "Cd", "Cl", "Ct", "Cp", "torque_x", "aero_power", TORQUE, "torque_used"):
+                limit = LIMITS["loads"]
+            else:
+                limit = LIMITS["budget"]
+            error = abs(row[key] - value)
+            differences[key] = max(differences.get(key, 0.), error)
+            require(error <= limit, f"step {row['step']:g} {key}: absolute error {error:.17g} > {limit:g}")
+    return differences
+
+
+def verify(args, work, summary):
+    run([sys.executable, "-B", str(CASES / "make_rotor.py"), "rotor.ucd"], work, "surface")
+    cpu = [str(args.cpu.resolve())]
+    mpi = ["mpiexec", "-n", str(args.ranks), str(args.mpi.resolve())]
+    cuda = [str(args.cuda.resolve())]
+
+    def solve(name, command, first, last, width, restart=None):
+        options = [] if restart is None else [f"ibm.restart={restart}.chk"]
+        run(command + [str(CASES / "rotor.in"), f"ibm.output={name}.csv", f"ibm.steps={last}",
+                       f"ibm.max_grid_size={width}", f"ibm.checkpoint={name}.chk",
+                       f"ibm.rotor_omega={INITIAL_SPEED}", f"ibm.rotor_inertia={INERTIA}",
+                       f"ibm.generator_damping={DAMPING}", f"ibm.rotor_hold_steps={HOLD}",
+                       "ibm.shaft_torque=reaction", *options], work, name)
+        with (work / f"{name}.csv").open(newline="", encoding="ascii") as stream:
+            rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(stream)]
+        require([row["step"] for row in rows] == list(range(first, last + 1)), f"{name}: output steps")
+        check_checkpoint(work / f"{name}.chk", rows[-1])
+        return rows
+
+    reference = solve("continuous", cpu, 0, LAST_STEP, 16)
+    prefix = solve("cpu", cpu, 0, HOLD, 16)
+    middle = solve("mpi", mpi, HOLD + 1, MPI_LAST, 8, "cpu")
+    suffix = solve("cuda", cuda, MPI_LAST + 1, LAST_STEP, 12, "mpi")
+    chain = prefix + middle + suffix
+    summary["reference"] = audit(reference, TORQUE)
+    summary["restart"] = audit(chain, TORQUE)
+    summary["restart_interface"] = []
+    for before, after in ((prefix[-1], middle[0]), (middle[-1], suffix[0])):
+        require(abs(before[TORQUE]) > 1.e-8, f"step {before['step']:g}: zero feedback across restart")
+        close(after["torque_used"], before[TORQUE], "restored torque", 0.)
+        summary["restart_interface"].append(dict(step=int(after["step"]), torque=after["torque_used"]))
+    require(chain[HOLD]["rotor_omega"] == INITIAL_SPEED and
+            abs(chain[HOLD + 1]["rotor_omega"] - INITIAL_SPEED) > 1.e-8,
+            "shaft must hold its startup speed and respond to torque after release")
+    summary["max_csv_difference"] = compare_rows(reference, chain)
+    summary["switch_steps"] = [int(row["step"]) for row in chain
+                               if row["newly_covered"] or row["newly_revealed"]]
+    require(summary["switch_steps"], "restart chain never changed mask tags")
+    # Verify layout actually changed on the intermediate checkpoint as well.
+    read_field(work / "mpi.chk", "Velocity", 8)
+    max_fields = {}
+    for name in FIELDS:
+        expected = read_field(work / "continuous.chk", name, 16)
+        actual = read_field(work / "cuda.chk", name, 12)
+        error = float(np.max(np.abs(actual - expected)))
+        require(error <= LIMITS[name], f"{name}: absolute error {error:.17g} > {LIMITS[name]:g}")
+        max_fields[name] = error
+    summary["max_field_difference"] = max_fields
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("cpu", "mpi", "cuda", "work"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--ranks", type=int, default=4, choices=(4,))
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True)
+    summary = dict(status="FAIL", ranks=args.ranks)
+    try:
+        verify(args, work, summary)
+        summary["status"] = "PASS"
+    except Exception as error:
+        summary["error"] = str(error)
+        raise
+    finally:
+        (work / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        print(json.dumps(summary, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

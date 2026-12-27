@@ -87,6 +87,7 @@ struct AdvanceOptions {
     // Record solver-stage fluid momenta on positive-time mirror_remap steps.
     bool momentum_budget = false;
     bool interface_reaction = false; // Record the discrete reaction on positive-time mirror_remap steps.
+    bool rotor_reaction = false; // Record the x-axis reaction on positive-time rotor steps.
     bool wall_extrapolation = false; // Experimental solid-neighbor trace for explicit diffusion.
 };
 
@@ -113,6 +114,24 @@ struct InterfaceReaction {
     Vec boundary{};    // Outer boundary reconstruction impulse.
 };
 
+struct RotorReaction {
+    bool recorded = false;
+    double torque = 0; // Body torque at unit density, positive about +x.
+    double angular_before = 0;
+    double angular_after = 0;
+    // Fluid angular impulses on the current step.
+    double capacity = 0;
+    double geometry = 0;
+    double advection = 0;
+    double diffusion = 0;
+    double pressure = 0;
+    double constraint = 0;
+    double outer = 0;
+    double interior = 0;
+    double seam = 0;
+    double boundary = 0;
+};
+
 struct AdvanceReport {
     ProjectionReport projection{};
     amrex::Long fluid = 0;  // Regular fluid cells.
@@ -137,6 +156,7 @@ struct AdvanceReport {
     double momentum_residual = 0;
     MomentumBudget momentum_budget{};
     InterfaceReaction reaction{};
+    RotorReaction rotor_reaction{};
 };
 
 // Single-level Cartesian incompressible flow with independent,

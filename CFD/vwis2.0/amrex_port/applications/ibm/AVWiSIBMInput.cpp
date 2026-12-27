@@ -321,6 +321,22 @@ static Config read_common(amrex::ParmParse const& global)
     advance.open_sweep = read_switch(global,"open_sweep");
     advance.momentum_budget = read_switch(global,"momentum_budget");
     advance.interface_reaction = read_switch(global,"interface_reaction");
+    advance.rotor_reaction = read_switch(global,"rotor_reaction");
+    std::string shaft_torque = "surface";
+    read_scalar(global,"shaft_torque",shaft_torque,false);
+    if (shaft_torque != "surface" && shaft_torque != "reaction") {
+        throw std::invalid_argument("ibm.shaft_torque requires surface or reaction");
+    }
+    config.shaft_reaction = shaft_torque == "reaction";
+    if (config.shaft_reaction) {
+        if (global.contains("rotor_reaction") && !advance.rotor_reaction) {
+            throw std::invalid_argument("ibm.shaft_torque=reaction conflicts with ibm.rotor_reaction=0");
+        }
+        advance.rotor_reaction = true;
+    }
+    if (advance.rotor_reaction && global.contains("bodies")) {
+        throw std::invalid_argument("ibm.rotor_reaction requires one body without ibm.bodies");
+    }
     advance.wall_extrapolation = read_switch(global,"wall_extrapolation");
     if (advance.open_sweep && !advance.mirror_remap) {
         throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
@@ -367,6 +383,20 @@ static void check_body_modes(Config const& config, bool multiple)
     auto const& advance = config.advance;
     bool const rfsi = config.coupling && config.coupling->structure.rotation_axis >= 0;
     bool const fsi = config.coupling && !rfsi;
+    if (config.shaft_reaction &&
+        (!config.rotor.enabled || config.rotor.axis != 0 || config.inertia <= 0 || config.coupling)) {
+        throw std::invalid_argument("ibm.shaft_torque=reaction requires an independent x-axis rotor with positive ibm.rotor_inertia");
+    }
+    if (advance.rotor_reaction &&
+        (multiple || !config.rotor.enabled || config.rotor.axis != 0 || config.thin || config.coupling ||
+         has_motion(config.motion_amplitude) || config.y_stretch != 0 ||
+         config.load_scheme != LoadScheme::Triangles || advance.wallfunction ||
+         advance.stationary_increment || advance.persistent_increment ||
+         advance.mirror_remap || advance.legacy_regular)) {
+        throw std::invalid_argument(
+            "ibm.rotor_reaction requires one closed non-thin fixed-center x-axis rotor on the standard uniform grid"
+            " with triangle loads, without FSI, wallfunction, increments, mirror_remap or legacy_regular");
+    }
     if (advance.legacy_regular &&
         (multiple || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude))) {
         throw std::invalid_argument("legacy_regular requires one fixed body or a single translating FSI body");

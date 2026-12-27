@@ -1,5 +1,6 @@
 #include "AVWiSIBMApp.H"
 
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -27,6 +28,7 @@ std::string signature(Config const& c)
     for (double x : c.motion_amplitude) os << ' ' << x;
     // Older prescribed rotors always used x. Preserve their signature.
     if (c.rotor.enabled && c.rotor.axis != 0) os << " prescribed-axis-v1 " << c.rotor.axis;
+    if (c.shaft_reaction) os << " reaction-shaft-v1";
     if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
     if (c.coupling) {
         auto const& m = *c.coupling;
@@ -50,7 +52,8 @@ std::string save_history(History const& h)
     std::ostringstream os;
     os.imbue(std::locale::classic());
     os << std::setprecision(std::numeric_limits<double>::max_digits10)
-       << (h.load.projected_area ? "history-v2 " : "history-v1 ") << h.step;
+       << (h.shaft_reaction_torque ? "history-v3 " :
+           h.load.projected_area ? "history-v2 " : "history-v1 ") << h.step;
     put_state(os,h.structure.accepted);
     put_state(os,h.structure.previous);
     for (auto const& v : {h.structure.previous_moment,h.load.force,h.load.moment}) {
@@ -59,6 +62,7 @@ std::string save_history(History const& h)
     if (h.load.projected_area) {
         for (double x : *h.load.projected_area) os << ' ' << x;
     }
+    if (h.shaft_reaction_torque) os << ' ' << *h.shaft_reaction_torque;
     return os.str();
 }
 
@@ -82,7 +86,11 @@ History restore_history(std::string const& text, Config const& c, BodyMotion con
     if (legacy) {
         for (double& x : h.load.projected_area.emplace()) in >> x;
     }
-    if (!in || version != (legacy ? "history-v2" : "history-v1") || h.step < 0 || h.step >= c.steps ||
+    if (c.shaft_reaction) in >> h.shaft_reaction_torque.emplace();
+    char const* const expected = c.shaft_reaction ? "history-v3" : legacy ? "history-v2" : "history-v1";
+    if (!in || version != expected || h.step < 0 || h.step >= c.steps ||
+        (h.shaft_reaction_torque && (!std::isfinite(*h.shaft_reaction_torque) ||
+                                     (h.step == 0 && *h.shaft_reaction_torque != 0))) ||
         !h.structure.accepted.finite() || !h.structure.previous.finite() ||
         !detail::finite_structure_vector(h.structure.previous_moment) ||
         !detail::finite_structure_vector(h.load.force) || !detail::finite_structure_vector(h.load.moment)) {

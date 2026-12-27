@@ -149,6 +149,10 @@ void run()
     std::vector<ShaftStep> shafts;
     std::vector<StructureHistory> history(count);
     std::vector<BodyLoad> loads(count);
+    // Reaction feedback is single-body. Keep its accepted torque alongside
+    // the surface load so the load report retains its physical meaning.
+    std::optional<double> shaft_reaction_torque;
+    if (config.shaft_reaction) shaft_reaction_torque = 0;
     bool need_areas = false;
     CouplingOptions controls;
     for (auto const& c : configs) {
@@ -206,6 +210,7 @@ void run()
             first = h.step+1;
             history[i] = h.structure;
             loads[i] = h.load;
+            if (config.shaft_reaction) shaft_reaction_torque = h.shaft_reaction_torque;
             if (configs[i].rotor.enabled) shafts[i].rotor = motion.rotor;
         }
     } else {
@@ -247,7 +252,9 @@ void run()
             }
             if (step > 0 && c.rotor.enabled) {
                 std::optional<double> torque;
-                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) torque = loads[i].moment[c.rotor.axis];
+                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) {
+                    torque = c.shaft_reaction ? shaft_reaction_torque.value() : loads[i].moment[c.rotor.axis];
+                }
                 shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
             }
             prescribed[i] = prescribed_motion(c,time,shafts[i].rotor);
@@ -267,6 +274,13 @@ void run()
         } else {
             report = couple_bodies(advance,config.shear_scheme,models,prescribed,config.dt,history,
                                    loads,config.load_scheme);
+            if (config.shaft_reaction) {
+                auto const& reaction = report.flow.rotor_reaction;
+                if (!reaction.recorded || !std::isfinite(reaction.torque)) {
+                    throw std::runtime_error("IBM shaft feedback requires a finite accepted rotor reaction torque");
+                }
+                shaft_reaction_torque = reaction.torque;
+            }
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto const& motion = advance.body_motions()[i];
@@ -282,7 +296,7 @@ void run()
     if (!config.checkpoint.empty()) {
         std::vector<std::string> saved;
         for (std::size_t i = 0; i < count; ++i) {
-            saved.push_back(save_history({config.steps,history[i],loads[i]}));
+            saved.push_back(save_history({config.steps,history[i],loads[i],shaft_reaction_torque}));
         }
         advance.checkpoint(config.checkpoint,key,pack(saved));
     }

@@ -8,6 +8,7 @@
 #include "AVWiSIBMomentumBudget.H"
 #include "AVWiSIBOpenSweep.H"
 #include "AVWiSIBReaction.H"
+#include "AVWiSIBRotorReaction.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
 #include "AVWiSIBRegularProjection.H"
@@ -480,6 +481,11 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     if (bodies.empty() || bodies.size() > (std::numeric_limits<int>::max()-10)/3) {
         throw std::invalid_argument("Invalid IBM body count");
+    }
+    if (options.rotor_reaction && (bodies.size() != 1 || bodies.front().thin ||
+        options.wallfunction || options.mirror_remap || options.stationary_increment ||
+        options.persistent_increment || options.legacy_regular)) {
+        throw std::invalid_argument("IBM rotor reaction requires one closed rotor and the standard Cartesian advance");
     }
     std::set<std::string> ids;
     for (auto const& body : bodies) {
@@ -1424,6 +1430,10 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
     auto const& displacement = motion.displacement;
     auto const& wall = motion.wall_velocity;
     auto const& rotor = motion.rotor;
+    if (options.rotor_reaction && (!rotor.enabled || rotor.axis != 0 ||
+                                   displacement != Vec{} || wall != Vec{})) {
+        throw std::invalid_argument("IBM rotor reaction requires pure rotation about a fixed x-axis");
+    }
     if (options.wall_extrapolation && rotor.enabled) {
         throw std::invalid_argument("IBM wall_extrapolation requires a nonrotating body");
     }
@@ -1773,6 +1783,15 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
     }
 
+    if (options.rotor_reaction && !initialize) {
+        auto const& old = accepted_motions.front();
+        report.rotor_reaction = record_rotor_reaction(
+            geometry, {plan->tags, accepted.flux, wall_field(geometry,old.wall_velocity,old.rotor)},
+            {geometry_plan.tags, candidate.flux, walls.host.front()}, start, predicted,
+            candidate.pressure, motions.front().rotor.center, area, inv_spacing,
+            options.viscosity, dt);
+    }
+
     if (options.interface_reaction && !initialize) {
         report.reaction = record_interface_reaction(
             geometry, {plan->tags, accepted.flux, accepted_motions.front().wall_velocity},
@@ -1804,6 +1823,9 @@ Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
               surface,options)
 {
     detail::require_mapped_epoch(metric,expected_epoch);
+    if (options.rotor_reaction) {
+        throw std::invalid_argument("IBM rotor reaction requires a uniform Cartesian grid");
+    }
     if (options.inlet_velocity == 0) {
         throw std::invalid_argument("Mapped IBM advance requires positive inflow");
     }
