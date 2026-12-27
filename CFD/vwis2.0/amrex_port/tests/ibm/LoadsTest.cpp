@@ -275,6 +275,26 @@ void check_rotor_loads()
     }
 }
 
+template<class Evaluate>
+void expect_plan_failure(Evaluate const& evaluate, char const* expected)
+{
+    std::string reason;
+    try {
+        evaluate();
+    } catch (std::runtime_error const& failure) {
+        reason = failure.what();
+    }
+    // A path check is local to the owning rank, but every rank must fail.
+    int detailed = reason.find(expected) != std::string::npos;
+    int unexpected = !detailed && reason.find("sampling plan failed on another rank") == std::string::npos;
+    amrex::ParallelDescriptor::ReduceIntMax(detailed);
+    amrex::ParallelDescriptor::ReduceIntMax(unexpected);
+    if (unexpected || !detailed) {
+        throw std::runtime_error(std::string("Expected IBM planning failure: ") + expected
+                                 + ". Local diagnostic: " + reason);
+    }
+}
+
 void check_occluded_loads(amrex::Geometry const& grid, amrex::MultiFab& tags,
                           amrex::MultiFab& velocity, amrex::MultiFab& pressure)
 {
@@ -300,19 +320,9 @@ void check_occluded_loads(amrex::Geometry const& grid, amrex::MultiFab& tags,
             mesh.faces.push_back(face);
         }
         SurfaceSearch const surface(std::move(mesh));
-        try {
-            integrate_loads(grid,surface,{},{},{},tags,velocity,pressure,0);
-        } catch (std::runtime_error const& failure) {
-            // A different rank can own the blocked sample. The detailed
-            // diagnostic is reported on the owner, and all ranks fail.
-            std::string const reason = failure.what();
-            if (reason.find(expected) != std::string::npos ||
-                reason.find("sampling plan failed on another rank") != std::string::npos) {
-                return;
-            }
-            throw;
-        }
-        throw std::runtime_error("IBM accepted a load path through a thin periodic slab");
+        expect_plan_failure([&] {
+            integrate_loads(grid, surface, {}, {}, {}, tags, velocity, pressure, 0);
+        }, expected);
     };
 
     // The first sample is at z = 1.0875. Its upper donor is at z = 1.1875.
@@ -330,18 +340,53 @@ void check_occluded_loads(amrex::Geometry const& grid, amrex::MultiFab& tags,
         return avwis::ibm::detail::integrate_loads(grid,{place(0),place(dz)},0,
             {},{},tags,velocity,pressure,0,ShearScheme::LinearFit);
     };
-    check_close(load(0.5).area,outer.area,"distant registered body leaves the samples visible");
-    try {
-        load(-0.877);
-    } catch (std::runtime_error const& failure) {
-        std::string const reason = failure.what();
-        if (reason.find("sample path is occluded by another immersed body") != std::string::npos ||
-            reason.find("sampling plan failed on another rank") != std::string::npos) {
-            return;
-        }
-        throw;
+    check_close(load(0.5).area, outer.area, "distant registered body leaves the samples visible");
+    for (double turns : {0., -32., 32.}) {
+        expect_plan_failure([&] {
+            load(turns - 0.877);
+        }, "sample path is occluded by another immersed body");
     }
-    throw std::runtime_error("IBM accepted a load path through a distinct translated body");
+    // The old positive image index for this obstacle was too large to increment.
+    expect_plan_failure([&] {
+        load(-0x1p54);
+    }, "exceed the periodic projection range");
+}
+
+void check_many_periodic_images()
+{
+    // The tilted cap sends its first sample across more than 4096 Z periods.
+    // A wide X cell makes that projection possible even on this small grid.
+    amrex::Box const domain(amrex::IntVect(0, 0, 0), amrex::IntVect(31, 31, 7));
+    amrex::RealBox const bounds({-262144, -2, 0}, {262144, 2, 1});
+    amrex::Geometry const grid(domain, bounds, amrex::CoordSys::cartesian, {0, 0, 1});
+    amrex::BoxArray const boxes(domain);
+    amrex::DistributionMapping const distribution(boxes);
+    amrex::MultiFab tags(boxes, distribution, 1, 1);
+    amrex::MultiFab velocity(boxes, distribution, 3, 1);
+    amrex::MultiFab pressure(boxes, distribution, 1, 1);
+    tags.setVal(0);
+    velocity.setVal(0);
+    pressure.setVal(1);
+
+    // A distant flat slab overlaps the conservative reach bounds at many
+    // images, but each actual sampling path overlaps only the nearby images.
+    SurfaceSearch const flat(prism({0.25, 0.265625}));
+    using avwis::ibm::detail::PlacedLoadSurface;
+    std::vector<PlacedLoadSurface> const placements{
+        {flat, {-0.5, -0.375, 0.25}, {0.5, 0.375, 0.265625}, {}, {}, false},
+        {flat, {-0.5, -0.375, 0.75}, {0.5, 0.375, 0.765625}, {0, 0, 0.5}, {}, false}};
+    auto const clear = avwis::ibm::detail::integrate_loads(grid, placements, 0, {}, {}, tags,
+                                                          velocity, pressure, 0, ShearScheme::LinearFit);
+    check_close(clear.area, 1.5 + 3.5 * 0.015625, "periodic reach bounds preserve short clear paths");
+
+    auto mesh = prism({0.375, 0.625});
+    for (auto& point : mesh.points) {
+        point[2] += 0.25 * point[0];
+    }
+    SurfaceSearch const surface(std::move(mesh));
+    expect_plan_failure([&] {
+        integrate_loads(grid, surface, {}, {}, {}, tags, velocity, pressure, 0);
+    }, "path spans too many periodic images");
 }
 
 void check_batched_loads(amrex::Geometry const& grid, amrex::BoxArray const& boxes)
@@ -468,6 +513,21 @@ void run_test()
     check_close(seam.pressure_moment, moment({0.125, -0.125, 1}, seam_force),
                 "compact body moment uses the unwrapped lever arm");
 
+    for (double turns : {-64., 64.}) {
+        Vec shifted = displacement;
+        shifted[2] += turns;
+        Loads const translated = integrate_loads(geometry, compact, shifted, wall_speed,
+                                                  moment_center, tags, velocity, pressure, 0);
+        check_close(translated.area, seam.area, "multi-period compact surface area");
+        check_close(translated.pressure_force, seam_force, "multi-period compact pressure force");
+        check_close(translated.pressure_moment, moment({0.125, -0.125, 1 + turns}, seam_force),
+                    "multi-period moment retains the world lever arm");
+    }
+    expect_plan_failure([&] {
+        integrate_loads(geometry, compact, {0, 0, 0x1p54}, wall_speed,
+                        moment_center, tags, velocity, pressure, 0);
+    }, "exceed the periodic projection range");
+    check_many_periodic_images();
     check_load_refinement();
     check_batched_loads(geometry,boxes);
     check_occluded_loads(geometry,tags,velocity,pressure);

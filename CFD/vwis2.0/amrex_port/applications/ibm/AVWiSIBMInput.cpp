@@ -18,7 +18,7 @@ void read_scalar(amrex::ParmParse const& inputs, char const* name, T& value, boo
     if (inputs.countval(name) == 1) {
         inputs.get(name,value);
     } else if (required || inputs.contains(name)) {
-        throw std::runtime_error(std::string("IBM input requires one value for ibm.")+name);
+        throw std::runtime_error("IBM input requires one value for "+inputs.prefixedName(name));
     }
 }
 
@@ -26,11 +26,23 @@ template <typename T>
 std::array<T,3> read_vector(amrex::ParmParse const& inputs, char const* name)
 {
     if (inputs.countval(name) != 3) {
-        throw std::runtime_error(std::string("IBM input requires three values for ibm.")+name);
+        throw std::runtime_error("IBM input requires three values for "+inputs.prefixedName(name));
     }
     std::vector<T> values;
     inputs.getarr(name,values);
     return {values[0],values[1],values[2]};
+}
+
+// These switches are documented as 0 or 1. Do not apply the more
+// permissive ParmParse bool conversion to integer mode selectors.
+static bool read_switch(amrex::ParmParse const& inputs, char const* name)
+{
+    int value = 0;
+    read_scalar(inputs,name,value,false);
+    if (value != 0 && value != 1) {
+        throw std::invalid_argument(inputs.prefixedName(name)+" requires 0 or 1");
+    }
+    return value != 0;
 }
 
 bool positive(double value)
@@ -170,75 +182,12 @@ static void read_motion(Config& config, amrex::ParmParse const& inputs,
     }
 }
 
-static Config read_config(std::string const& name)
+static void read_load_options(Config& config, amrex::ParmParse const& global)
 {
-    amrex::ParmParse const global("ibm");
-    amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
-    Config config{};
-    config.id = name.empty() ? "body" : name;
-    read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);
-    if (inputs.contains("offset")) config.transform.offset = read_vector<double>(inputs,"offset");
-    read_scalar(inputs,"surface",config.surface);
-    int thin = 0;
-    read_scalar(inputs,"thin",thin,false);
-    if (thin != 0 && thin != 1) throw std::invalid_argument("IBM thin must be 0 or 1");
-    config.thin = thin != 0;
-    read_scalar(inputs,"output",config.output);
-    config.prob_lo = read_vector<double>(global,"prob_lo");
-    config.prob_hi = read_vector<double>(global,"prob_hi");
-    config.moment_center = read_vector<double>(inputs,"moment_center");
-    // The center is already in grid units and shares the body's translation.
-    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.transform.offset[d];
-    config.n_cell = read_vector<int>(global,"n_cell");
-    if (inputs.contains("motion_amplitude")) {
-        config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
-    }
-    read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
-    read_scalar(global,"max_grid_size",config.max_grid_size,false);
-    read_scalar(global,"y_stretch",config.y_stretch,false);
-    if (!std::isfinite(config.y_stretch) || std::abs(config.y_stretch) >= 1) {
-        throw std::invalid_argument("ibm.y_stretch must be finite and strictly between -1 and 1");
-    }
-    read_scalar(global,"steps",config.steps);
-    read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
-    read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
-    int wallfunction = 0;
-    read_scalar(global,"wallfunction",wallfunction,false);
-    if (wallfunction != 0 && wallfunction != 1) {
-        throw std::invalid_argument("ibm.wallfunction requires 0 or 1");
-    }
-    config.advance.wallfunction = wallfunction != 0;
-    read_scalar(global,"roughness_size",config.advance.roughness_size,false);
-    int remap = 0;
-    read_scalar(global,"mirror_remap",remap,false);
-    if (remap != 0 && remap != 1) throw std::invalid_argument("ibm.mirror_remap requires 0 or 1");
-    config.advance.mirror_remap = remap != 0;
-    int sweep = 0;
-    read_scalar(global,"open_sweep",sweep,false);
-    if (sweep != 0 && sweep != 1) throw std::invalid_argument("ibm.open_sweep requires 0 or 1");
-    if (sweep && !remap) throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
-    config.advance.open_sweep = sweep != 0;
-    if (config.advance.stationary_increment && config.advance.persistent_increment) {
-        throw std::runtime_error("IBM increment modes are mutually exclusive");
-    }
-    if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
-        throw std::runtime_error("IBM stationary_increment requires a fixed body");
-    }
-    int budget = 0;
-    read_scalar(global,"momentum_budget",budget,false);
-    if (budget != 0 && budget != 1) {
-        throw std::invalid_argument("ibm.momentum_budget requires 0 or 1");
-    }
-    config.advance.momentum_budget = budget != 0;
-    read_scalar(global,"dt",config.dt);
-    read_scalar(inputs,"reference_area",config.reference_area);
     std::string load_scheme = "triangles";
     read_scalar(global,"load_scheme",load_scheme,false);
     if (load_scheme == "legacy_faces") {
         config.load_scheme = LoadScheme::LegacyFaces;
-        if (config.thin) {
-            throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
-        }
         if (global.contains("shear_scheme")) {
             throw std::invalid_argument("ibm.shear_scheme is only valid for triangle loads");
         }
@@ -252,21 +201,14 @@ static Config read_config(std::string const& name)
     } else if (shear != "linear_fit") {
         throw std::runtime_error("ibm.shear_scheme requires linear_fit or quadratic");
     }
-    bool const plot_requested = global.contains("plot_interval") || global.contains("plot_dir");
-    if (plot_requested) {
-        read_scalar(global,"plot_interval",config.plot_interval);
-        read_scalar(global,"plot_dir",config.plot_dir);
-        if (config.plot_interval <= 0 || config.plot_dir.empty()) {
-            throw std::runtime_error("IBM plots require a positive interval and a new plot directory");
-        }
-    }
+}
+
+static void read_projection_options(Config& config, amrex::ParmParse const& global)
+{
     read_scalar(global,"inlet_velocity",config.advance.inlet_velocity,false);
     read_scalar(global,"viscosity",config.advance.viscosity,false);
     read_scalar(global,"projection_tolerance",config.advance.projection_tolerance,false);
     read_scalar(global,"projection_max_iterations",config.advance.projection_max_iterations,false);
-    read_motion(config,inputs,global);
-    bool const rfsi = config.coupling && config.coupling->structure.rotation_axis >= 0;
-    bool const fsi = config.coupling && !rfsi;
     std::string projection = "fluid";
     read_scalar(global,"projection_scheme",projection,false);
     if (projection == "legacy_regular") {
@@ -275,9 +217,6 @@ static Config read_config(std::string const& name)
         }
         if (config.load_scheme != LoadScheme::LegacyFaces) {
             throw std::invalid_argument("legacy_regular requires explicit ibm.load_scheme=legacy_faces");
-        }
-        if (global.contains("bodies") || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude)) {
-            throw std::invalid_argument("legacy_regular requires one fixed body or a single translating FSI body");
         }
         config.advance.legacy_regular = true;
         std::string seed = "uniform";
@@ -291,15 +230,16 @@ static Config read_config(std::string const& name)
     } else if (global.contains("regular_start")) {
         throw std::invalid_argument("ibm.regular_start requires ibm.projection_scheme=legacy_regular");
     }
-    if (config.viscous_start && (config.advance.legacy_regular || config.coupling->iterations != 1)) {
-        throw std::invalid_argument("viscous_only requires weak translation with fluid projection");
-    }
     if (global.contains("legacy_imm")) {
         if (!config.advance.legacy_regular) {
             throw std::invalid_argument("ibm.legacy_imm requires ibm.projection_scheme=legacy_regular");
         }
         read_scalar(global,"legacy_imm",config.advance.legacy_imm);
     }
+}
+
+static void read_momentum_options(Config& config, amrex::ParmParse const& global)
+{
     std::string momentum = "explicit";
     read_scalar(global,"momentum_scheme",momentum,false);
     if (momentum == "legacy_cn") {
@@ -311,10 +251,9 @@ static Config read_config(std::string const& name)
     } else if (global.contains("momentum_tolerance") || global.contains("momentum_max_iterations")) {
         throw std::invalid_argument("momentum iteration controls require ibm.momentum_scheme=legacy_cn");
     }
-    int les = 0;
-    read_scalar(global,"regular_les",les,false);
-    if (les != 0 && les != 1) throw std::invalid_argument("ibm.regular_les requires 0 or 1");
-    config.advance.regular_les = les != 0;
+    config.advance.regular_les = read_switch(global,"regular_les");
+    config.advance.regular_symmetry = read_switch(global,"regular_symmetry");
+    config.advance.regular_refresh = read_switch(global,"regular_refresh");
     if (global.contains("regular_wall")) {
         std::string style;
         read_scalar(global,"regular_wall",style);
@@ -322,17 +261,66 @@ static Config read_config(std::string const& name)
         else if (style == "power") config.advance.regular_wall = RegularWallModel::Power;
         else throw std::invalid_argument("ibm.regular_wall requires integral or power");
     }
-    if (les && (fsi || rfsi)) throw std::invalid_argument("ibm.regular_les requires a stationary body");
-    int symmetry = 0;
-    read_scalar(global,"regular_symmetry",symmetry,false);
-    if (symmetry != 0 && symmetry != 1) throw std::invalid_argument("ibm.regular_symmetry requires 0 or 1");
-    if (symmetry && fsi) throw std::invalid_argument("ibm.regular_symmetry requires a stationary body");
-    config.advance.regular_symmetry = symmetry != 0;
-    int refresh = 0;
-    read_scalar(global,"regular_refresh",refresh,false);
-    if (refresh != 0 && refresh != 1) throw std::invalid_argument("ibm.regular_refresh requires 0 or 1");
-    config.advance.regular_refresh = refresh != 0;
-    if (refresh && fsi) throw std::invalid_argument("ibm.regular_refresh requires a stationary body");
+}
+
+static void read_output_paths(Config& config, amrex::ParmParse const& global)
+{
+    bool const plot_requested = global.contains("plot_interval") || global.contains("plot_dir");
+    if (plot_requested) {
+        read_scalar(global,"plot_interval",config.plot_interval);
+        read_scalar(global,"plot_dir",config.plot_dir);
+        if (config.plot_interval <= 0 || config.plot_dir.empty()) {
+            throw std::runtime_error("IBM plots require a positive interval and a new plot directory");
+        }
+    }
+    read_scalar(global,"restart",config.restart,false);
+    read_scalar(global,"checkpoint",config.checkpoint,false);
+    if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
+        (global.contains("restart") && config.restart.empty()) ||
+        (!config.restart.empty() && config.restart == config.checkpoint)) {
+        throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
+    }
+}
+
+// Grid and discretization parameters are common to all bodies. Parse
+// them once, then fill in one independent configuration per named body.
+static Config read_common(amrex::ParmParse const& global)
+{
+    Config config{};
+    config.prob_lo = read_vector<double>(global,"prob_lo");
+    config.prob_hi = read_vector<double>(global,"prob_hi");
+    config.n_cell = read_vector<int>(global,"n_cell");
+    read_scalar(global,"max_grid_size",config.max_grid_size,false);
+    read_scalar(global,"y_stretch",config.y_stretch,false);
+    if (!std::isfinite(config.y_stretch) || std::abs(config.y_stretch) >= 1) {
+        throw std::invalid_argument("ibm.y_stretch must be finite and strictly between -1 and 1");
+    }
+    read_scalar(global,"steps",config.steps);
+    read_scalar(global,"stationary_increment",config.advance.stationary_increment,false);
+    read_scalar(global,"persistent_increment",config.advance.persistent_increment,false);
+    read_scalar(global,"dt",config.dt);
+    auto& advance = config.advance;
+    advance.wallfunction = read_switch(global,"wallfunction");
+    read_scalar(global,"roughness_size",advance.roughness_size,false);
+    advance.mirror_remap = read_switch(global,"mirror_remap");
+    advance.open_sweep = read_switch(global,"open_sweep");
+    advance.momentum_budget = read_switch(global,"momentum_budget");
+    if (advance.open_sweep && !advance.mirror_remap) {
+        throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
+    }
+    if (advance.stationary_increment && advance.persistent_increment) {
+        throw std::runtime_error("IBM increment modes are mutually exclusive");
+    }
+    read_load_options(config,global);
+    read_projection_options(config,global);
+    read_momentum_options(config,global);
+    read_output_paths(config,global);
+    return config;
+}
+
+static void configure_regular_translation(Config& config, amrex::ParmParse const& global)
+{
+    bool const fsi = config.coupling && config.coupling->structure.rotation_axis < 0;
     if (config.advance.legacy_regular && fsi) {
         if (!config.advance.legacy_cn || config.advance.projected_regular_start) {
             throw std::invalid_argument("regular translation requires legacy_cn and uniform startup");
@@ -355,18 +343,34 @@ static Config read_config(std::string const& name)
     } else if (global.contains("regular_translation")) {
         throw std::invalid_argument("ibm.regular_translation requires legacy_regular and ibm.fsi=1");
     }
-    read_scalar(global,"restart",config.restart,false);
-    read_scalar(global,"checkpoint",config.checkpoint,false);
-    if ((global.contains("checkpoint") && config.checkpoint.empty()) ||
-        (global.contains("restart") && config.restart.empty()) ||
-        (!config.restart.empty() && config.restart == config.checkpoint)) {
-        throw std::invalid_argument("IBM checkpoint and restart require distinct directories");
+}
+
+static void check_body_modes(Config const& config, bool multiple)
+{
+    auto const& advance = config.advance;
+    bool const rfsi = config.coupling && config.coupling->structure.rotation_axis >= 0;
+    bool const fsi = config.coupling && !rfsi;
+    if (advance.legacy_regular &&
+        (multiple || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude))) {
+        throw std::invalid_argument("legacy_regular requires one fixed body or a single translating FSI body");
     }
-    if (sweep && (config.y_stretch != 0 || config.rotor.enabled || rfsi || global.contains("bodies"))) {
+    if (config.viscous_start && (advance.legacy_regular || config.coupling->iterations != 1)) {
+        throw std::invalid_argument("viscous_only requires weak translation with fluid projection");
+    }
+    if (advance.regular_les && config.coupling) {
+        throw std::invalid_argument("ibm.regular_les requires a stationary body");
+    }
+    if (advance.regular_symmetry && fsi) {
+        throw std::invalid_argument("ibm.regular_symmetry requires a stationary body");
+    }
+    if (advance.regular_refresh && fsi) {
+        throw std::invalid_argument("ibm.regular_refresh requires a stationary body");
+    }
+    if (advance.open_sweep && (config.y_stretch != 0 || config.rotor.enabled || rfsi || multiple)) {
         throw std::invalid_argument("ibm.open_sweep requires a single translating body on a uniform grid");
     }
     if (config.y_stretch != 0) {
-        if (global.contains("bodies") || config.thin || config.rotor.enabled ||
+        if (multiple || config.thin || config.rotor.enabled ||
             has_motion(config.motion_amplitude) || config.coupling) {
             throw std::invalid_argument("ibm.y_stretch requires one stationary closed body without thin mode or FSI");
         }
@@ -374,10 +378,14 @@ static Config read_config(std::string const& name)
             config.load_scheme != LoadScheme::Triangles) {
             throw std::invalid_argument("ibm.y_stretch requires triangle loads without a wall profile or mirror remap");
         }
-        if (plot_requested || !config.restart.empty() || !config.checkpoint.empty()) {
+        if (config.plot_interval > 0 || !config.restart.empty() || !config.checkpoint.empty()) {
             throw std::invalid_argument("ibm.y_stretch supports CSV output only, without plots or checkpoint/restart");
         }
     }
+}
+
+static void check_dimensions(Config const& config)
+{
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
     if (config.surface.empty() || config.output.empty() || config.steps < 0 ||
@@ -399,6 +407,38 @@ static Config read_config(std::string const& name)
             throw std::runtime_error("Invalid IBM Cartesian bounds, cell counts, center or sinusoidal motion");
         }
     }
+}
+
+static Config read_body(Config config, std::string const& name, amrex::ParmParse const& global)
+{
+    amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
+    config.id = name.empty() ? "body" : name;
+    read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);
+    if (inputs.contains("offset")) config.transform.offset = read_vector<double>(inputs,"offset");
+    read_scalar(inputs,"surface",config.surface);
+    int thin = 0;
+    read_scalar(inputs,"thin",thin,false);
+    if (thin != 0 && thin != 1) throw std::invalid_argument("IBM thin must be 0 or 1");
+    config.thin = thin != 0;
+    read_scalar(inputs,"output",config.output);
+    config.moment_center = read_vector<double>(inputs,"moment_center");
+    // The center is already in grid units and shares the body's translation.
+    for (int d = 0; d < 3; ++d) config.moment_center[d] += config.transform.offset[d];
+    if (inputs.contains("motion_amplitude")) {
+        config.motion_amplitude = read_vector<double>(inputs,"motion_amplitude");
+    }
+    read_scalar(inputs,"motion_period",config.motion_period,has_motion(config.motion_amplitude));
+    if (config.advance.stationary_increment && has_motion(config.motion_amplitude)) {
+        throw std::runtime_error("IBM stationary_increment requires a fixed body");
+    }
+    read_scalar(inputs,"reference_area",config.reference_area);
+    if (config.thin && config.load_scheme == LoadScheme::LegacyFaces) {
+        throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
+    }
+    read_motion(config,inputs,global);
+    check_body_modes(config,!name.empty());
+    configure_regular_translation(config,global);
+    check_dimensions(config);
     read_surface_output(config,global);
     return config;
 }
@@ -462,7 +502,9 @@ std::vector<Config> read_bodies()
     } else {
         names.emplace_back();
     }
+    auto const common = read_common(global);
     std::vector<Config> result;
+    result.reserve(names.size());
     std::set<std::string> ids, paths;
     for (auto const& name : names) {
         if ((names.size() > 1 && name.empty()) || !ids.insert(name).second ||
@@ -472,7 +514,7 @@ std::vector<Config> read_bodies()
         }
         Config c{};
         try {
-            c = read_config(name);
+            c = read_body(common,name,global);
         } catch (std::exception const& error) {
             if (name.empty()) throw;
             throw std::invalid_argument("IBM body "+name+": "+error.what());

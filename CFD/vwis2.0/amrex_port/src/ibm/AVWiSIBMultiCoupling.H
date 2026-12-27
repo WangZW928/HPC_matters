@@ -4,7 +4,6 @@
 #include "AVWiSIBCoupling.H"
 
 #include <algorithm>
-#include <string>
 #include <vector>
 
 namespace avwis::ibm {
@@ -31,16 +30,13 @@ inline void check_body_controls(CouplingOptions const& options, CouplingOptions 
         throw std::invalid_argument("All IBM bodies must share FSI iteration controls");
     }
     auto const& structure = options.structure;
-    if (!active_body(structure)) {
+    if (active_body(structure)) {
+        options.validate();
+    } else {
         options.validate_controls();
         if (options.legacy_force_scaling) {
             throw std::invalid_argument("Legacy force scaling requires an active translating body");
         }
-        return;
-    }
-    options.validate();
-    if (structure.rotation_axis >= 0 && structure.dgf != std::array<int,3>{}) {
-        throw std::invalid_argument("An IBM rotor cannot translate its shaft");
     }
 }
 
@@ -57,86 +53,83 @@ inline MultiCouplingReport couple_bodies(Advance& flow, ShearScheme shear,
                                         std::vector<BodyLoad>& load,
                                         LoadScheme method = LoadScheme::Triangles)
 {
-    if (flow.has_trial()) throw std::logic_error("FSI requires a committed fluid state");
+    detail::CouplingTrialGuard transaction(flow);
     auto const count = flow.body_motions().size();
     if (options.size() != count || prescribed.size() != count ||
         history.size() != count || load.size() != count) {
         throw std::invalid_argument("FSI requires one set of inputs per IBM body");
     }
+
     auto const& common = options.front();
     bool need_areas = false;
-    auto motions = prescribed;
+    std::vector<std::size_t> active;
     std::vector<Vec> centers(count);
-    std::vector<StructureState> guess(count), raw(count);
-    std::vector<StructureAitken> aitken;
-    aitken.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto const& option = options[i];
         detail::check_body_controls(option,common);
         centers[i] = option.center;
         need_areas = need_areas || option.legacy_force_scaling;
-        aitken.emplace_back(common.relaxation,std::min(0.1,common.relaxation));
         if (detail::active_body(option.structure)) {
-            guess[i] = detail::coupled_structure_trial(option,history[i],dt,load[i]);
-        } else {
-            auto const& p = prescribed[i];
-            guess[i] = {p.displacement,p.wall_velocity,p.rotor.angle,p.rotor.omega};
+            active.push_back(i);
         }
     }
+
+    auto motions = prescribed;
+    std::vector<StructureState> guess(count), raw(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        auto const& p = prescribed[i];
+        guess[i] = {p.displacement,p.wall_velocity,p.rotor.angle,p.rotor.omega};
+    }
+    for (auto const i : active) {
+        guess[i] = detail::coupled_structure_trial(options[i],history[i],dt,load[i]);
+    }
+    std::vector<StructureAitken> aitken(count,detail::coupling_aitken(common));
 
     MultiCouplingReport result;
     result.translation_residuals.resize(count);
     std::vector<BodyLoad> actual(count);
-    try {
-        for (int k = 0; k < common.iterations; ++k) {
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!detail::active_body(options[i].structure)) continue;
-                motions[i] = {guess[i].displacement,guess[i].velocity,
-                              structure_rotor(options[i],guess[i])};
-            }
-            result.flow = flow.trial_bodies(dt,motions);
-            result.loads = flow.trial_body_loads(centers,shear,method);
-            auto const areas = need_areas ? flow.trial_body_projected_areas() : std::vector<Vec>{};
-            result.iterations = k+1;
-            result.residual = 0;
-            double translation_norm = 0;
-            for (std::size_t i = 0; i < count; ++i) {
-                actual[i] = BodyLoad::total(result.loads[i]);
-                auto const& structure = options[i].structure;
-                if (!detail::active_body(structure)) continue;
-                if (options[i].legacy_force_scaling) actual[i].projected_area = areas[i];
-                auto const correction = detail::correct_structure(options[i],history[i],dt,
-                                                                  guess[i],load[i],actual[i]);
-                raw[i] = correction.raw;
-                result.residual = std::max(result.residual,correction.residual);
-                result.translation_residuals[i] = correction.translation;
-                translation_norm = std::max(translation_norm,correction.translation.norm());
-            }
-            if (detail::coupling_converged(common,result.residual,translation_norm)) {
-                // Stage all history shifts before the fluid commit. Afterwards
-                // both swaps are nonthrowing, including on a weak step.
-                auto next = history;
-                for (std::size_t i = 0; i < count; ++i) {
-                    auto const& previous = common.iterations == 1 ? load[i] : actual[i];
-                    commit_structure(next[i],guess[i],previous.moment);
-                }
-                flow.accept_trial();
-                history.swap(next);
-                load.swap(actual);
-                return result;
-            }
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!detail::active_body(options[i].structure)) continue;
-                double const weight = common.aitken ? aitken[i].update(guess[i],raw[i])
-                                                     : common.relaxation;
-                guess[i] = relax_structure(guess[i],raw[i],weight);
-            }
+    for (int iteration = 1; ; ++iteration) {
+        for (auto const i : active) {
+            motions[i] = {guess[i].displacement,guess[i].velocity,
+                          structure_rotor(options[i],guess[i])};
         }
-        throw std::runtime_error("FSI coupling did not converge in " +
-                                 std::to_string(result.iterations) + " iterations");
-    } catch (...) {
-        flow.reject_trial();
-        throw;
+        result.flow = flow.trial_bodies(dt,motions);
+        result.loads = flow.trial_body_loads(centers,shear,method);
+        auto const areas = need_areas ? flow.trial_body_projected_areas() : std::vector<Vec>{};
+        for (std::size_t i = 0; i < count; ++i) {
+            actual[i] = BodyLoad::total(result.loads[i]);
+        }
+
+        result.iterations = iteration;
+        result.residual = 0;
+        double translation_norm = 0;
+        for (auto const i : active) {
+            if (options[i].legacy_force_scaling) {
+                actual[i].projected_area = areas[i];
+            }
+            auto const correction = detail::correct_structure(options[i],history[i],dt,
+                                                              guess[i],load[i],actual[i]);
+            raw[i] = correction.raw;
+            result.residual = std::max(result.residual,correction.residual);
+            result.translation_residuals[i] = correction.translation;
+            translation_norm = std::max(translation_norm,correction.translation.norm());
+        }
+        if (detail::check_coupling_convergence(common,iteration,result.residual,translation_norm)) {
+            // Stage all history shifts before the fluid commit. Afterwards
+            // both swaps are nonthrowing, including on a weak step.
+            auto next = history;
+            for (std::size_t i = 0; i < count; ++i) {
+                auto const& applied = detail::applied_coupling_load(common,load[i],actual[i]);
+                commit_structure(next[i],guess[i],applied.moment);
+            }
+            flow.accept_trial();
+            history.swap(next);
+            load.swap(actual);
+            return result;
+        }
+        for (auto const i : active) {
+            guess[i] = detail::relax_coupling_guess(common,aitken[i],guess[i],raw[i]);
+        }
     }
 }
 

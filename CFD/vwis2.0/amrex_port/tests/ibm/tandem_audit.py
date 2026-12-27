@@ -31,7 +31,7 @@ def check_paths(command, work):
         ("csv_plot", ["ibm.plot_dir=rear.csv", "ibm.plot_interval=1"], conflict),
         ("existing_checkpoint", ["ibm.checkpoint=alias"], conflict),
         ("new_parent", ["ibm.checkpoint=missing/chk"], "Cannot create new IBM checkpoint"),
-        ("bad_body", ["ibm.rear.dgf=1 0"], "IBM body rear:"),
+        ("bad_body", ["ibm.rear.dgf=1 0"], "ibm.rear.dgf"),
     ):
         run(common+extra, work, label, error)
         check(not (marker/"new.csv").exists() and not (work/"rear.csv").exists(),
@@ -43,18 +43,25 @@ def audit(command, work):
     run([sys.executable, "-B", str(CASES/"make_cylinder.py"), "cylinder.ucd"], work, "mesh")
 
     check_paths(command, work)
+    reference_areas = (0.5, 0.75)
 
     def solve(label, first=0, last=3, *extra, error=None):
         outputs = [work/f"{label}_{name}.csv" for name in ("front", "rear")]
         inputs = [str(CASES/"tandem.in"), f"ibm.steps={last}", f"ibm.front.output={outputs[0]}",
-                  f"ibm.rear.output={outputs[1]}"]
+                  f"ibm.rear.output={outputs[1]}", f"ibm.rear.reference_area={reference_areas[1]}"]
         run(command+inputs+list(extra), work, label, error)
         if error:
             return
         with outputs[0].open(newline="", encoding="ascii") as stream:
             records = csv.DictReader(stream)
-            check(set(records.fieldnames or []) == set(COLUMNS), "unexpected passive fields")
+            fields = records.fieldnames or []
+            check(len(fields) == len(COLUMNS) and set(fields) == COLUMNS, "unexpected passive fields")
             front = [{k: float(v) for k, v in row.items()} for row in records]
+        optional = ["fsi_iterations", "fsi_residual", "fsi_angle", "fsi_omega"]
+        optional += [f"fsi_area_{axis}" for axis in "xyz"]
+        optional += [f"fsi_{state}_residual_{axis}" for state in "qv" for axis in "xyz"]
+        with outputs[1].open(newline="", encoding="ascii") as stream:
+            check(next(csv.reader(stream)) == fields + optional, "unexpected active column order")
         rear = read(outputs[1], first, last)
         check(len(front) == len(rear), "tandem history length")
         for a, b in zip(front, rear):
@@ -65,6 +72,10 @@ def audit(command, work):
                 close(a[key], b[key], 0, f"shared flow {key}")
             check(all(math.isfinite(v) for v in a.values()), "nonfinite passive record")
             close(b["fsi_area_y"], 0.625, 0, "per-body projected area")
+            for row, area in zip((a, b), reference_areas):
+                for coefficient, axis in (("Cd", "x"), ("Cl", "y")):
+                    force = row[f"pressure_force_{axis}"] + row[f"viscous_force_{axis}"]
+                    close(row[coefficient], force/(0.5*area), 0, f"per-body {coefficient}")
             check(abs(a["pressure_force_x"] - b["pressure_force_x"]) > 1.e-6,
                   "duplicated body forces")
         return front, rear

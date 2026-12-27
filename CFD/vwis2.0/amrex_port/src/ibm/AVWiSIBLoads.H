@@ -43,6 +43,8 @@ struct Loads {
  * stencil that uses a solid, invalid, or out-of-domain XY cell fails the call.
  * For a closed surface on the uniform grid, paths from the quadrature point
  * to the sample and its nonzero donors must be clear of the periodic surface.
+ * Planning fails collectively if Z coordinates exceed the subcell projection
+ * range or if any path overlaps more than 4096 images of one surface.
  */
 Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& search,
                       Vec const& displacement, Vec const& wall_velocity,

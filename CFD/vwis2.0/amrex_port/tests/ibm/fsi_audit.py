@@ -214,8 +214,16 @@ def audit(command, work):
     check(any(r["newly_covered"] + r["newly_revealed"] > 0 for r in rest), "no switch after restart")
     translation(first + rest, 0.024, False)
     compare_restart(reference, first + rest)
-    solve("mismatch", 6, weak, extra={"restart": "cylinder.chk", "red_vel": R+1},
-          error="incompatible format, geometry, surface or configuration")
+    # Reject incompatible flow metadata and invalid application history
+    # before creating the plot directory, even when both paths are fresh.
+    restart = dict(restart="cylinder.chk", plot_interval=1, plot_dir="retry.plt")
+    for label, last, extra, reason in (
+        ("mismatch", 6, {"red_vel": R+1}, "incompatible format, geometry, surface or configuration"),
+        ("no_steps", 2, {}, "non-increasing final step"),
+    ):
+        path = solve(label, last, weak, extra={**restart, **extra}, error=reason)
+        check(not path.exists() and not (work/"retry.plt").exists(),
+              label+" left output after restart rejection")
 
     strong = dict(weak, initial_displacement="0 0.01 0", str=24, str_tol=TOL,
                   relaxation=0.7, aitken=1)

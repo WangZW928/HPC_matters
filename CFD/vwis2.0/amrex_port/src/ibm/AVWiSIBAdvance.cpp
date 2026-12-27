@@ -5,6 +5,7 @@
 #include "AVWiSIBInterpolation.H"
 #include "AVWiSIBMappedAdvance.H"
 #include "AVWiSIBMappedLoads.H"
+#include "AVWiSIBMomentumBudget.H"
 #include "AVWiSIBOpenSweep.H"
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBLegacyFaceLoads.H"
@@ -24,7 +25,6 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_GpuMemory.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_Reduce.H>
 
 #include <algorithm>
 #include <cmath>
@@ -334,8 +334,6 @@ struct detail::AdvanceImpl {
     void predict_momentum(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt,
                           bool record_momentum);
-    void record_before_projection(GeometryPlan const& geometry_plan, MomentumBudget& budget) const;
-    Vec record_after_reconstruction(GeometryPlan const& geometry_plan) const;
     void reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls);
     bool sweep_active(GeometryPlan const& geometry_plan) const noexcept
     {
@@ -523,7 +521,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         for (int d = 0; d < 3; ++d) mobility[d].define(candidate.flux[d].boxArray(),mapping,1,0);
     }
     if (options.momentum_budget) {
-        for (int d = 0; d < 3; ++d) budget_flux[d].define(candidate.flux[d].boxArray(),mapping,2,0);
+        for (int d = 0; d < 3; ++d) {
+            budget_flux[d].define(candidate.flux[d].boxArray(),mapping,momentum_flux_components,0);
+        }
     }
     start.define(cells,mapping,3,image_radius);
     predicted.define(cells,mapping,3,image_radius);
@@ -1335,8 +1335,8 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
                 // only its own beta with the inverse used by projection.
                 if (remap) factor(right) = inverse;
                 if constexpr (recording) {
-                    budget(right,0) = weighted_face ? carried : integrated;
-                    budget(right,1) = weighted_face ? contracted : integrated;
+                    budget(right,carried_flux) = weighted_face ? carried : integrated;
+                    budget(right,contracted_flux) = weighted_face ? contracted : integrated;
                 }
             };
             if (record_momentum) {
@@ -1355,75 +1355,6 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
     }
 }
 
-void detail::AdvanceImpl::record_before_projection(GeometryPlan const& geometry_plan,
-                                                    MomentumBudget& budget) const
-{
-    using Sum = amrex::ReduceOpSum;
-    amrex::ReduceOps<Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum, Sum,Sum,Sum> reduce;
-    amrex::ReduceData<double,double,double, double,double,double, double,double,double,
-                      double,double,double, double,double,double> data(reduce);
-    using Tuple = decltype(data)::Type;
-    const auto face_area = area;
-    for (amrex::MFIter mfi(geometry_plan.tags,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        const auto tags = geometry_plan.tags.const_array(mfi);
-        const auto u0 = start.const_array(mfi);
-        const auto u1 = predicted.const_array(mfi);
-        const auto saved = face_views(budget_flux,mfi);
-        const auto implicit = face_views(candidate.flux,mfi);
-        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
-            const IntVect p(i,j,k);
-            if (tags(p) == solid_cell) return {};
-            Vector carried, contracted, weighted;
-            for (int d = 0; d < 3; ++d) {
-                auto upper = p;
-                ++upper[d];
-                carried[d] = Real(0.5)*(saved[d](p,0) + saved[d](upper,0))/face_area[d];
-                contracted[d] = Real(0.5)*(saved[d](p,1) + saved[d](upper,1))/face_area[d];
-                weighted[d] = Real(0.5)*(implicit[d](p) + implicit[d](upper))/face_area[d];
-            }
-            return {u0(p,0),u0(p,1),u0(p,2), u1(p,0),u1(p,1),u1(p,2),
-                    carried[0],carried[1],carried[2], contracted[0],contracted[1],contracted[2],
-                    weighted[0],weighted[1],weighted[2]};
-        });
-    }
-    const auto totals = data.value();
-    const double volume = spacing[0]*spacing[1]*spacing[2];
-    double sums[]{amrex::get<0>(totals),amrex::get<1>(totals),amrex::get<2>(totals),
-                  amrex::get<3>(totals),amrex::get<4>(totals),amrex::get<5>(totals),
-                  amrex::get<6>(totals),amrex::get<7>(totals),amrex::get<8>(totals),
-                  amrex::get<9>(totals),amrex::get<10>(totals),amrex::get<11>(totals),
-                  amrex::get<12>(totals),amrex::get<13>(totals),amrex::get<14>(totals)};
-    amrex::ParallelDescriptor::ReduceRealSum(sums,15);
-    for (int d = 0; d < 3; ++d) {
-        budget.start[d] = volume*sums[d];
-        budget.predicted[d] = volume*sums[3+d];
-        budget.carried[d] = volume*sums[6+d];
-        budget.contracted[d] = volume*sums[9+d];
-        budget.implicit[d] = volume*sums[12+d];
-    }
-}
-
-Vec detail::AdvanceImpl::record_after_reconstruction(GeometryPlan const& geometry_plan) const
-{
-    using Sum = amrex::ReduceOpSum;
-    amrex::ReduceOps<Sum,Sum,Sum> reduce;
-    amrex::ReduceData<double,double,double> data(reduce);
-    using Tuple = decltype(data)::Type;
-    for (amrex::MFIter mfi(candidate.velocity,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        const auto tags = geometry_plan.tags.const_array(mfi);
-        const auto velocity = candidate.velocity.const_array(mfi);
-        reduce.eval(mfi.tilebox(),data,[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
-            if (tags(i,j,k) == solid_cell) return {};
-            return {velocity(i,j,k,0),velocity(i,j,k,1),velocity(i,j,k,2)};
-        });
-    }
-    const auto totals = data.value();
-    const double volume = spacing[0]*spacing[1]*spacing[2];
-    double sums[]{amrex::get<0>(totals),amrex::get<1>(totals),amrex::get<2>(totals)};
-    amrex::ParallelDescriptor::ReduceRealSum(sums,3);
-    return {volume*sums[0],volume*sums[1],volume*sums[2]};
-}
-
 void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls)
 {
     if (metric) {
@@ -1438,10 +1369,8 @@ void detail::AdvanceImpl::reconstruct(GeometryPlan const& geometry_plan, WallTab
         const auto flux = face_views(candidate.flux,mfi);
         amrex::ParallelFor(mfi.validbox(),3,[=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
             const IntVect p(i,j,k);
-            auto upper = p;
-            ++upper[n];
             velocity(p,n) = tags(p) == solid_cell ? wall.solid(p).at(i,j,k,n)
-                : Real(0.5)*(flux[n](p) + flux[n](upper))/face_area[n];
+                : cartesian_cell_velocity(flux[n],p,n,face_area[n]);
         });
     }
 }
@@ -1767,7 +1696,10 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         auto& budget = report.momentum_budget;
         budget.recorded = options.momentum_budget && !initialize;
         provisional_flux(geometry_plan,walls,dt,budget.recorded);
-        if (budget.recorded) record_before_projection(geometry_plan,budget);
+        if (budget.recorded) {
+            record_preprojection_momentum(geometry_plan.tags,start,predicted,budget_flux,
+                                          candidate.flux,area,spacing,budget);
+        }
 
         candidate.pressure.setVal(0);
         report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
@@ -1775,7 +1707,9 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
                                            options.projection_max_iterations,geometry_plan.cuts.get(),
                                            options.mirror_remap ? &mobility : nullptr,metric);
         reconstruct(geometry_plan,walls);
-        if (budget.recorded) budget.projected = record_after_reconstruction(geometry_plan);
+        if (budget.recorded) {
+            budget.projected = projected_momentum(geometry_plan.tags,candidate.velocity,spacing);
+        }
     }
     fill_velocity_halos(geometry,candidate.velocity,inlet);
     if (options.legacy_cn) {

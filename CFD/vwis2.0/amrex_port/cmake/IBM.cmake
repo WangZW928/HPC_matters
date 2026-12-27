@@ -18,6 +18,7 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBRegularWall.cpp
     src/ibm/AVWiSIBOpenSweep.cpp
     src/ibm/AVWiSIBAdvance.cpp
+    src/ibm/AVWiSIBMomentumBudget.cpp
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
     src/ibm/AVWiSIBLoads.cpp)
@@ -29,6 +30,7 @@ avwis_enable_cuda(avwis_ibm DEVICE_LINK ${AVWIS_IBM_SOURCES})
 
 set(ibm_application
     applications/ibm/AVWiSIBMFlow.cpp
+    applications/ibm/AVWiSIBMCsv.cpp
     applications/ibm/AVWiSIBMInput.cpp
     applications/ibm/AVWiSIBMHistory.cpp)
 add_executable(avwis_ibm_flow ${ibm_application})

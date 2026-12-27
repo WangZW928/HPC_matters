@@ -238,6 +238,27 @@ void run(std::string const& dir)
                   std::abs(la.moment[d]-lb.moment[d]) < 1.e-8,"FSI load mismatch");
         }
     };
+    auto mixed = coupling;
+    mixed.structure.rotation_axis = 0;
+    bool rejected_mixed = false;
+    try {
+        couple(retry,grid,blade,options.viscosity,ShearScheme::LinearFit,mixed,dt,a,la);
+    } catch (std::invalid_argument const& error) {
+        rejected_mixed = std::string(error.what()).find("An IBM rotor cannot translate its shaft")
+                         != std::string::npos;
+    }
+    check(rejected_mixed && !retry.has_trial(),"single-body FSI did not reject mixed motion controls");
+    compare(control,retry);
+    same();
+
+    retry.trial(dt,{},{});
+    rejected<std::logic_error>([&] {
+        solve(retry,a,la);
+    },"FSI accepted a caller-owned fluid trial");
+    check(retry.has_trial(),"FSI discarded a caller-owned fluid trial");
+    retry.reject_trial();
+    same();
+
     // A stiff position term can leave a resolvable state-to-state defect
     // below the outer tolerance while the velocity equation still fails it.
     auto stiff = coupling;
@@ -278,9 +299,13 @@ void run(std::string const& dir)
     try {
         solve(retry,a,la);
     } catch (std::runtime_error const& error) {
-        exhausted = std::string(error.what()).find("FSI coupling did not converge") != std::string::npos;
+        std::string const message(error.what());
+        exhausted = message.find("FSI coupling did not converge in 2 iterations") != std::string::npos &&
+                    message.find("fixed-point residual") != std::string::npos &&
+                    message.find("translation equation residual") != std::string::npos &&
+                    message.find("tolerance") != std::string::npos;
     }
-    check(exhausted && !retry.has_trial(),"FSI exhaustion failed to discard candidate");
+    check(exhausted && !retry.has_trial(),"FSI exhaustion failed to report defects and discard the trial");
     compare(control,retry);
     same();
     coupling.iterations = 24;

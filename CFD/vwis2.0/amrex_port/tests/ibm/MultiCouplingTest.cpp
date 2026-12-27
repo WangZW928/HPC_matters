@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -150,6 +151,17 @@ void run()
         couple_bodies(flow,shear,different,prescribed,dt,history,load);
     },"inconsistent controls were accepted");
 
+    auto mixed = controls;
+    mixed[2].structure.dgf[0] = 1;
+    rejected<std::invalid_argument>([&] {
+        couple_bodies(flow,shear,mixed,prescribed,dt,history,load);
+    },"mixed rotation and translation controls were accepted");
+    auto scaled_prescribed = controls;
+    scaled_prescribed[1].legacy_force_scaling = true;
+    rejected<std::invalid_argument>([&] {
+        couple_bodies(flow,shear,scaled_prescribed,prescribed,dt,history,load);
+    },"an inactive body accepted legacy force scaling");
+
     auto limited = controls;
     for (auto& c : limited) {
         c.iterations = 2;
@@ -157,9 +169,17 @@ void run()
         c.tolerance = 1.e-20;
     }
     auto const pressure = flow.pressure().norm0(0);
-    rejected<std::runtime_error>([&] {
+    bool exhausted = false;
+    try {
         couple_bodies(flow,shear,limited,prescribed,dt,history,load);
-    },"nonconverged strong step was accepted");
+    } catch (std::runtime_error const& error) {
+        std::string const message(error.what());
+        exhausted = message.find("FSI coupling did not converge in 2 iterations") != std::string::npos &&
+                    message.find("fixed-point residual") != std::string::npos &&
+                    message.find("translation equation residual") != std::string::npos &&
+                    message.find("tolerance") != std::string::npos;
+    }
+    check(exhausted,"nonconverged strong step failed to report its iteration count and defects");
     check(!flow.has_trial() && flow.pressure().norm0(0) == pressure,"failed FSI modified flow");
     for (std::size_t i = 0; i < history.size(); ++i) {
         check(same(history[i],committed[i]) && same(load[i],loaded[i]),"partial history update");
@@ -205,6 +225,10 @@ void run()
         check(same(history[i].accepted,expected) && history[i].previous_moment == seed[i].moment,
               "weak step used the wrong load level");
     }
+
+    check(same(history[1].accepted,prior[1].accepted) &&
+          same(history[1].previous,prior[1].accepted) && history[1].previous_moment == seed[1].moment,
+          "weak step did not shift the prescribed body's history with its seed load");
 
     // Two forcing layers still fit, but a pressure sample crosses the other
     // body. An integration error must reject even an entirely prescribed step.

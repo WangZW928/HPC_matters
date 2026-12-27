@@ -17,15 +17,16 @@ struct Config {
     std::string surface, output, plot_dir, id;
     UcdTransform transform;
     bool thin = false;
-    Vec prob_lo, prob_hi, moment_center, motion_amplitude{};
-    std::array<int,3> n_cell;
+    Vec prob_lo{}, prob_hi{}, moment_center{}, motion_amplitude{};
+    std::array<int,3> n_cell{};
     AdvanceOptions advance;
     ShearScheme shear_scheme = ShearScheme::LinearFit;
     LoadScheme load_scheme = LoadScheme::Triangles;
     int max_grid_size = 16;
     int plot_interval = 0;
-    int steps;
-    double dt, reference_area;
+    int steps = 0;
+    double dt = 0;
+    double reference_area = 0;
     double motion_period = 1;
     double y_stretch = 0;
     Rotor rotor{};
@@ -34,8 +35,8 @@ struct Config {
     int rotor_hold_steps = 1;
     std::optional<CouplingOptions> coupling;
     StructureState initial{};
-    // Treat pressure from the initial projection as an impulse only if
-    // explicitly requested. Raw fluid loads remain observable in the CSV.
+    // The weak predictor normally takes the full projected load. The
+    // viscous-only diagnostic changes its seed, never the reported load.
     bool viscous_start = false;
     std::string restart, checkpoint;
     std::string surface_dir;

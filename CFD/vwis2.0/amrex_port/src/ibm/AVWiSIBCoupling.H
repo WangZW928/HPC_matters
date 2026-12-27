@@ -6,8 +6,11 @@
 #include "AVWiSIBLegacyForce.H"
 #include "AVWiSIBStructure.H"
 
+#include <algorithm>
+#include <iomanip>
+#include <limits>
 #include <optional>
-#include <string>
+#include <sstream>
 
 namespace avwis::ibm {
 
@@ -28,6 +31,9 @@ struct CouplingOptions {
             throw std::invalid_argument("Legacy FSI force scaling requires translation");
         }
         validate_controls();
+        if (structure.rotation_axis >= 0 && structure.dgf != std::array<int,3>{}) {
+            throw std::invalid_argument("An IBM rotor cannot translate its shaft");
+        }
     }
 
     void validate_controls() const
@@ -94,6 +100,44 @@ inline Vec structure_center(CouplingOptions const& options, StructureState const
 
 namespace detail {
 
+// Own only trials created by this coupling call. An accepted trial clears
+// itself, and an exception discards any candidate left by a fluid trial.
+class CouplingTrialGuard {
+public:
+    explicit CouplingTrialGuard(Advance& flow) : flow_(flow)
+    {
+        if (flow_.has_trial()) {
+            throw std::logic_error("FSI requires a committed fluid state");
+        }
+    }
+
+    CouplingTrialGuard(CouplingTrialGuard const&) = delete;
+    CouplingTrialGuard& operator=(CouplingTrialGuard const&) = delete;
+
+    ~CouplingTrialGuard()
+    {
+        if (flow_.has_trial()) {
+            flow_.reject_trial();
+        }
+    }
+
+private:
+    Advance& flow_;
+};
+
+inline bool weak_coupling(CouplingOptions const& options)
+{
+    return options.iterations == 1;
+}
+
+// A weak step advances the structure under the accepted load. A strong
+// step checks and commits against the load measured at the candidate pose.
+inline BodyLoad const& applied_coupling_load(CouplingOptions const& options,
+                                             BodyLoad const& seed, BodyLoad const& actual)
+{
+    return weak_coupling(options) ? seed : actual;
+}
+
 inline StructureState coupled_structure_trial(CouplingOptions const& options,
                                               StructureHistory const& history, double dt,
                                               BodyLoad const& load)
@@ -119,18 +163,43 @@ inline StructureCorrection correct_structure(CouplingOptions const& options,
                                            options.structure_solve);
     // The fixed-point defect keeps its original meaning even for a weak
     // step, whose committed state was solved with the last accepted load.
-    auto const applied = options.iterations == 1
+    auto const applied = weak_coupling(options)
         ? seed.structure_force(options.legacy_force_scaling) : force;
     return {raw,structure_residual(guess,raw),
             translation_residual(options.structure,history,dt,applied,guess)};
 }
 
-inline bool coupling_converged(CouplingOptions const& options, double residual,
-                               double translation_norm)
+// Return whether to commit. Only another available trial can use relaxation.
+inline bool check_coupling_convergence(CouplingOptions const& options, int iteration,
+                                       double residual, double translation_norm)
 {
     // The weak predictor already passed the structure solver's own check.
-    return options.iterations == 1 ||
-        (residual <= options.tolerance && translation_norm <= options.tolerance);
+    if (weak_coupling(options) ||
+        (residual <= options.tolerance && translation_norm <= options.tolerance)) {
+        return true;
+    }
+    if (iteration == options.iterations) {
+        std::ostringstream message;
+        message << "FSI coupling did not converge in " << iteration << " iterations ("
+                << std::scientific << std::setprecision(std::numeric_limits<double>::max_digits10)
+                << "fixed-point residual " << residual
+                << ", translation equation residual " << translation_norm
+                << ", tolerance " << options.tolerance << ')';
+        throw std::runtime_error(message.str());
+    }
+    return false;
+}
+
+inline StructureAitken coupling_aitken(CouplingOptions const& options)
+{
+    return StructureAitken(options.relaxation,std::min(0.1,options.relaxation));
+}
+
+inline StructureState relax_coupling_guess(CouplingOptions const& options, StructureAitken& aitken,
+                                          StructureState const& guess, StructureState const& raw)
+{
+    double const weight = options.aitken ? aitken.update(guess,raw) : options.relaxation;
+    return relax_structure(guess,raw,weight);
 }
 
 } // namespace detail
@@ -145,41 +214,36 @@ inline CouplingReport couple(Advance& flow, amrex::Geometry const& grid,
                              double dt, StructureHistory& history, BodyLoad& load)
 {
     options.validate();
-    if (flow.has_trial()) throw std::logic_error("FSI requires a committed fluid state");
+    detail::CouplingTrialGuard transaction(flow);
     auto guess = detail::coupled_structure_trial(options,history,dt,load);
-    StructureAitken aitken(options.relaxation,std::min(0.1,options.relaxation));
+    auto aitken = detail::coupling_aitken(options);
     CouplingReport result;
-    try {
-        for (int k = 0; k < options.iterations; ++k) {
-            auto const rotor = structure_rotor(options,guess);
-            result.flow = flow.trial(dt,guess.displacement,guess.velocity,rotor);
-            result.loads = integrate_loads(grid,surface,guess.displacement,guess.velocity,
-                structure_center(options,guess),flow.trial_tags(),flow.trial_velocity(),
-                flow.trial_pressure(),viscosity,shear,rotor,surface.planar_sheet());
-            auto actual = BodyLoad::total(result.loads);
-            if (options.legacy_force_scaling) {
-                actual.projected_area = legacy_projected_area(grid,flow.trial_tags());
-            }
-            auto const correction = detail::correct_structure(options,history,dt,guess,load,actual);
-            result.iterations = k+1;
-            result.residual = correction.residual;
-            result.translation_residual = correction.translation;
-            if (detail::coupling_converged(options,result.residual,result.translation_residual.norm())) {
-                auto next = history;
-                commit_structure(next,guess,options.iterations == 1 ? load.moment : actual.moment);
-                flow.accept_trial();
-                history = next;
-                load = actual;
-                return result;
-            }
-            double const weight = options.aitken ? aitken.update(guess,correction.raw) : options.relaxation;
-            guess = relax_structure(guess,correction.raw,weight);
+    for (int iteration = 1; ; ++iteration) {
+        auto const rotor = structure_rotor(options,guess);
+        result.flow = flow.trial(dt,guess.displacement,guess.velocity,rotor);
+        result.loads = integrate_loads(grid,surface,guess.displacement,guess.velocity,
+            structure_center(options,guess),flow.trial_tags(),flow.trial_velocity(),
+            flow.trial_pressure(),viscosity,shear,rotor,surface.planar_sheet());
+        auto actual = BodyLoad::total(result.loads);
+        if (options.legacy_force_scaling) {
+            actual.projected_area = legacy_projected_area(grid,flow.trial_tags());
         }
-        throw std::runtime_error("FSI coupling did not converge in " +
-                                 std::to_string(result.iterations) + " iterations");
-    } catch (...) {
-        flow.reject_trial();
-        throw;
+
+        auto const correction = detail::correct_structure(options,history,dt,guess,load,actual);
+        result.iterations = iteration;
+        result.residual = correction.residual;
+        result.translation_residual = correction.translation;
+        if (detail::check_coupling_convergence(options,iteration,result.residual,
+                                               result.translation_residual.norm())) {
+            // Stage the checked history shift before committing the fluid.
+            auto next = history;
+            commit_structure(next,guess,detail::applied_coupling_load(options,load,actual).moment);
+            flow.accept_trial();
+            history = next;
+            load = actual;
+            return result;
+        }
+        guess = detail::relax_coupling_guess(options,aitken,guess,correction.raw);
     }
 }
 
