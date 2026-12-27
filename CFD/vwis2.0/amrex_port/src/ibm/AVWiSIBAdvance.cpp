@@ -404,6 +404,13 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         || options.projection_max_iterations < 1) {
         throw std::invalid_argument("Invalid IBM advance options");
     }
+    if (!std::isfinite(options.load_offset) || options.load_offset < 1 || options.load_offset > 2) {
+        throw std::invalid_argument("IBM load_offset must be finite and in [1, 2]");
+    }
+    if (options.load_offset != default_load_offset && (options.legacy_regular ||
+        std::any_of(bodies.begin(), bodies.end(), [](Body const& body) { return body.thin; }))) {
+        throw std::invalid_argument("Non-default IBM load_offset requires closed-surface triangle loads without thin mode");
+    }
     auto const translation = options.regular_translation;
     if (options.regular_wall != RegularWallModel::Disabled &&
         (!options.regular_les || (options.regular_wall != RegularWallModel::Integral &&
@@ -1836,6 +1843,9 @@ Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
               surface,options)
 {
     detail::require_mapped_epoch(metric,expected_epoch);
+    if (options.load_offset != default_load_offset) {
+        throw std::invalid_argument("Non-default IBM load_offset requires a uniform Cartesian grid");
+    }
     if (options.rotor_reaction) {
         throw std::invalid_argument("IBM rotor reaction requires a uniform Cartesian grid");
     }
@@ -2098,6 +2108,9 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
                                               State const& state, std::vector<Vec> const& reference_centers,
                                               ShearScheme scheme, LoadScheme method) const
 {
+    if (options.load_offset != default_load_offset && method != LoadScheme::Triangles) {
+        throw std::invalid_argument("Non-default IBM load_offset requires triangle loads");
+    }
     if (options.legacy_regular && method != LoadScheme::LegacyFaces) {
         throw std::invalid_argument("legacy_regular requires legacy_faces load integration");
     }
@@ -2159,7 +2172,7 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
                 results.push_back(face.cartesian);
             } else {
                 results.push_back(integrate_loads(geometry,surfaces,id,motion.wall_velocity,center,
-                    geometry_plan.tags,state.velocity,state.pressure,options.viscosity,scheme));
+                    geometry_plan.tags,state.velocity,state.pressure,options.viscosity,scheme,options.load_offset));
             }
         } catch (std::runtime_error const& error) {
             throw std::runtime_error("IBM body " + bodies[id].id + " loads: " + error.what());

@@ -1,4 +1,5 @@
 #include "AVWiSIBAdvance.H"
+#include "AVWiSIBShaft.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
@@ -10,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -135,8 +137,44 @@ Sample solve(amrex::Geometry const& geometry, amrex::BoxArray const& cells,
     throw std::runtime_error("Shaft reference bracket closed without balancing torque");
 }
 
+void check_aitken()
+{
+    auto check_weight = [](double actual, double expected) {
+        if (!(std::abs(actual-expected) <= 4*std::numeric_limits<double>::epsilon())) {
+            throw std::runtime_error("Unexpected scalar shaft Aitken weight");
+        }
+    };
+
+    // For defects r and -r of any magnitude the next weight is half the first.
+    for (double scale : {std::numeric_limits<double>::min(),1.0,
+                         std::numeric_limits<double>::max()}) {
+        ShaftAitken aitken(0.5);
+        check_weight(aitken.update(scale),0.5);
+        check_weight(aitken.update(-scale),0.25);
+    }
+
+    ShaftAitken constant(0.25);
+    check_weight(constant.update(1),0.25);
+    check_weight(constant.update(1),0.25);
+    check_weight(constant.update(std::nextafter(1.0,2.0)),0.25);
+    ShaftAitken zero(0.5);
+    check_weight(zero.update(0),0.5);
+    check_weight(zero.update(0),0.5);
+
+    ShaftAitken clipped(0.5);
+    check_weight(clipped.update(1),0.5);
+    check_weight(clipped.update(0.75),1.2);
+    check_weight(clipped.update(1),0.1);
+
+    // A new physical step starts at the configured weight with fresh history.
+    ShaftAitken restarted(0.5);
+    check_weight(restarted.update(0.5),0.5);
+    check_weight(restarted.update(-0.5),0.25);
+}
+
 void run()
 {
+    check_aitken();
     if (amrex::ParallelDescriptor::NProcs() != 1) {
         throw std::runtime_error("Run the shaft reference on one CPU rank");
     }

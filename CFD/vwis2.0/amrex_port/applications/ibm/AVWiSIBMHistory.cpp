@@ -32,6 +32,7 @@ std::string signature(Config const& c)
     if (c.shaft_iterations > 1) {
         os << " coupled-shaft-v1 " << c.shaft_iterations << ' ' << c.shaft_tolerance
            << ' ' << c.shaft_relaxation;
+        if (c.shaft_aitken) os << " shaft-aitken-v1";
     }
     if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
     if (c.coupling) {
@@ -47,6 +48,10 @@ std::string signature(Config const& c)
         // The checked default preserves the existing small-step contract.
         if (m.structure_solve == StructureSolve::Direct) os << " direct-bdf2-v1";
         if (c.viscous_start) os << " viscous-start-v1";
+    }
+    // The accepted surface load seeds the next structural or shaft step.
+    if (c.advance.load_offset != default_load_offset) {
+        os << " load-offset-v1 " << c.advance.load_offset;
     }
     return os.str();
 }

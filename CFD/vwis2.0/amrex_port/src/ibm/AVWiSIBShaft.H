@@ -3,6 +3,8 @@
 
 #include "AVWiSIBRotor.H"
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 
 namespace avwis::ibm {
@@ -13,6 +15,37 @@ struct ShaftStep {
     double generator_power = 0;
     int iterations = 0;
     double residual = 0; // Absolute torque defect for a converged coupled step.
+    double weight = 0; // Last relaxation used to form the accepted trial torque.
+};
+
+// Construct one history per physical step. Supply a finite signed torque defect
+// only when another trial is required.
+class ShaftAitken {
+public:
+    explicit ShaftAitken(double initial) : weight_(initial) {}
+
+    double update(double defect)
+    {
+        if (previous_) {
+            double const scale = std::max(std::abs(*previous_),std::abs(defect));
+            if (scale > 0) {
+                // Scale both defects before forming the product and square, as
+                // in StructureAitken. A nearly constant defect gives no update.
+                double const prev = *previous_/scale;
+                double const change = defect/scale-prev;
+                double const denominator = change*change;
+                if (denominator > std::numeric_limits<double>::epsilon()) {
+                    weight_ = std::clamp(-weight_*(prev*change)/denominator,0.1,1.2);
+                }
+            }
+        }
+        previous_ = defect;
+        return weight_;
+    }
+
+private:
+    double weight_;
+    std::optional<double> previous_;
 };
 
 // Unit density. Treat the supplied torque as constant over the step and use

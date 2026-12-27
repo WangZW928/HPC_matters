@@ -89,6 +89,8 @@ struct AdvanceOptions {
     bool interface_reaction = false; // Record the discrete reaction on positive-time mirror_remap steps.
     bool rotor_reaction = false; // Record the x-axis reaction on positive-time rotor steps.
     bool wall_extrapolation = false; // Experimental solid-neighbor trace for explicit diffusion.
+    // First triangle load sample in projected cell widths, in [1, 2].
+    double load_offset = default_load_offset;
 };
 
 struct MomentumBudget {

@@ -16,6 +16,8 @@ namespace avwis::ibm {
 enum class LoadScheme { Triangles, LegacyFaces };
 enum class ShearScheme { LinearFit, Quadratic };
 
+inline constexpr double default_load_offset = 1.5;
+
 struct Loads {
     Vec pressure_force{};
     Vec viscous_force{};
@@ -32,6 +34,9 @@ struct Loads {
  * The moment center and surface quadrature remain in world coordinates.
  * A body whose Z extent is at least one period spans the Z slab and is clipped
  * at its ends. For a shorter body, only the sample coordinates wrap in Z.
+ * load_offset is the first outward sample distance in projected cell widths.
+ * The second sample is one projected width farther out. Values in [1, 2]
+ * are supported for closed surfaces. Two-sided sheets require the default.
  * LinearFit fits the two wall-relative samples through the wall value.
  * Quadratic interpolates the wall value and both samples, then evaluates
  * the derivative at the wall. Its accuracy also depends on the sample interpolation.
@@ -51,7 +56,8 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
                       double viscosity, ShearScheme shear_scheme = ShearScheme::LinearFit,
-                      Rotor const& rotor = {}, bool two_sided = false);
+                      Rotor const& rotor = {}, bool two_sided = false,
+                      double load_offset = default_load_offset);
 
 namespace detail {
 
@@ -69,7 +75,7 @@ Loads integrate_loads(amrex::Geometry const& geometry,
                       std::vector<PlacedLoadSurface> const& surfaces, std::size_t body,
                       Vec const& wall_velocity, Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme);
+                      double viscosity, ShearScheme shear_scheme, double load_offset = default_load_offset);
 
 } // namespace detail
 } // namespace avwis::ibm

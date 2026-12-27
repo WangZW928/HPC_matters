@@ -36,6 +36,7 @@ struct Config {
     int shaft_iterations = 1;
     double shaft_tolerance = 1.e-9;
     double shaft_relaxation = 0.5;
+    bool shaft_aitken = false;
     bool shaft_reaction = false;
     std::optional<CouplingOptions> coupling;
     StructureState initial{};

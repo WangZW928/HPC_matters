@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -135,6 +136,66 @@ double load_error(Vec const& actual, Vec const& expected)
                       actual[2] - expected[2]);
 }
 
+void check_load_offsets(amrex::Geometry const& geometry, SurfaceSearch const& surface,
+                        amrex::MultiFab const& tags, amrex::MultiFab const& velocity,
+                        amrex::MultiFab const& pressure)
+{
+    double const h = geometry.CellSize(0);
+    Vec const center{0.125, -0.125, 0.625};
+    Vec const wall_speed{0, 0, fluid_reference_speed};
+    double const viscosity = 0.2;
+    auto const evaluate = [&](double offset, ShearScheme scheme) {
+        return integrate_loads(geometry, surface, displacement, wall_speed, moment_center,
+                               tags, velocity, pressure, viscosity, scheme, {}, false, offset);
+    };
+
+    for (double offset : {1., 1.5, 2.}) {
+        double const d1 = offset * h;
+        double const d2 = d1 + h;
+        // Integer offsets sample halfway between cell centers. Interpolation
+        // adds variance to the quadratic term and 3*x*variance to the cubic.
+        double const variance = offset == 1.5 ? 0 : h * h / 4;
+        double const a = 0.5;
+        double const wall_cubic = a*a*a - d1*d2*(3*a + d1 + d2) + 3*a*variance;
+        Vec const pressure_force{-2 * (2*a + wall_cubic) * 0.75 * 0.5, 0, 0};
+
+        // Each side has relative tangential speed A + B*d + C*d^2 + D*d^3
+        // after interpolation. Z caps contribute no tangential traction.
+        double const A = 0.5 * variance;
+        double const B = shear_rate + 0.75 * variance;
+        double const C = 0.5;
+        double const D = 0.25;
+        double const linear_slope = B + (A*(d1+d2) + C*(d1*d1*d1 + d2*d2*d2)
+                                       + D*(d1*d1*d1*d1 + d2*d2*d2*d2))
+                                      / (d1*d1 + d2*d2);
+        double const quadratic_slope = B + A*(d1+d2)/(d1*d2) - D*d1*d2;
+
+        for (auto scheme : {ShearScheme::LinearFit, ShearScheme::Quadratic}) {
+            auto const loads = evaluate(offset, scheme);
+            double const slope = scheme == ShearScheme::LinearFit ? linear_slope : quadratic_slope;
+            Vec const shear_force{0, 0, viscosity * 1.75 * slope};
+            check_close(loads.area, 3.25, "offset preserves area");
+            check_close(loads.pressure_force, pressure_force, "offset pressure force");
+            check_close(loads.pressure_moment, moment(center, pressure_force), "offset pressure moment");
+            check_close(loads.viscous_force, shear_force, "offset shear force");
+            check_close(loads.viscous_moment, moment(center, shear_force), "offset shear moment");
+        }
+    }
+    for (double offset : {0.99, 2.01, std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::quiet_NaN()}) {
+        bool rejected = false;
+        try {
+            evaluate(offset, ShearScheme::LinearFit);
+        } catch (std::runtime_error const& error) {
+            rejected = std::string(error.what()).find("load_offset must be finite and in [1, 2]")
+                != std::string::npos;
+        }
+        if (!rejected) {
+            throw std::runtime_error("invalid load offset did not produce the expected diagnostic");
+        }
+    }
+}
+
 void check_load_refinement()
 {
     SurfaceSearch const surface(prism({0.25, 0.75}, true));
@@ -189,6 +250,9 @@ void check_load_refinement()
         velocity.FillBoundary(geometry.periodicity());
         pressure.FillBoundary(geometry.periodicity());
 
+        if (n == 32) {
+            check_load_offsets(geometry, surface, tags, velocity, pressure);
+        }
         auto const linear = integrate_loads(geometry, surface, displacement, wall_speed,
                                             moment_center, tags, velocity, pressure, viscosity);
         auto const quadratic = integrate_loads(geometry, surface, displacement, wall_speed,

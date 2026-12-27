@@ -19,12 +19,20 @@ SHAFT = (f"ibm.rotor_inertia={INERTIA}", f"ibm.generator_damping={DAMPING}")
 CONTROLS = (f"ibm.shaft_iterations={LIMIT}", f"ibm.shaft_tolerance={TOL}",
             "ibm.shaft_relaxation=0.65")
 REACTION = PREFIX + "torque"
+AITKEN = "ibm.shaft_aitken=1"
 
 
 def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL):
     """The fluid impulse and the work use the same accepted angular displacement."""
     stats = audit(rows, None, hold=hold, dt=dt, require_decomposition=True)
     require(len(rows) > hold + 1, "missing a free shaft step")
+    if "shaft_weight" in rows[0]:
+        for row in rows:
+            weight = row["shaft_weight"]
+            if row["shaft_iterations"] <= 1:
+                require(weight == 0., "weight without a relaxation update")
+            else:
+                require(0.1 <= weight <= 1.2, f"invalid Aitken weight {weight}")
     for row in rows[:hold + 1]:
         require(row["shaft_iterations"] == row["shaft_residual"] == 0, "iteration on locked shaft")
     work_defect = max_residual = max_energy = max_lag = 0.
@@ -58,7 +66,7 @@ def check_shaft(rows, source, *, hold=HOLD, dt=DT, tolerance=TOL):
     return stats
 
 
-def check_roots(exe, root, trajectories):
+def check_roots(exe, root, trajectories, accelerated):
     """The test driver varies speed directly and rejects every fluid trial."""
     log = root / "reference.log"
     with log.open("x") as stream:
@@ -71,12 +79,15 @@ def check_roots(exe, root, trajectories):
         _, name, omega, theta, torque, defect = line.split()
         row = trajectories[name][HOLD + 1]
         require(name not in results and abs(float(defect)) <= 1.e-10, f"{name}: bisection residual")
-        close(row["rotor_omega"], float(omega), name + " independent speed", 1.e-10)
-        close(row["rotor_angle"], float(theta), name + " independent angle", 1.e-12)
-        close(row["torque_x" if name == "surface" else REACTION], float(torque),
-              name + " independent torque", 2.e-9)
+        accelerated_row = accelerated[name][HOLD + 1]
+        source = "torque_x" if name == "surface" else REACTION
+        for trial, label in ((row, name), (accelerated_row, name + " Aitken")):
+            close(trial["rotor_omega"], float(omega), label + " independent speed", 1.e-10)
+            close(trial["rotor_angle"], float(theta), label + " independent angle", 1.e-12)
+            close(trial[source], float(torque), label + " independent torque", 2.e-9)
         results[name] = dict(omega=float(omega), torque=float(torque), defect=float(defect),
-                             speed_error=abs(row["rotor_omega"] - float(omega)))
+                             speed_error=abs(row["rotor_omega"] - float(omega)),
+                             aitken_speed_error=abs(accelerated_row["rotor_omega"] - float(omega)))
     require(results.keys() == trajectories.keys(), "missing reference root")
     return results
 
@@ -105,7 +116,7 @@ def run(args, root):
         with output.open(newline="") as stream:
             return [{k: float(v) for k, v in row.items()} for row in csv.DictReader(stream)]
 
-    summary, histories = {}, {}
+    summary, histories, accelerated = {}, {}, {}
     for name, source in (("surface", "torque_x"), ("reaction", REACTION)):
         mode = (*SHAFT, f"ibm.shaft_torque={name}", "ibm.rotor_reaction=1",
                 f"ibm.persistent_increment={int(name == 'reaction')}")
@@ -113,6 +124,22 @@ def run(args, root):
         require(len(rows) == STEPS + 1, f"{name}: incomplete trajectory")
         histories[name] = rows
         summary[name] = check_shaft(rows, source)
+        require(all("shaft_weight" not in row for row in rows), f"{name}: unexpected Aitken column")
+
+        aitken_rows = solve(name + "-aitken", *mode, *CONTROLS, AITKEN)
+        require(len(aitken_rows) == STEPS + 1, f"{name}: incomplete Aitken trajectory")
+        aitken_stats = check_shaft(aitken_rows, source)
+        for row in aitken_rows:
+            require("shaft_weight" in row, f"{name}: missing Aitken weight")
+            if row["shaft_iterations"] == 2:
+                close(row["shaft_weight"], 0.65, f"{name}: initial Aitken weight", 1.e-14)
+        fixed_count = sum(summary[name]["iterations"])
+        aitken_count = sum(aitken_stats["iterations"])
+        require(aitken_count < fixed_count,
+                f"{name}: Aitken used {aitken_count} trials, fixed used {fixed_count}")
+        summary[name + "_aitken"] = aitken_stats
+        accelerated[name] = aitken_rows
+
         split = HOLD if name == "surface" else HOLD + 1
         prefix = solve(name + "-prefix", *mode, *CONTROLS, f"ibm.checkpoint={name}", steps=split)
         suffix = solve(name + "-suffix", *mode, *CONTROLS, f"ibm.restart={name}", "ibm.max_grid_size=12")
@@ -121,7 +148,7 @@ def run(args, root):
         check_shaft(prefix + suffix, source)
 
     if args.reference:
-        summary["independent"] = check_roots(args.reference, root, histories)
+        summary["independent"] = check_roots(args.reference, root, histories, accelerated)
 
     # A tiny relaxation must not be able to hide a large raw torque defect.
     failed = solve("exhausted", *SHAFT, "ibm.shaft_iterations=2", "ibm.shaft_relaxation=1.e-12",
@@ -136,7 +163,8 @@ def run(args, root):
             "unconverged trial produced a plot")
     for name, options in (("explicit", []), ("limit", ["ibm.shaft_iterations=63", *CONTROLS[1:]]),
                           ("tolerance", [CONTROLS[0], "ibm.shaft_tolerance=1.e-8", CONTROLS[2]]),
-                          ("relaxation", [*CONTROLS[:2], "ibm.shaft_relaxation=0.4"])):
+                          ("relaxation", [*CONTROLS[:2], "ibm.shaft_relaxation=0.4"]),
+                          ("aitken", [*CONTROLS, AITKEN])):
         solve("mismatch-" + name, *SHAFT, "ibm.restart=surface", *options,
               error="incompatible format, geometry, surface or configuration")
     for name, options in (("zero", (*SHAFT, "ibm.shaft_iterations=0")),
@@ -145,6 +173,10 @@ def run(args, root):
                           ("relax", (*SHAFT, "ibm.shaft_iterations=2", "ibm.shaft_relaxation=1.2")),
                           ("tol", (*SHAFT, "ibm.shaft_iterations=2", "ibm.shaft_tolerance=0"))):
         solve("reject-" + name, *options, error="ibm.shaft_")
+    for name, options in (("option", (*CONTROLS, "ibm.shaft_aitken=2")),
+                          ("iterations", (AITKEN,)),
+                          ("weight", (*CONTROLS[:2], AITKEN, "ibm.shaft_relaxation=0.09"))):
+        solve("reject-aitken-" + name, *SHAFT, *options, error="ibm.shaft_aitken")
     return summary
 
 

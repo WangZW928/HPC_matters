@@ -155,6 +155,11 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
                     out << ',' << data.shaft.iterations << ',' << data.shaft.residual;
                 });
             }
+            if (m_config.shaft_aitken) {
+                columns(",shaft_weight",[&](CsvRow const& data) {
+                    out << ',' << data.shaft.weight;
+                });
+            }
         }
     }
     auto const& coupling = m_config.coupling;

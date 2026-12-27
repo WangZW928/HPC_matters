@@ -374,6 +374,7 @@ struct VisibilityChecks {
 
 std::vector<LoadVisibility> select_occluders(amrex::Geometry const& grid,
                                             LoadVisibility const& current, double wall_offset,
+                                            double load_offset,
                                             std::vector<detail::PlacedLoadSurface> const& surfaces,
                                             std::size_t body)
 {
@@ -381,7 +382,7 @@ std::vector<LoadVisibility> select_occluders(amrex::Geometry const& grid,
         return {};
     }
     auto const h = grid.CellSizeArray();
-    double const max_distance = 2.5 * std::hypot(double(h[0]), double(h[1]), double(h[2]))
+    double const max_distance = (load_offset + 1) * std::hypot(double(h[0]), double(h[1]), double(h[2]))
                               + wall_offset;
     Vec reach_lo, reach_hi;
     for (int d = 0; d < 3; ++d) {
@@ -482,6 +483,7 @@ struct SamplePlanner {
     amrex::DistributionMapping const& distribution;
     int rank;
     ShearScheme shear_scheme;
+    double load_offset;
     detail::MappedLoadGrid const* line;
     VisibilityChecks const& visibility;
     SamplePlan plan;
@@ -496,8 +498,8 @@ struct SamplePlanner {
             h += std::abs(normal[axis]) * width;
         }
         // The projected cell width bounds the stencil reach toward the tangent plane.
-        std::array<double, 2> const distance{1.5 * h, 2.5 * h};
-        std::array<double, 2> const pressure_weight{2.5, -1.5};
+        std::array<double, 2> const distance{load_offset * h, (load_offset + 1) * h};
+        std::array<double, 2> const pressure_weight{load_offset + 1, -load_offset};
         double const norm_squared = distance[0] * distance[0] + distance[1] * distance[1];
 
         std::array<double, 2> quadratic_weight{};
@@ -554,7 +556,7 @@ struct SamplePlanner {
 };
 
 SamplePlan plan_samples(amrex::Geometry const& geometry, LoadBody const& body,
-                        amrex::MultiFab const& tags, ShearScheme shear_scheme,
+                        amrex::MultiFab const& tags, ShearScheme shear_scheme, double load_offset,
                         detail::MappedLoadGrid const* line,
                         std::vector<detail::PlacedLoadSurface> const& surfaces, std::size_t body_id)
 {
@@ -610,11 +612,12 @@ SamplePlan plan_samples(amrex::Geometry const& geometry, LoadBody const& body,
                                   double(geometry.ProbLength(1)), period});
     double const wall_offset = 128 * std::numeric_limits<double>::epsilon() * scale;
     VisibilityChecks const visibility{
-        self, select_occluders(geometry, self, wall_offset, surfaces, body_id), wall_offset, !body.two_sided};
+        self, select_occluders(geometry, self, wall_offset, load_offset, surfaces, body_id),
+        wall_offset, !body.two_sided};
 
     BL_PROFILE("ibm::plan_samples");
     SamplePlanner planner{geometry, body, tags.boxArray(), tags.DistributionMap(),
-                          amrex::ParallelDescriptor::MyProc(), shear_scheme, line, visibility, {}, {}};
+                          amrex::ParallelDescriptor::MyProc(), shear_scheme, load_offset, line, visibility, {}, {}};
     for (Triangle const& face : surface.faces) {
         std::vector<Vec> polygon{points[face[0]], points[face[1]], points[face[2]]};
         if (spans_period) {
@@ -802,7 +805,7 @@ int sample_plan(SamplePlan const& plan, LoadFields const& fields, double viscosi
 
 Loads integrate(amrex::Geometry const& geometry, LoadBody const& body,
                 LoadFields const& fields, double viscosity, ShearScheme shear_scheme,
-                detail::MappedLoadGrid const* line,
+                detail::MappedLoadGrid const* line, double load_offset,
                 std::vector<detail::PlacedLoadSurface> const& surfaces = {}, std::size_t body_id = 0)
 {
     SamplePlan plan;
@@ -816,10 +819,16 @@ Loads integrate(amrex::Geometry const& geometry, LoadBody const& body,
         if (shear_scheme != ShearScheme::LinearFit && shear_scheme != ShearScheme::Quadratic) {
             throw std::invalid_argument("Unknown IBM shear reconstruction");
         }
+        if (!std::isfinite(load_offset) || load_offset < 1 || load_offset > 2) {
+            throw std::invalid_argument("IBM load_offset must be finite and in [1, 2]");
+        }
+        if (load_offset != default_load_offset && (line || body.two_sided)) {
+            throw std::invalid_argument("Non-default IBM load_offset requires uniform-grid closed-surface triangle loads");
+        }
         if (line) {
             line->require_layout(geometry, fields.tags);
         }
-        plan = plan_samples(geometry, body, fields.tags, shear_scheme, line, surfaces, body_id);
+        plan = plan_samples(geometry, body, fields.tags, shear_scheme, load_offset, line, surfaces, body_id);
     } catch (std::exception const& failure) {
         error = failure.what();
     }
@@ -850,22 +859,23 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
                       Vec const& displacement, Vec const& wall_velocity,
                       Vec const& moment_center, amrex::MultiFab const& tags,
                       amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided)
+                      double viscosity, ShearScheme shear_scheme, Rotor const& rotor, bool two_sided,
+                      double load_offset)
 {
     return integrate(geometry, {search, displacement, wall_velocity, moment_center, rotor, two_sided},
-                     {tags, velocity, pressure}, viscosity, shear_scheme, nullptr);
+                     {tags, velocity, pressure}, viscosity, shear_scheme, nullptr, load_offset);
 }
 
 Loads detail::integrate_loads(amrex::Geometry const& geometry,
                               std::vector<PlacedLoadSurface> const& surfaces, std::size_t body,
                               Vec const& wall_velocity, Vec const& moment_center, amrex::MultiFab const& tags,
                               amrex::MultiFab const& velocity, amrex::MultiFab const& pressure,
-                              double viscosity, ShearScheme shear_scheme)
+                              double viscosity, ShearScheme shear_scheme, double load_offset)
 {
     auto const& current = surfaces.at(body);
     return integrate(geometry, {current.search, current.displacement, wall_velocity, moment_center,
                                 current.rotor, current.search.planar_sheet()},
-                     {tags, velocity, pressure}, viscosity, shear_scheme, nullptr, surfaces, body);
+                     {tags, velocity, pressure}, viscosity, shear_scheme, nullptr, load_offset, surfaces, body);
 }
 
 Loads detail::integrate_mapped_loads(amrex::Geometry const& geometry, MappedLoadGrid const& line,
@@ -874,7 +884,7 @@ Loads detail::integrate_mapped_loads(amrex::Geometry const& geometry, MappedLoad
                                      amrex::MultiFab const& pressure, double viscosity, ShearScheme scheme)
 {
     return integrate(geometry, {search, {}, {}, center, {}, false}, {tags, velocity, pressure},
-                     viscosity, scheme, &line);
+                     viscosity, scheme, &line, default_load_offset);
 }
 
 } // namespace avwis::ibm

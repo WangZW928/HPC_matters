@@ -1,4 +1,4 @@
-"""Rebuild three-blade surface moments and work from selected IBM checkpoints."""
+"""Rebuild three-blade surface moments and work for the rectangular blades from make_rotor.py."""
 
 import argparse
 import csv
@@ -17,6 +17,8 @@ from rotor_budget import (BLADE_LOWER, BLADE_UPPER, blade_frames, check_tags, cl
 MOMENTS = ("pressure_moment_x", "viscous_moment_x", "torque_x")
 FACES_PER_BLADE = 44
 NODES_PER_BLADE = 24
+DEFAULT_OFFSET = 1.5
+OFFSET_MARKER = "load-offset-v1"
 
 
 def mesh(path):
@@ -43,6 +45,11 @@ def mesh(path):
         indices = triangles[start:start+FACES_PER_BLADE]
         require(np.all((indices >= first) & (indices < first+NODES_PER_BLADE)),
                 f"blade {blade}: triangles must belong to one blade")
+        local_vertices = local[indices-first]
+        on_lower = np.all(np.isclose(local_vertices, BLADE_LOWER, atol=2.e-14, rtol=0.), axis=1)
+        on_upper = np.all(np.isclose(local_vertices, BLADE_UPPER, atol=2.e-14, rtol=0.), axis=1)
+        on_face = on_lower | on_upper
+        require(np.all(np.any(on_face, axis=1)), f"blade {blade}: triangles must lie on rectangular faces")
         vertices = points[indices]
         cross = np.cross(vertices[:, 1]-vertices[:, 0], vertices[:, 2]-vertices[:, 0])
         outward = np.sum(cross*(vertices.mean(axis=1)-blade_points.mean(axis=0)), axis=-1)
@@ -69,8 +76,8 @@ def configuration(lines, mesh_signature):
     require([int(axis[0]) for axis in domain] == [0, 0, 0] and
             [int(axis[4]) for axis in domain] == [0, 0, 1], "unsupported grid origin or periodicity")
     grid = tuple(int(axis[1])+1 for axis in domain)
-    factor = grid[0] // 36
-    require(factor > 0 and grid == (36*factor, 32*factor, 32*factor), "expected the rotor audit grid")
+    nx, ny, nz = grid
+    require(nx > 0 and ny > 0 and 8*nx == 9*ny and ny == nz, "expected the rotor audit grid")
     lower, upper = (np.array([float(axis[i]) for axis in domain]) for i in (2, 3))
     require(np.array_equal(lower, [-1.4, -1.6, -1.6]) and np.array_equal(upper, [2.2, 1.6, 1.6]),
             "unexpected rotor domain bounds")
@@ -86,7 +93,13 @@ def configuration(lines, mesh_signature):
     dt = float(signature[1])
     require(math.isfinite(dt) and dt > 0 and math.isfinite(viscosity) and viscosity >= 0,
             "invalid timestep or viscosity")
-    return grid, lower, (upper-lower)/grid, dt, viscosity, options[5] == '1'
+    offset = DEFAULT_OFFSET
+    if OFFSET_MARKER in signature:
+        require(signature.count(OFFSET_MARKER) == 1 and signature[-2] == OFFSET_MARKER,
+                "expected the load offset at the end of the checkpoint signature")
+        offset = float(signature[-1])
+        require(1. <= offset <= 2. and offset != DEFAULT_OFFSET, "invalid checkpoint load offset")
+    return grid, lower, (upper-lower)/grid, dt, viscosity, options[5] == '1', offset
 
 
 def load_row(work, step, contract, dt):
@@ -127,7 +140,25 @@ def trilinear(samples, tags, pressure, velocity, lower, spacing):
     return p, u
 
 
-def integrate(reference, state, angle, omega, lower, spacing, viscosity):
+def check_sample_paths(points, targets, angle):
+    # The outward ray leaves its own convex box. Check the full segment
+    # to the farther sample against the remaining boxes in local coordinates.
+    for obstacle, frame in enumerate(blade_frames(angle)):
+        other = np.arange(3) != obstacle
+        origin = points[other] @ frame.T
+        direction = (targets[other]-points[other]) @ frame.T
+        parallel = direction == 0.
+        outside = np.any(parallel & ((origin < BLADE_LOWER) | (origin > BLADE_UPPER)), axis=-1)
+        denominator = np.where(parallel, 1., direction)
+        t0 = (BLADE_LOWER-origin)/denominator
+        t1 = (BLADE_UPPER-origin)/denominator
+        enter = np.max(np.where(parallel, -np.inf, np.minimum(t0, t1)), axis=-1)
+        exit = np.min(np.where(parallel, np.inf, np.maximum(t0, t1)), axis=-1)
+        require(not np.any(~outside & (np.maximum(enter, 0.) <= np.minimum(exit, 1.))),
+                f"surface sample path intersects blade {obstacle}")
+
+
+def integrate(reference, state, angle, omega, lower, spacing, viscosity, offset=DEFAULT_OFFSET):
     tags, _, pressure, velocity = state
     c, s = math.cos(angle), math.sin(angle)
     rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -140,14 +171,17 @@ def integrate(reference, state, angle, omega, lower, spacing, viscosity):
     points = rule @ faces
 
     projected_width = np.abs(normal) @ spacing
-    distance = projected_width[..., None]*np.array([1.5, 2.5])
+    distance = projected_width[..., None]*np.array([offset, offset+1.])
     samples = points[..., None, :] + distance[:, :, None, :, None]*normal[:, :, None, None, :]
+    upper = lower+spacing*np.array(tags.shape[::-1])
+    require(np.all((lower <= samples) & (samples < upper)), "surface sample outside the physical domain")
+    check_sample_paths(points, samples[..., 1, :], angle)
     p, u = trilinear(samples, tags, pressure, velocity, lower, spacing)
     relative = u-rigid_velocity(samples, omega)
     n = normal[:, :, None, None, :]
     tangent = relative - np.sum(relative*n, axis=-1, keepdims=True)*n
 
-    pressure_trace = 2.5*p[..., 0] - 1.5*p[..., 1]
+    pressure_trace = (offset+1.)*p[..., 0] - offset*p[..., 1]
     projected = np.sum(tangent*distance[:, :, None, :, None], axis=-2)
     derivative = projected / np.sum(distance**2, axis=-1)[..., None, None]
     pressure_traction = -pressure_trace[..., None]*normal[:, :, None, :]
@@ -159,7 +193,7 @@ def integrate(reference, state, angle, omega, lower, spacing, viscosity):
     area = np.sum(twice_area/2., axis=1)
     pressure_moment, viscous_moment = shaft_moment(pressure_traction), shaft_moment(viscous_traction)
     moments = np.column_stack((pressure_moment, viscous_moment, pressure_moment+viscous_moment))
-    slip = 2.5*tangent[..., 0, :] - 1.5*tangent[..., 1, :]
+    slip = (offset+1.)*tangent[..., 0, :] - offset*tangent[..., 1, :]
     slip_rms = np.sqrt(np.sum(weight*np.sum(slip**2, axis=-1), axis=(1, 2))/area)
     return area, moments, slip_rms
 
@@ -178,7 +212,27 @@ def components(values, labels=MOMENTS):
     return dict(zip(labels, map(float, values)))
 
 
-def analyze(work, ranges):
+def load_offset(text):
+    try:
+        value = float(text)
+        if 1. <= value <= 2.:
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a load offset in [1, 2]")
+
+
+def load_report(area, moments, work, slip):
+    work_labels = ("pressure", "viscous", "total")
+    return dict(blades=[dict(blade=b, wetted_area=float(area[b]), moments=components(moments[b]),
+                             work=components(work[b], work_labels), tangent_slip_proxy_rms=float(slip[b]))
+                        for b in range(3)],
+                moments=components(moments.sum(axis=0)),
+                work=components(work.sum(axis=0), work_labels),
+                tangent_slip_proxy_rms=float(np.sqrt(np.sum(area*slip**2)/area.sum())))
+
+
+def analyze(work, ranges, offsets=()):
     reference, mesh_signature = mesh(work / "rotor.ucd")
     summary = work / "summary.json"
     setup = json.loads(summary.read_text()) if summary.exists() else None
@@ -188,7 +242,7 @@ def analyze(work, ranges):
         require(last > 0, "expected at least one accepted advance")
         ranges = [(1, last)]
     anchor = header(work, ranges[0][0]-1)
-    grid, lower, spacing, dt, viscosity, persistent = configuration(anchor, mesh_signature)
+    grid, lower, spacing, dt, viscosity, persistent, actual_offset = configuration(anchor, mesh_signature)
     if setup is not None:
         require(setup["status"] == "PASS", "checkpoint budget audit did not pass")
         require(tuple(setup["grid"]) == grid and setup.get("persistent", False) == persistent,
@@ -198,50 +252,67 @@ def analyze(work, ranges):
                         zip(lower[::-1], spacing[::-1], grid[::-1])), indexing="ij")
     position = np.stack(xyz[::-1], axis=-1)
 
-    work_labels = ("pressure", "viscous", "total")
     checked = (*MOMENTS, "wetted_area", "aero_power")
     errors = dict.fromkeys(checked, 0.)
-    windows = []
+    windows = {offset: [] for offset in (actual_offset, *offsets)}
     for first, last in ranges:
         previous = load_row(work, first-1, anchor[:7], dt)
-        steps = []
-        work_sum = np.zeros((3, 3))
+        steps = {offset: [] for offset in windows}
+        moment_sum = {offset: np.zeros((3, 3)) for offset in windows}
+        work_sum = {offset: np.zeros((3, 3)) for offset in windows}
+        square_sum = {offset: np.zeros(3) for offset in windows}
+        area_sum = {offset: np.zeros(3) for offset in windows}
         for step in range(first, last+1):
             row = load_row(work, step, anchor[:7], dt)
             angle, omega = row["rotor_angle"], row["rotor_omega"]
             state = read_state(work, step, grid)
             check_tags(state[0], position, angle)
-            area, moments, slip = integrate(reference, state, angle, omega, lower, spacing, viscosity)
-            total = moments.sum(axis=0)
-            for key, modeled in zip(checked, (*total, area.sum(), total[2]*omega)):
-                close(float(modeled), row[key], f"step {step}: {key}")
-                errors[key] = max(errors[key], abs(float(modeled)-row[key]))
             travel = angle-previous["rotor_angle"]
             close(travel, .5*dt*(omega+previous["rotor_omega"]), f"step {step}: shaft travel")
-            step_work = travel*moments
-            work_sum += step_work
-            blades = [dict(blade=b, wetted_area=float(area[b]), moments=components(moments[b]),
-                           work=components(step_work[b], work_labels), tangent_slip_proxy_rms=float(slip[b]))
-                      for b in range(3)]
-            steps.append(dict(step=step, time=row["time"], angle=angle, angle_change=travel, blades=blades,
-                              moments=components(total), work=components(step_work.sum(axis=0), work_labels)))
+            for offset in windows:
+                try:
+                    area, moments, slip = integrate(reference, state, angle, omega,
+                                                    lower, spacing, viscosity, offset)
+                except AssertionError as error:
+                    raise AssertionError(f"step {step}, load offset {offset:g}: {error}") from error
+                if offset == actual_offset:
+                    total = moments.sum(axis=0)
+                    for key, modeled in zip(checked, (*total, area.sum(), total[2]*omega)):
+                        close(float(modeled), row[key], f"step {step}: {key}")
+                        errors[key] = max(errors[key], abs(float(modeled)-row[key]))
+                step_work = travel*moments
+                moment_sum[offset] += moments
+                work_sum[offset] += step_work
+                square_sum[offset] += area*slip**2
+                area_sum[offset] += area
+                steps[offset].append(dict(step=step, time=row["time"], angle=angle, angle_change=travel,
+                                          **load_report(area, moments, step_work, slip)))
             previous = row
-        windows.append(dict(first=first, last=last, steps=steps,
-                            blades=[dict(blade=b, work=components(work_sum[b], work_labels)) for b in range(3)],
-                            work=components(work_sum.sum(axis=0), work_labels)))
+        for offset in windows:
+            count = last-first+1
+            area = area_sum[offset]
+            slip = np.sqrt(square_sum[offset]/area)
+            report = load_report(area/count, moment_sum[offset]/count, work_sum[offset], slip)
+            windows[offset].append(dict(first=first, last=last, steps=steps[offset], **report))
 
-    return dict(grid=grid, dt=dt, viscosity=viscosity, persistent=persistent,
-                work_rule="current surface torque times accepted angular travel",
-                tangent_slip_proxy="area RMS of the two-sample linear extrapolation of wall-relative tangential velocity",
-                max_csv_error=errors, windows=windows)
+    report = dict(grid=grid, dt=dt, viscosity=viscosity, persistent=persistent, load_offset=actual_offset,
+                  work_rule="current surface torque times accepted angular travel",
+                  window_moment_rule="arithmetic mean of the accepted step moments",
+                  tangent_slip_proxy="area RMS of the two-sample linear extrapolation of wall-relative tangential velocity",
+                  max_csv_error=errors, windows=windows[actual_offset])
+    if offsets:
+        report["offset_sweep"] = [dict(load_offset=offset, windows=windows[offset]) for offset in offsets]
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="directory with rotor.ucd and step archives")
     parser.add_argument("--range", type=step_range, action="append", help="inclusive FIRST:LAST, repeatable")
+    parser.add_argument("--offset", type=load_offset, action="append", default=[],
+                        help="repeatable offline sampling offset in [1, 2], in projected cell widths")
     args = parser.parse_args()
-    print(json.dumps(analyze(args.work, args.range), indent=2, allow_nan=False))
+    print(json.dumps(analyze(args.work, args.range, args.offset), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

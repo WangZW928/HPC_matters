@@ -101,6 +101,8 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
 {
     detail::CouplingTrialGuard transaction(flow);
     double guess = config.shaft_reaction ? reaction_torque.value() : load.moment[0];
+    ShaftAitken aitken(config.shaft_relaxation);
+    double last_weight = 0;
     MultiCouplingReport result;
     for (int iteration = 1; ; ++iteration) {
         auto next = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,guess);
@@ -118,6 +120,7 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
         double const defect = actual_torque-guess;
         next.iterations = iteration;
         next.residual = std::abs(defect);
+        next.weight = last_weight;
         if (!std::isfinite(next.residual)) {
             throw std::runtime_error("Non-finite IBM shaft torque residual");
         }
@@ -144,7 +147,8 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
                     << "torque residual " << next.residual << ", tolerance " << config.shaft_tolerance << ')';
             throw std::runtime_error(message.str());
         }
-        guess = config.shaft_relaxation == 1 ? actual_torque : guess+config.shaft_relaxation*defect;
+        last_weight = config.shaft_aitken ? aitken.update(defect) : config.shaft_relaxation;
+        guess = last_weight == 1 ? actual_torque : guess+last_weight*defect;
     }
 }
 

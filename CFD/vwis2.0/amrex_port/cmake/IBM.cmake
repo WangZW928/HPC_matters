@@ -247,6 +247,10 @@ if (BUILD_TESTING)
                     --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
                     --persistent --feedback --omega 0.5)
             set_tests_properties(avwis_ibm_rotor_increment PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+            add_test(NAME avwis_ibm_rotor_sampling
+                COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_sampling.py"
+                    --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(avwis_ibm_rotor_sampling PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi
                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_switch_restart.py"
                     --cpu $<TARGET_FILE:avwis_ibm_flow> --open-sweep --cpu-only

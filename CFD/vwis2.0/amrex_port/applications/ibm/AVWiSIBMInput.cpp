@@ -209,6 +209,15 @@ static void read_load_options(Config& config, amrex::ParmParse const& global)
     } else if (load_scheme != "triangles") {
         throw std::invalid_argument("ibm.load_scheme requires triangles or legacy_faces");
     }
+    read_scalar(global,"load_offset",config.advance.load_offset,false);
+    double const offset = config.advance.load_offset;
+    if (!std::isfinite(offset) || offset < 1 || offset > 2) {
+        throw std::invalid_argument("ibm.load_offset must be finite and in [1, 2]");
+    }
+    if (global.contains("load_offset") &&
+        (config.load_scheme != LoadScheme::Triangles || config.y_stretch != 0)) {
+        throw std::invalid_argument("ibm.load_offset requires triangle loads on a uniform grid");
+    }
     std::string shear = "linear_fit";
     read_scalar(global,"shear_scheme",shear,false);
     if (shear == "quadratic") {
@@ -340,6 +349,7 @@ static Config read_common(amrex::ParmParse const& global)
     read_scalar(global,"shaft_iterations",config.shaft_iterations,false);
     read_scalar(global,"shaft_tolerance",config.shaft_tolerance,false);
     read_scalar(global,"shaft_relaxation",config.shaft_relaxation,false);
+    config.shaft_aitken = read_switch(global,"shaft_aitken");
     if (config.shaft_iterations < 1) {
         throw std::invalid_argument("ibm.shaft_iterations must be at least one");
     }
@@ -348,6 +358,10 @@ static Config read_common(amrex::ParmParse const& global)
     }
     if (!positive(config.shaft_relaxation) || config.shaft_relaxation > 1) {
         throw std::invalid_argument("ibm.shaft_relaxation must be in (0,1]");
+    }
+    if (config.shaft_aitken && (config.shaft_iterations < 2 || config.shaft_relaxation < 0.1)) {
+        throw std::invalid_argument(
+            "ibm.shaft_aitken requires ibm.shaft_iterations >= 2 and ibm.shaft_relaxation in [0.1,1]");
     }
     if (config.shaft_iterations == 1 &&
         (global.contains("shaft_tolerance") || global.contains("shaft_relaxation"))) {
@@ -516,6 +530,9 @@ static Config read_body(Config config, std::string const& name, amrex::ParmParse
     read_scalar(inputs,"reference_area",config.reference_area);
     if (config.thin && config.load_scheme == LoadScheme::LegacyFaces) {
         throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
+    }
+    if (config.thin && global.contains("load_offset")) {
+        throw std::invalid_argument("ibm.load_offset requires closed bodies without thin mode");
     }
     read_motion(config,inputs,global);
     check_body_modes(config,!name.empty(),global);

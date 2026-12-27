@@ -12,7 +12,8 @@ import numpy as np
 from cylinder_audit import INTEGER_COLUMNS, run
 from regular_translation_restart import LIMITS, field
 from rotor_feedback import CASES, DAMPING, HOLD, INERTIA, PREFIX, audit, close, require
-from rotor_implicit import CONTROLS, check_shaft
+from rotor_implicit import AITKEN, CONTROLS, check_shaft
+from rotor_surface_split import DEFAULT_OFFSET
 
 TORQUE = PREFIX + "torque"
 FIELDS = ("Velocity", "Pressure", "Fx", "Fy", "Fz")
@@ -52,7 +53,12 @@ def compare_rows(reference, actual):
         for key, value in expected.items():
             if key in ("projection_iterations", "fallback_stencils"):
                 continue
-            if key in INTEGER_COLUMNS or key == PREFIX + "recorded":
+            if key == "shaft_weight":
+                # A ratio of two small residuals. check_shaft bounds each weight
+                # separately. Only the accepted solution carries across steps.
+                differences[key] = max(differences.get(key, 0.), abs(row[key] - value))
+                continue
+            if key in INTEGER_COLUMNS or key in (PREFIX + "recorded", "shaft_iterations"):
                 limit = 0.
             elif "force" in key or "moment" in key or key in (
                     "Cd", "Cl", "Ct", "Cp", "torque_x", "aero_power", TORQUE, "torque_used"):
@@ -73,6 +79,10 @@ def verify(args, work, summary):
     controls = ["ibm.persistent_increment=1"] if args.persistent else []
     if args.implicit:
         controls.extend(CONTROLS)
+    if args.aitken:
+        controls.append(AITKEN)
+    if args.load_offset != DEFAULT_OFFSET:
+        controls.append(f"ibm.load_offset={args.load_offset}")
 
     def solve(name, command, first, last, width, restart=None):
         options = [] if restart is None else [f"ibm.restart={restart}.chk"]
@@ -84,6 +94,7 @@ def verify(args, work, summary):
         with (work / f"{name}.csv").open(newline="", encoding="ascii") as stream:
             rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(stream)]
         require([row["step"] for row in rows] == list(range(first, last + 1)), f"{name}: output steps")
+        require(("shaft_weight" in rows[0]) == args.aitken, f"{name}: Aitken diagnostics")
         check_checkpoint(work / f"{name}.chk", rows[-1], args.persistent)
         return rows
 
@@ -128,10 +139,17 @@ def main():
     parser.add_argument("--ranks", type=int, default=4, choices=(4,))
     parser.add_argument("--persistent", action="store_true", help="restart with persistent_increment enabled")
     parser.add_argument("--implicit", action="store_true", help="iterate shaft torque on the current step")
+    parser.add_argument("--aitken", action="store_true", help="accelerate implicit shaft iteration")
+    parser.add_argument("--load-offset", type=float, default=DEFAULT_OFFSET, help="surface sampling offset in [1, 2]")
     args = parser.parse_args()
+    if args.aitken and not args.implicit:
+        parser.error("--aitken requires --implicit")
+    if not 1. <= args.load_offset <= 2.:
+        parser.error("--load-offset must be in [1, 2]")
     work = args.work.resolve()
     work.mkdir(parents=True)
-    summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent, implicit=args.implicit)
+    summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent, implicit=args.implicit,
+                   aitken=args.aitken, load_offset=args.load_offset)
     try:
         verify(args, work, summary)
         summary["status"] = "PASS"
