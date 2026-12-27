@@ -136,6 +136,28 @@ def mirror_traces(tags, position, row, h, *fields):
     return traces
 
 
+def connected_faces(fluid):
+    """Count y and z fluid pairs once, including the periodic z seam."""
+    return (np.count_nonzero(fluid[:, :-1] & fluid[:, 1:]) +
+            np.count_nonzero(fluid[:-1] & fluid[1:]) +
+            np.count_nonzero(fluid[-1] & fluid[0]))
+
+
+def transverse_changes(old_fluid, fluid):
+    """Count each changed pair once, even if both cells are covered together."""
+    opened = closed = 0
+    for axis in (0, 1):
+        before = old_fluid & np.roll(old_fluid, -1, axis=axis)
+        after = fluid & np.roll(fluid, -1, axis=axis)
+        if axis == 1:  # Only z is periodic.
+            before[:, -1] = after[:, -1] = False
+        opened += np.count_nonzero(after & ~before)
+        closed += np.count_nonzero(before & ~after)
+    require(opened - closed == connected_faces(fluid) - connected_faces(old_fluid),
+            "transverse fluid pair balance")
+    return int(opened), int(closed)
+
+
 def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
     old_tags, old_faces, _, old_velocity = old
     tags, new_faces, pressure, new_velocity = new
@@ -178,8 +200,8 @@ def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
                                   - moment(old_cart - old_wall, covered))
     result.update(revealed=int(np.count_nonzero(revealed)), covered=int(np.count_nonzero(covered)))
     predictor_delta = np.zeros_like(start)
-    result.update(opened_faces=0, closed_faces=0, relaxed_faces=0, max_face_normal_error=0.,
-                  max_relaxation_normal=0.)
+    result["opened_faces"], result["closed_faces"] = transverse_changes(old_fluid, fluid)
+    result.update(relaxed_faces=0, max_face_normal_error=0., max_relaxation_normal=0.)
     normal_data = []
     impulse_scale = dt * h**2
 
@@ -228,7 +250,6 @@ def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
                 pressure_impulse[..., d] = -side * impulse_scale * pressure
                 result["pressure"] += moment(pressure_impulse, interface)
                 result["outer"] += moment(pressure_impulse, outer)
-                result["closed_faces"] += int(np.count_nonzero(interface & ~opened))
             gradient = side * (neighbor(pressure, axis, side) - pressure) / h
             provisional = q1 + np.where(pair, dt * gradient, 0.)
             if d or persistent:
@@ -241,8 +262,6 @@ def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
     for d, axis, side, pair, interface, outer, opened, trace, q0, provisional in normal_data:
         newly_opened = pair & opened
         surviving = pair & ~opened
-        if d and side == 1:
-            result["opened_faces"] += int(np.count_nonzero(newly_opened))
         if persistent:
             # Surviving pairs carry the old normal and the two frozen image
             # increments. Only current forcing neighbors relax toward the start trace.
