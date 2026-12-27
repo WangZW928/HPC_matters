@@ -33,8 +33,9 @@ RotorReaction record_rotor_reaction(
     const double span_z = double(h[2])*geometry.Domain().length(2);
     const double volume = double(h[0])*h[1]*h[2];
     const double half_volume = 0.5*volume;
-    amrex::ReduceOps<Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum> reduce;
-    amrex::ReduceData<double,double,double,double,double,double,double,double,double,double,double,double> data(reduce);
+    amrex::ReduceOps<Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum,Sum> reduce;
+    amrex::ReduceData<double,double,double,double,double,double,double,double,
+                      double,double,double,double,double,double,double> data(reduce);
     using Tuple = decltype(data)::Type;
 
     for (amrex::MFIter mfi(new_state.tags,amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
@@ -52,13 +53,15 @@ RotorReaction record_rotor_reaction(
             const IntVect cell(i,j,k);
             const bool fluid0 = tags0(cell) != solid_cell;
             const bool fluid1 = tags1(cell) != solid_cell;
-            if (!fluid0 && !fluid1) return {0,0,0,0,0,0,0,0,0,0,0,0};
+            if (!fluid0 && !fluid1) return {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 
             // Coefficients of the momentum components in (r x u)_x.
             const double lever[3]{0, -(z0+(k-lo[2]+0.5)*h[2]), y0+(j-lo[1]+0.5)*h[1]};
             double angular0 = 0, angular1 = 0, capacity = 0, geometric = 0;
+            // Keep the total used by the shaft in the original face traversal order.
             double advection = 0, diffusion = 0, surface_pressure = 0, constraint = 0;
             double outer = 0, interior = 0, seam = 0, boundary = 0;
+            double constraint_wall = 0, constraint_opened = 0, constraint_persistent = 0;
             for (int n = 1; n < 3; ++n) {
                 const Real old_velocity = cartesian_cell_velocity(q0[n],cell,n,area[n]);
                 const double weight = volume*lever[n];
@@ -97,7 +100,9 @@ RotorReaction record_rotor_reaction(
                                 diffusion += impulse_area*lever[n]*visc;
                             }
                             surface_pressure -= impulse_area*side*lever[d]*p(cell);
-                            constraint += normal_weight*((q1[d](face)-q0[d](face))/area[d]-du);
+                            const Real residual = (q1[d](face)-q0[d](face))/area[d]-du;
+                            constraint += normal_weight*residual;
+                            constraint_wall += normal_weight*residual;
                         } else {
                             // These traces match the standard Cartesian predictor.
                             // Count each interior face once, from its lower cell.
@@ -127,15 +132,22 @@ RotorReaction record_rotor_reaction(
                                         tags1(cell) != regular_cell || tags1(other) != regular_cell)) {
                                 const Real other_du = u1(other,d)-u0(other,d);
                                 const Real jump = side*(p(other)-p(cell));
-                                constraint += normal_weight*((q1[d](face)-q0[d](face))/area[d]
-                                              -Real(0.5)*(du+other_du)+dt*jump*inv_h[d]);
+                                const Real residual = (q1[d](face)-q0[d](face))/area[d]
+                                                      -Real(0.5)*(du+other_du)+dt*jump*inv_h[d];
+                                constraint += normal_weight*residual;
+                                if (!fluid0 || tags0(other) == solid_cell) {
+                                    constraint_opened += normal_weight*residual;
+                                } else {
+                                    constraint_persistent += normal_weight*residual;
+                                }
                             }
                         }
                     }
                 }
             }
             return {angular0,angular1,capacity,geometric,advection,diffusion,surface_pressure,
-                    constraint,outer,interior,seam,boundary};
+                    constraint,outer,interior,seam,boundary,
+                    constraint_wall,constraint_opened,constraint_persistent};
         });
     }
 
@@ -143,8 +155,9 @@ RotorReaction record_rotor_reaction(
     double sums[]{amrex::get<0>(totals),amrex::get<1>(totals),amrex::get<2>(totals),
                   amrex::get<3>(totals),amrex::get<4>(totals),amrex::get<5>(totals),
                   amrex::get<6>(totals),amrex::get<7>(totals),amrex::get<8>(totals),
-                  amrex::get<9>(totals),amrex::get<10>(totals),amrex::get<11>(totals)};
-    amrex::ParallelDescriptor::ReduceRealSum(sums,12);
+                  amrex::get<9>(totals),amrex::get<10>(totals),amrex::get<11>(totals),
+                  amrex::get<12>(totals),amrex::get<13>(totals),amrex::get<14>(totals)};
+    amrex::ParallelDescriptor::ReduceRealSum(sums,15);
     for (const double value : sums) {
         if (!std::isfinite(value)) throw std::runtime_error("Nonfinite IBM rotor angular impulse");
     }
@@ -161,6 +174,9 @@ RotorReaction record_rotor_reaction(
     result.interior = sums[9];
     result.seam = sums[10];
     result.boundary = sums[11];
+    result.constraint_wall = sums[12];
+    result.constraint_opened = sums[13];
+    result.constraint_persistent = sums[14];
     result.torque = -(result.advection+result.diffusion+result.pressure+result.constraint+result.geometry)/dt;
     if (!std::isfinite(result.torque)) throw std::runtime_error("Nonfinite IBM rotor torque");
     result.recorded = true;

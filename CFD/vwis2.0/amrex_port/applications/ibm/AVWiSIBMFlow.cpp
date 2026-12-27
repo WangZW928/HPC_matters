@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <optional>
 #include <sstream>
@@ -83,6 +84,68 @@ BodyMotion prescribed_motion(Config const& config, double time, Rotor const& rot
         }
     }
     return motion;
+}
+
+double recorded_shaft_torque(AdvanceReport const& report)
+{
+    auto const& reaction = report.rotor_reaction;
+    if (!reaction.recorded || !std::isfinite(reaction.torque)) {
+        throw std::runtime_error("IBM shaft feedback requires a finite recorded rotor reaction torque");
+    }
+    return reaction.torque;
+}
+
+MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vector<Vec> const& centers,
+                                 ShaftStep& shaft, StructureHistory& history, BodyLoad& load,
+                                 std::optional<double>& reaction_torque)
+{
+    detail::CouplingTrialGuard transaction(flow);
+    double guess = config.shaft_reaction ? reaction_torque.value() : load.moment[0];
+    MultiCouplingReport result;
+    for (int iteration = 1; ; ++iteration) {
+        auto next = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,guess);
+        result.flow = flow.trial(config.dt,{},{},next.rotor);
+
+        BodyLoad actual_load;
+        std::optional<double> actual_reaction;
+        if (config.shaft_reaction) {
+            actual_reaction = recorded_shaft_torque(result.flow);
+        } else {
+            result.loads = flow.trial_body_loads(centers,config.shear_scheme,config.load_scheme);
+            actual_load = BodyLoad::total(result.loads.front());
+        }
+        double const actual_torque = actual_reaction.value_or(actual_load.moment[0]);
+        double const defect = actual_torque-guess;
+        next.iterations = iteration;
+        next.residual = std::abs(defect);
+        if (!std::isfinite(next.residual)) {
+            throw std::runtime_error("Non-finite IBM shaft torque residual");
+        }
+        if (next.residual <= config.shaft_tolerance) {
+            // Reaction feedback needs the surface loads only for the accepted trial.
+            if (actual_reaction) {
+                result.loads = flow.trial_body_loads(centers,config.shear_scheme,config.load_scheme);
+                actual_load = BodyLoad::total(result.loads.front());
+            }
+            auto next_history = history;
+            commit_structure(next_history,{{},{},next.rotor.angle,next.rotor.omega},{guess,0,0});
+            flow.accept_trial();
+            shaft = next;
+            history = next_history;
+            load = actual_load;
+            reaction_torque = actual_reaction;
+            return result;
+        }
+        if (iteration == config.shaft_iterations) {
+            std::ostringstream message;
+            message.imbue(std::locale::classic());
+            message << "IBM shaft coupling did not converge in " << iteration << " iterations ("
+                    << std::scientific << std::setprecision(std::numeric_limits<double>::max_digits10)
+                    << "torque residual " << next.residual << ", tolerance " << config.shaft_tolerance << ')';
+            throw std::runtime_error(message.str());
+        }
+        guess = config.shaft_relaxation == 1 ? actual_torque : guess+config.shaft_relaxation*defect;
+    }
 }
 
 void create_output_directory(std::string const& path, std::string const& kind)
@@ -243,21 +306,24 @@ void run()
     std::vector<BodyMotion> prescribed(count);
     for (int step = first; ; ++step) {
         double const time = step*config.dt;
-        for (std::size_t i = 0; i < count; ++i) {
-            auto const& c = configs[i];
-            if (c.coupling) {
-                if (step == 0) prescribed[i] = {c.initial.displacement,c.initial.velocity,
-                                                structure_rotor(models[i],c.initial)};
-                continue;
-            }
-            if (step > 0 && c.rotor.enabled) {
-                std::optional<double> torque;
-                if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) {
-                    torque = c.shaft_reaction ? shaft_reaction_torque.value() : loads[i].moment[c.rotor.axis];
+        bool const coupled_shaft = config.shaft_iterations > 1 && step > config.rotor_hold_steps;
+        if (!coupled_shaft) {
+            for (std::size_t i = 0; i < count; ++i) {
+                auto const& c = configs[i];
+                if (c.coupling) {
+                    if (step == 0) prescribed[i] = {c.initial.displacement,c.initial.velocity,
+                                                    structure_rotor(models[i],c.initial)};
+                    continue;
                 }
-                shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
+                if (step > 0 && c.rotor.enabled) {
+                    std::optional<double> torque;
+                    if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) {
+                        torque = c.shaft_reaction ? shaft_reaction_torque.value() : loads[i].moment[c.rotor.axis];
+                    }
+                    shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
+                }
+                prescribed[i] = prescribed_motion(c,time,shafts[i].rotor);
             }
-            prescribed[i] = prescribed_motion(c,time,shafts[i].rotor);
         }
         MultiCouplingReport report;
         if (step == 0) {
@@ -271,15 +337,14 @@ void run()
                 if (configs[i].viscous_start) loads[i].force = report.loads[i].viscous_force;
                 if (models[i].legacy_force_scaling) loads[i].projected_area = area[i];
             }
+        } else if (coupled_shaft) {
+            report = couple_shaft(advance,config,centers,shafts.front(),history.front(),loads.front(),
+                                  shaft_reaction_torque);
         } else {
             report = couple_bodies(advance,config.shear_scheme,models,prescribed,config.dt,history,
                                    loads,config.load_scheme);
             if (config.shaft_reaction) {
-                auto const& reaction = report.flow.rotor_reaction;
-                if (!reaction.recorded || !std::isfinite(reaction.torque)) {
-                    throw std::runtime_error("IBM shaft feedback requires a finite accepted rotor reaction torque");
-                }
-                shaft_reaction_torque = reaction.torque;
+                shaft_reaction_torque = recorded_shaft_torque(report.flow);
             }
         }
         for (std::size_t i = 0; i < count; ++i) {

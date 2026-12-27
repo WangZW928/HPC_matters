@@ -337,6 +337,22 @@ static Config read_common(amrex::ParmParse const& global)
     if (advance.rotor_reaction && global.contains("bodies")) {
         throw std::invalid_argument("ibm.rotor_reaction requires one body without ibm.bodies");
     }
+    read_scalar(global,"shaft_iterations",config.shaft_iterations,false);
+    read_scalar(global,"shaft_tolerance",config.shaft_tolerance,false);
+    read_scalar(global,"shaft_relaxation",config.shaft_relaxation,false);
+    if (config.shaft_iterations < 1) {
+        throw std::invalid_argument("ibm.shaft_iterations must be at least one");
+    }
+    if (!positive(config.shaft_tolerance)) {
+        throw std::invalid_argument("ibm.shaft_tolerance must be finite and positive");
+    }
+    if (!positive(config.shaft_relaxation) || config.shaft_relaxation > 1) {
+        throw std::invalid_argument("ibm.shaft_relaxation must be in (0,1]");
+    }
+    if (config.shaft_iterations == 1 &&
+        (global.contains("shaft_tolerance") || global.contains("shaft_relaxation"))) {
+        throw std::invalid_argument("ibm.shaft_tolerance and ibm.shaft_relaxation require ibm.shaft_iterations >= 2");
+    }
     advance.wall_extrapolation = read_switch(global,"wall_extrapolation");
     if (advance.open_sweep && !advance.mirror_remap) {
         throw std::invalid_argument("ibm.open_sweep requires ibm.mirror_remap=1");
@@ -378,24 +394,33 @@ static void configure_regular_translation(Config& config, amrex::ParmParse const
     }
 }
 
-static void check_body_modes(Config const& config, bool multiple)
+static void check_body_modes(Config const& config, bool multiple, amrex::ParmParse const& global)
 {
     auto const& advance = config.advance;
     bool const rfsi = config.coupling && config.coupling->structure.rotation_axis >= 0;
     bool const fsi = config.coupling && !rfsi;
-    if (config.shaft_reaction &&
-        (!config.rotor.enabled || config.rotor.axis != 0 || config.inertia <= 0 || config.coupling)) {
+    bool const independent_shaft = config.rotor.enabled && config.rotor.axis == 0 &&
+        config.inertia > 0 && !config.coupling;
+    if (config.shaft_reaction && !independent_shaft) {
         throw std::invalid_argument("ibm.shaft_torque=reaction requires an independent x-axis rotor with positive ibm.rotor_inertia");
     }
-    if (advance.rotor_reaction &&
-        (multiple || !config.rotor.enabled || config.rotor.axis != 0 || config.thin || config.coupling ||
-         has_motion(config.motion_amplitude) || config.y_stretch != 0 ||
-         config.load_scheme != LoadScheme::Triangles || advance.wallfunction ||
-         advance.stationary_increment || advance.persistent_increment ||
-         advance.mirror_remap || advance.legacy_regular)) {
+    bool const standard_rotor = !multiple && config.rotor.enabled && config.rotor.axis == 0 &&
+        !config.thin && !config.coupling && !has_motion(config.motion_amplitude) && config.y_stretch == 0 &&
+        config.load_scheme == LoadScheme::Triangles && !advance.wallfunction &&
+        !advance.stationary_increment && !advance.mirror_remap && !advance.legacy_regular;
+    if (advance.rotor_reaction && !standard_rotor) {
         throw std::invalid_argument(
             "ibm.rotor_reaction requires one closed non-thin fixed-center x-axis rotor on the standard uniform grid"
-            " with triangle loads, without FSI, wallfunction, increments, mirror_remap or legacy_regular");
+            " with triangle loads, without FSI, wallfunction, stationary_increment, mirror_remap or legacy_regular");
+    }
+    if (global.contains("shaft_iterations") && (multiple || !independent_shaft)) {
+        throw std::invalid_argument(
+            "ibm.shaft_iterations requires one independent x-axis rotor with positive ibm.rotor_inertia");
+    }
+    if (config.shaft_iterations > 1 && !standard_rotor) {
+        throw std::invalid_argument(
+            "ibm.shaft_iterations >= 2 requires a closed non-thin fixed-center x-axis rotor on the standard uniform grid"
+            " with triangle loads, without wallfunction, stationary_increment, mirror_remap or legacy_regular");
     }
     if (advance.legacy_regular &&
         (multiple || rfsi || config.rotor.enabled || has_motion(config.motion_amplitude))) {
@@ -493,7 +518,7 @@ static Config read_body(Config config, std::string const& name, amrex::ParmParse
         throw std::invalid_argument("legacy_faces cannot differentiate across a thin IBM body");
     }
     read_motion(config,inputs,global);
-    check_body_modes(config,!name.empty());
+    check_body_modes(config,!name.empty(),global);
     configure_regular_translation(config,global);
     check_dimensions(config);
     read_surface_output(config,global);

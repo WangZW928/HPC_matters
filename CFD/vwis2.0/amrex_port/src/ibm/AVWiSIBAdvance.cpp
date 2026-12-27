@@ -336,7 +336,7 @@ struct detail::AdvanceImpl {
                           WallTable const& walls, WallLaw law);
     void predict_momentum(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt);
     void provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls, Real dt,
-                          bool record_momentum);
+                          MultiFab const& flux_start, bool record_momentum);
     void reconstruct(GeometryPlan const& geometry_plan, WallTable const& walls);
     bool sweep_active(GeometryPlan const& geometry_plan) const noexcept
     {
@@ -372,6 +372,7 @@ struct detail::AdvanceImpl {
     FaceFlux budget_flux;
     MultiFab start;
     MultiFab predicted;
+    MultiFab mirrored_start; // Trial scratch for persistent increments with rotor reaction.
     std::unique_ptr<GeometryPlan> plan;
     std::optional<Trial> pending;
     Motions accepted_motions;
@@ -483,8 +484,7 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("Invalid IBM body count");
     }
     if (options.rotor_reaction && (bodies.size() != 1 || bodies.front().thin ||
-        options.wallfunction || options.mirror_remap || options.stationary_increment ||
-        options.persistent_increment || options.legacy_regular)) {
+        options.wallfunction || options.mirror_remap || options.stationary_increment || options.legacy_regular)) {
         throw std::invalid_argument("IBM rotor reaction requires one closed rotor and the standard Cartesian advance");
     }
     std::set<std::string> ids;
@@ -541,6 +541,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     }
     start.define(cells,mapping,3,image_radius);
     predicted.define(cells,mapping,3,image_radius);
+    if (options.persistent_increment && options.rotor_reaction) {
+        mirrored_start.define(cells,mapping,3,1);
+    }
 }
 
 Vec detail::AdvanceImpl::reference_point(IntVect const& cell, Placement const& body) const
@@ -1241,13 +1244,13 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
 }
 
 void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, WallTable const& walls,
-                                           Real dt, bool record_momentum)
+                                           Real dt, MultiFab const& flux_start, bool record_momentum)
 {
     const auto lo = geometry.Domain().smallEnd();
     const auto hi = geometry.Domain().bigEnd();
     const Real inlet = options.inlet_velocity;
     if (metric) {
-        provisional_mapped(*metric,geometry_plan.tags,plan ? &accepted.flux : nullptr,start,
+        provisional_mapped(*metric,geometry_plan.tags,plan ? &accepted.flux : nullptr,flux_start,
                            candidate.velocity,candidate.flux,options,dt);
         for (auto& q : candidate.flux) q.OverrideSync(geometry.periodicity());
         return;
@@ -1274,7 +1277,7 @@ void detail::AdvanceImpl::provisional_flux(GeometryPlan const& geometry_plan, Wa
             auto const cuts = cut_view(geometry_plan.cuts.get(),mfi);
             auto const old_cuts = plan ? cut_view(plan->cuts.get(),mfi) : cuts;
             const auto u = candidate.velocity.const_array(mfi);
-            const auto before = start.const_array(mfi);
+            const auto before = flux_start.const_array(mfi);
             const auto old_flux = accepted.flux[d].const_array(mfi);
             const auto flux = candidate.flux[d].array(mfi);
             const auto predicted_u = predicted.const_array(mfi);
@@ -1695,6 +1698,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     }
     WallTable const walls(fields,geometry_plan.owner.get());
     const Real inlet = options.inlet_velocity;
+    const bool record_rotor = options.rotor_reaction && !initialize;
     if (options.legacy_regular) {
         step_regular(geometry_plan,walls,initialize,dt,report);
     } else {
@@ -1732,19 +1736,28 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             }
         }
         fill_velocity_halos(geometry,candidate.velocity,inlet);
+        MultiFab const* flux_start = &start;
         if (!initialize && (options.stationary_increment || options.persistent_increment)) {
-            // The predictor has been consumed. Reuse its storage for the unforced
-            // start field, so both endpoints use identical, frozen mirror donors.
             // Transfer the explicit mirror increment separately from trace relaxation.
             // This avoids reapplying a finite interpolation defect on surviving
             // faces. A changing mask can still introduce a finite wall flux jump.
-            MultiFab::Copy(predicted,start,0,0,3,0);
-            predicted.FillBoundary(geometry.periodicity(),false);
-            for (amrex::MFIter mfi(start); mfi.isValid(); ++mfi) {
-                apply_interpolation(start,predicted,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
+            auto& mirrored = record_rotor ? mirrored_start : start;
+            auto const& donors = record_rotor ? start : predicted;
+            if (record_rotor) {
+                // Preserve both raw endpoints for the angular impulse. Start
+                // already has the internal and periodic halos used by image donors.
+                MultiFab::Copy(mirrored,start,0,0,3,0);
+            } else {
+                // The predictor has been consumed. Reuse it for frozen start donors.
+                MultiFab::Copy(predicted,start,0,0,3,0);
+                predicted.FillBoundary(geometry.periodicity(),false);
+            }
+            for (amrex::MFIter mfi(mirrored); mfi.isValid(); ++mfi) {
+                apply_interpolation(mirrored,donors,mfi,geometry_plan.tiles[mfi.LocalIndex()].forced,
                                     walls.view(mfi),law);
             }
-            fill_velocity_halos(geometry,start,inlet);
+            fill_velocity_halos(geometry,mirrored,inlet);
+            flux_start = &mirrored;
         }
         if (invalid) {
             int any_invalid = invalid->dataValue();
@@ -1755,7 +1768,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         }
         auto& budget = report.momentum_budget;
         budget.recorded = options.momentum_budget && !initialize;
-        provisional_flux(geometry_plan,walls,dt,budget.recorded);
+        provisional_flux(geometry_plan,walls,dt,*flux_start,budget.recorded);
         if (budget.recorded) {
             record_preprojection_momentum(geometry_plan.tags,start,predicted,budget_flux,
                                           candidate.flux,area,spacing,budget);
@@ -1783,7 +1796,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
     }
 
-    if (options.rotor_reaction && !initialize) {
+    if (record_rotor) {
         auto const& old = accepted_motions.front();
         report.rotor_reaction = record_rotor_reaction(
             geometry, {plan->tags, accepted.flux, wall_field(geometry,old.wall_velocity,old.rotor)},

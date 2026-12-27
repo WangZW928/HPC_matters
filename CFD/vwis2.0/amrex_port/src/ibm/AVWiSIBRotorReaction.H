@@ -13,6 +13,8 @@ struct RotorReactionState {
 };
 
 // Collective after projection and halo fills, before accepting the candidate.
+// Start and predicted are the unmirrored explicit predictor endpoints.
+// Both need one internal and periodic halo cell. Start also needs physical halos.
 RotorReaction record_rotor_reaction(
     amrex::Geometry const& geometry, RotorReactionState const& old_state,
     RotorReactionState const& new_state, amrex::MultiFab const& start,

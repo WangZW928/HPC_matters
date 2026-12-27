@@ -33,6 +33,9 @@ struct Config {
     double inertia = 0;
     double damping = 0;
     int rotor_hold_steps = 1;
+    int shaft_iterations = 1;
+    double shaft_tolerance = 1.e-9;
+    double shaft_relaxation = 0.5;
     bool shaft_reaction = false;
     std::optional<CouplingOptions> coupling;
     StructureState initial{};

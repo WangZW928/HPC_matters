@@ -150,6 +150,11 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
                     << ',' << omega*m_radius/m_inlet << ',' << drag/m_force_scale
                     << ',' << torque*omega/(m_force_scale*m_inlet);
             });
+            if (m_config.shaft_iterations > 1) {
+                columns(",shaft_iterations,shaft_residual",[&](CsvRow const& data) {
+                    out << ',' << data.shaft.iterations << ',' << data.shaft.residual;
+                });
+            }
         }
     }
     auto const& coupling = m_config.coupling;
@@ -247,14 +252,17 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
                 ",rotor_reaction_angular_after,rotor_reaction_capacity,rotor_reaction_geometry"
                 ",rotor_reaction_advection,rotor_reaction_diffusion,rotor_reaction_pressure"
                 ",rotor_reaction_constraint,rotor_reaction_outer,rotor_reaction_interior"
-                ",rotor_reaction_seam,rotor_reaction_boundary",[&](CsvRow const& data) {
+                ",rotor_reaction_seam,rotor_reaction_boundary"
+                ",rotor_reaction_constraint_wall,rotor_reaction_constraint_opened"
+                ",rotor_reaction_constraint_persistent",[&](CsvRow const& data) {
             RotorReaction const initial{};
             auto const& r = data.step == 0 ? initial : data.report.flow.rotor_reaction;
             out << ',' << r.recorded << ',' << r.torque << ',' << r.angular_before
                 << ',' << r.angular_after << ',' << r.capacity << ',' << r.geometry
                 << ',' << r.advection << ',' << r.diffusion << ',' << r.pressure
                 << ',' << r.constraint << ',' << r.outer << ',' << r.interior
-                << ',' << r.seam << ',' << r.boundary;
+                << ',' << r.seam << ',' << r.boundary << ',' << r.constraint_wall
+                << ',' << r.constraint_opened << ',' << r.constraint_persistent;
         });
     }
     out << '\n';

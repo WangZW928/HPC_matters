@@ -11,11 +11,13 @@ struct ShaftStep {
     Rotor rotor;
     double torque_used = 0;
     double generator_power = 0;
+    int iterations = 0;
+    double residual = 0; // Absolute torque defect for a converged coupled step.
 };
 
-// Unit density. Use the previous fluid torque explicitly and the midpoint
-// speed for linear damping and angular travel. A missing torque holds speed,
-// including the first physical step after projecting the initial inflow.
+// Unit density. Treat the supplied torque as constant over the step and use
+// the midpoint speed for linear damping and angular travel. A missing torque
+// holds speed, including the first physical step after projecting the initial inflow.
 inline ShaftStep advance_shaft(Rotor const& old, double dt, double inertia,
                                double damping, std::optional<double> torque)
 {

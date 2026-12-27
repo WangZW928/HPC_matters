@@ -12,6 +12,7 @@ import numpy as np
 from cylinder_audit import INTEGER_COLUMNS, run
 from regular_translation_restart import LIMITS, field
 from rotor_feedback import CASES, DAMPING, HOLD, INERTIA, PREFIX, audit, close, require
+from rotor_implicit import CONTROLS, check_shaft
 
 TORQUE = PREFIX + "torque"
 FIELDS = ("Velocity", "Pressure", "Fx", "Fy", "Fz")
@@ -27,8 +28,10 @@ def read_field(path, name, max_width):
     return field(path, name, grid=grid, max_width=max_width)
 
 
-def check_checkpoint(path, row):
+def check_checkpoint(path, row, persistent):
     header = (path / "Header").read_text().splitlines()
+    require(header[5].split()[4:6] == ["0", str(int(persistent))],
+            f"{path}: checkpoint increment mode differs from requested mode")
     motion = list(map(float, header[-2].split()))
     require(motion[9:11] == [1, 0], f"{path}: accepted x-axis rotor missing")
     close(motion[11], row["rotor_angle"], f"{path}: accepted angle", 0.)
@@ -43,6 +46,7 @@ def check_checkpoint(path, row):
 
 def compare_rows(reference, actual):
     differences = {}
+    require(len(reference) == len(actual), "accepted step count changed across backends")
     for expected, row in zip(reference, actual):
         require(row.keys() == expected.keys(), "CSV schema changed across backends")
         for key, value in expected.items():
@@ -66,6 +70,9 @@ def verify(args, work, summary):
     cpu = [str(args.cpu.resolve())]
     mpi = ["mpiexec", "-n", str(args.ranks), str(args.mpi.resolve())]
     cuda = [str(args.cuda.resolve())]
+    controls = ["ibm.persistent_increment=1"] if args.persistent else []
+    if args.implicit:
+        controls.extend(CONTROLS)
 
     def solve(name, command, first, last, width, restart=None):
         options = [] if restart is None else [f"ibm.restart={restart}.chk"]
@@ -73,11 +80,11 @@ def verify(args, work, summary):
                        f"ibm.max_grid_size={width}", f"ibm.checkpoint={name}.chk",
                        f"ibm.rotor_omega={INITIAL_SPEED}", f"ibm.rotor_inertia={INERTIA}",
                        f"ibm.generator_damping={DAMPING}", f"ibm.rotor_hold_steps={HOLD}",
-                       "ibm.shaft_torque=reaction", *options], work, name)
+                       "ibm.shaft_torque=reaction", *controls, *options], work, name)
         with (work / f"{name}.csv").open(newline="", encoding="ascii") as stream:
             rows = [{key: float(value) for key, value in row.items()} for row in csv.DictReader(stream)]
         require([row["step"] for row in rows] == list(range(first, last + 1)), f"{name}: output steps")
-        check_checkpoint(work / f"{name}.chk", rows[-1])
+        check_checkpoint(work / f"{name}.chk", rows[-1], args.persistent)
         return rows
 
     reference = solve("continuous", cpu, 0, LAST_STEP, 16)
@@ -85,12 +92,15 @@ def verify(args, work, summary):
     middle = solve("mpi", mpi, HOLD + 1, MPI_LAST, 8, "cpu")
     suffix = solve("cuda", cuda, MPI_LAST + 1, LAST_STEP, 12, "mpi")
     chain = prefix + middle + suffix
-    summary["reference"] = audit(reference, TORQUE)
-    summary["restart"] = audit(chain, TORQUE)
+    for name, history in (("reference", reference), ("restart", chain)):
+        summary[name] = (check_shaft(history, TORQUE) if args.implicit else
+                         audit(history, TORQUE, require_decomposition=True))
     summary["restart_interface"] = []
     for before, after in ((prefix[-1], middle[0]), (middle[-1], suffix[0])):
         require(abs(before[TORQUE]) > 1.e-8, f"step {before['step']:g}: zero feedback across restart")
-        close(after["torque_used"], before[TORQUE], "restored torque", 0.)
+        # Implicit steps use the restored torque only as their initial guess.
+        if not args.implicit:
+            close(after["torque_used"], before[TORQUE], "restored torque", 0.)
         summary["restart_interface"].append(dict(step=int(after["step"]), torque=after["torque_used"]))
     require(chain[HOLD]["rotor_omega"] == INITIAL_SPEED and
             abs(chain[HOLD + 1]["rotor_omega"] - INITIAL_SPEED) > 1.e-8,
@@ -116,10 +126,12 @@ def main():
     for name in ("cpu", "mpi", "cuda", "work"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--ranks", type=int, default=4, choices=(4,))
+    parser.add_argument("--persistent", action="store_true", help="restart with persistent_increment enabled")
+    parser.add_argument("--implicit", action="store_true", help="iterate shaft torque on the current step")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True)
-    summary = dict(status="FAIL", ranks=args.ranks)
+    summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent, implicit=args.implicit)
     try:
         verify(args, work, summary)
         summary["status"] = "PASS"

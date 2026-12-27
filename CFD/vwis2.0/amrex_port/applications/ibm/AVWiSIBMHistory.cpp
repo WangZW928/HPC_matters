@@ -29,6 +29,10 @@ std::string signature(Config const& c)
     // Older prescribed rotors always used x. Preserve their signature.
     if (c.rotor.enabled && c.rotor.axis != 0) os << " prescribed-axis-v1 " << c.rotor.axis;
     if (c.shaft_reaction) os << " reaction-shaft-v1";
+    if (c.shaft_iterations > 1) {
+        os << " coupled-shaft-v1 " << c.shaft_iterations << ' ' << c.shaft_tolerance
+           << ' ' << c.shaft_relaxation;
+    }
     if (c.load_scheme == LoadScheme::LegacyFaces) os << " legacy-faces-v1";
     if (c.coupling) {
         auto const& m = *c.coupling;

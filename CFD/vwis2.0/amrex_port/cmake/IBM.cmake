@@ -242,6 +242,11 @@ if (BUILD_TESTING)
                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_budget.py"
                     --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(avwis_ibm_rotor_budget PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+            add_test(NAME avwis_ibm_rotor_increment
+                COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_budget.py"
+                    --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
+                    --persistent --feedback --omega 0.5)
+            set_tests_properties(avwis_ibm_rotor_increment PROPERTIES TIMEOUT 600 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
             add_test(NAME avwis_ibm_open_fsi
                 COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/fsi_switch_restart.py"
                     --cpu $<TARGET_FILE:avwis_ibm_flow> --open-sweep --cpu-only
@@ -275,6 +280,18 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_feedback.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(avwis_ibm_rotor_feedback PROPERTIES TIMEOUT 600)
+    set(shaft_reference_args)
+    if (NOT AMReX_CUDA AND NOT AMReX_MPI)
+        add_executable(avwis_ibm_shaft_reference tests/ibm/ShaftReference.cpp)
+        add_dependencies(avwis_ibm_checks avwis_ibm_shaft_reference)
+        target_link_libraries(avwis_ibm_shaft_reference PRIVATE avwis_ibm)
+        set(shaft_reference_args --reference $<TARGET_FILE:avwis_ibm_shaft_reference>)
+    endif()
+    add_test(NAME avwis_ibm_rotor_implicit
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/rotor_implicit.py"
+            --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}"
+            ${shaft_reference_args})
+    set_tests_properties(avwis_ibm_rotor_implicit PROPERTIES TIMEOUT 600)
     add_test(NAME avwis_ibm_prescribed_axis
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/prescribed_axis_audit.py"
             --exe $<TARGET_FILE:avwis_ibm_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

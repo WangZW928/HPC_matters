@@ -5,6 +5,7 @@ import csv
 import json
 import math
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import tempfile
 CASES = Path(__file__).resolve().parents[2] / "cases" / "ibm"
 PREFIX = "rotor_reaction_"
 INTERFACE = ("geometry", "advection", "diffusion", "pressure", "constraint")
+CONSTRAINT_PARTS = ("constraint_wall", "constraint_opened", "constraint_persistent")
 EXTERNAL = ("capacity", "outer", "interior", "seam", "boundary")
 FIELDS = ("recorded", "torque", "angular_before", "angular_after", *INTERFACE, *EXTERNAL)
 DT = 0.01
@@ -35,7 +37,7 @@ def reaction(row, name):
     return row[PREFIX + name]
 
 
-def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD):
+def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD, require_decomposition=False):
     stats = dict(angular_budget_residual=0., interface_residual=0., shaft_work_residual=0.,
                  reaction_work=0., applied_work=0., switch_steps=0, quiet_steps=0)
     for step, row in enumerate(rows, first_step):
@@ -53,8 +55,17 @@ def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD):
             close(omega, rows[0]["rotor_omega"], "held speed")
         if PREFIX + "recorded" in row:
             require(reaction(row, "recorded") == (step > 0), "reaction accepted flag")
+            present = [key for key in CONSTRAINT_PARTS if PREFIX + key in row]
+            if present or require_decomposition:
+                require(tuple(present) == CONSTRAINT_PARTS, "incomplete constraint decomposition")
+                parts = [reaction(row, key) for key in CONSTRAINT_PARTS]
+                residual = abs(reaction(row, "constraint") - math.fsum(parts))
+                close(residual, 0., "normal constraint decomposition")
+                stats["constraint_residual"] = max(stats.get("constraint_residual", 0.), residual)
+                if not row["newly_revealed"]:
+                    close(reaction(row, "constraint_opened"), 0., "no newly opened faces", 0.)
             if step == 0:
-                require(all(reaction(row, key) == 0 for key in FIELDS), "reaction startup values")
+                require(all(reaction(row, key) == 0 for key in (*FIELDS, *present)), "reaction startup values")
             else:
                 body_impulse = dt * reaction(row, "torque")
                 interface = -sum(reaction(row, key) for key in INTERFACE)
@@ -65,6 +76,8 @@ def audit(rows, source, first_step=0, *, dt=DT, hold=HOLD):
                 stats["interface_residual"] = max(stats["interface_residual"], abs(body_impulse - interface))
                 stats["angular_budget_residual"] = max(stats["angular_budget_residual"],
                                                        abs(delta - (external - body_impulse)))
+        else:
+            require(not require_decomposition, "missing rotor reaction")
         if step == first_step:
             continue
         previous = rows[step - first_step - 1]
@@ -103,6 +116,38 @@ def same_trajectory(reference, candidate, *, common=False, tol=2.e-8):
                 close(actual[key], value, f"step {expected['step']:g} {key}", tol)
 
 
+def same_checkpoint(reference, candidate):
+    """Compare the stored flow fields and accepted shaft history across observation settings."""
+    expected, actual = [(path / "Header").read_text().splitlines() for path in (reference, candidate)]
+    require(expected[:-2] == actual[:-2], "observation changed the checkpoint configuration")
+    old_motion, new_motion = expected[-2].split(), actual[-2].split()
+    require(len(old_motion) == len(new_motion) == 13, "malformed checkpoint motion")
+    for a, b in zip(map(float, old_motion), map(float, new_motion)):
+        close(a, b, "checkpoint motion")
+    histories = [shlex.split(line) for line in (expected[-1], actual[-1])]
+    require(all(len(history) == 1 for history in histories), "malformed observed checkpoint history")
+    old, new = [history[0].split() for history in histories]
+    require(len(old) == len(new) and old[:2] == new[:2] and new[0] == "history-v1",
+            "observation changed the checkpoint history format")
+    for a, b in zip(map(float, old[2:]), map(float, new[2:])):
+        close(a, b, "checkpoint history value")
+
+    # The manifest covers the stored fields. Decode the arrays only if the
+    # field records differ, for example due to a GPU reduction order.
+    expected_fields, actual_fields = [
+        [line for line in (path / "Manifest").read_text().splitlines() if not line.startswith('"Header" ')]
+        for path in (reference, candidate)]
+    if expected_fields == actual_fields:
+        return
+    import numpy as np
+    from regular_translation_restart import LIMITS, field
+
+    for name in ("Velocity", "Pressure", "Fx", "Fy", "Fz"):
+        lhs, rhs = [field(path, name, grid=(36, 32, 32)) for path in (reference, candidate)]
+        error = float(np.max(np.abs(lhs-rhs)))
+        close(error, 0., f"observation checkpoint field {name}", LIMITS[name])
+
+
 def run(args, root, summary):
     subprocess.run([sys.executable, str(CASES / "make_rotor.py"), str(root / "rotor.ucd")],
                    check=True)
@@ -119,7 +164,10 @@ def run(args, root, summary):
     def solve(name, *options, steps=STEPS, error=None):
         result = root / f"{name}.csv"
         command = [*mpi, str(args.exe.resolve()), str(CASES / "rotor.in"),
-                   f"ibm.output={result.name}", f"ibm.steps={steps}", *options]
+                   f"ibm.output={result.name}", f"ibm.steps={steps}"]
+        if args.persistent:
+            command.append("ibm.persistent_increment=1")
+        command.extend(options)
         log_path = root / f"{name}.log"
         with log_path.open("x") as log:
             process = subprocess.run(command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=240)
@@ -136,13 +184,14 @@ def run(args, root, summary):
     observed = solve("observed", *shaft, "ibm.rotor_reaction=1", "ibm.checkpoint=observed-final")
     require(len(surface) == STEPS + 1, "missing output rows")
     require(all(not key.startswith(PREFIX) for key in surface[0]), "unexpected default CSV columns")
-    require(set(observed[0]) - set(surface[0]) == {PREFIX + key for key in FIELDS},
+    require(set(observed[0]) - set(surface[0]) == {PREFIX + key for key in (*FIELDS, *CONSTRAINT_PARTS)},
             "observation CSV column difference")
     same_trajectory(surface, observed, common=True, tol=2.e-10)
-    summary["observed"] = audit(observed, "torque_x")
+    same_checkpoint(root / "surface-final", root / "observed-final")
+    summary["observed"] = audit(observed, "torque_x", require_decomposition=True)
 
     driven = solve("feedback", *feedback)
-    summary["feedback"] = audit(driven, PREFIX + "torque")
+    summary["feedback"] = audit(driven, PREFIX + "torque", require_decomposition=True)
     require(len(driven) == len(surface), "incomplete feedback trajectory")
     require(abs(summary["feedback"]["reaction_work"]) > 1.e-12 and
             abs(summary["feedback"]["applied_work"]) > 1.e-12, "degenerate work trajectory")
@@ -153,14 +202,15 @@ def run(args, root, summary):
     same_trajectory(observed[:HOLD + 1], driven[:HOLD + 1], tol=2.e-10)
 
     quiet = solve("stationary", "ibm.rotor_omega=0", "ibm.rotor_reaction=1", steps=2)
-    summary["stationary"] = audit(quiet, None)
+    summary["stationary"] = audit(quiet, None, require_decomposition=True)
     require(summary["stationary"]["quiet_steps"] == 2, "stationary rotor changed tags")
 
     reverse = solve("reverse", *feedback, "ibm.surface=reverse.ucd",
                     "ibm.rotor_angle=-0.07", "ibm.rotor_omega=-0.5")
-    summary["reverse"] = audit(reverse, PREFIX + "torque")
+    summary["reverse"] = audit(reverse, PREFIX + "torque", require_decomposition=True)
     for forward, reflected in zip(driven, reverse):
-        for key in ("rotor_angle", "rotor_omega", "torque_x", "torque_used", PREFIX + "torque"):
+        for key in ("rotor_angle", "rotor_omega", "torque_x", "torque_used", PREFIX + "torque",
+                    *(PREFIX + part for part in CONSTRAINT_PARTS)):
             close(forward[key], -reflected[key], f"reflection {key}", 2.e-8)
     close(summary["feedback"]["reaction_work"], summary["reverse"]["reaction_work"],
           "reflection reaction work", 2.e-8)
@@ -171,7 +221,7 @@ def run(args, root, summary):
         same_trajectory(driven[:split + 1], prefix)
         suffix = solve(f"resume-{split}", *feedback, f"ibm.restart={checkpoint}", "ibm.max_grid_size=12")
         same_trajectory(driven[split + 1:], suffix)
-        summary[f"restart_{split}"] = audit(prefix + suffix, PREFIX + "torque")
+        summary[f"restart_{split}"] = audit(prefix + suffix, PREFIX + "torque", require_decomposition=True)
 
     # The manifest covers the final shaft sample. Truncating or changing
     # the header must fail before a new history or output file is created.
@@ -190,11 +240,14 @@ def run(args, root, summary):
     solve("reject-disable-feedback", *shaft, "ibm.restart=feedback-at-3",
           error="incompatible format, geometry, surface or configuration")
     added = solve("resume-add-observation", *shaft, "ibm.rotor_reaction=1",
-                  "ibm.restart=surface-final", steps=STEPS + 1)
-    removed = solve("resume-remove-observation", *shaft, "ibm.restart=observed-final", steps=STEPS + 1)
+                  "ibm.restart=surface-final", "ibm.checkpoint=added-final", steps=STEPS + 1)
+    removed = solve("resume-remove-observation", *shaft, "ibm.restart=observed-final",
+                    "ibm.checkpoint=removed-final", steps=STEPS + 1)
     require(len(added) == len(removed) == 1 and reaction(added[0], "recorded") == 1,
             "observation did not resume as configured")
     same_trajectory(removed, added, common=True)
+    same_checkpoint(root / "removed-final", root / "added-final")
+    audit(observed + added, "torque_x", require_decomposition=True)
 
     solve("reject-conflict", *feedback, "ibm.rotor_reaction=0", error="conflicts with ibm.rotor_reaction=0")
     solve("reject-inertia", "ibm.shaft_torque=reaction", error="positive ibm.rotor_inertia")
@@ -202,9 +255,12 @@ def run(args, root, summary):
     solve("reject-multiple", "ibm.rotor_reaction=1", "ibm.bodies=left right", error="requires one body")
     for name, option in (("thin", "thin=1"), ("axis", "rotdir=2"), ("stretch", "y_stretch=0.15"),
                          ("wall", "wallfunction=1"), ("remap", "mirror_remap=1"),
-                         ("increment", "persistent_increment=1"), ("faces", "load_scheme=legacy_faces")):
+                         ("faces", "load_scheme=legacy_faces")):
         solve(f"reject-{name}", "ibm.rotor_reaction=1", "ibm." + option,
               error="ibm.rotor_reaction requires")
+    solve("reject-stationary-increment", "ibm.rotor_reaction=1", "ibm.stationary_increment=1",
+          error=("increment modes are mutually exclusive" if args.persistent else
+                 "IBM rotor requires zero translation and moving-wall mode"))
     solve("reject-fsi", "ibm.rotor_reaction=1", "ibm.fsi=1",
           error="FSI requires a moving wall without prescribed motion")
 
@@ -213,13 +269,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--ranks", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--persistent", action="store_true", help="audit persistent_increment feedback")
     paths = parser.add_mutually_exclusive_group(required=True)
     paths.add_argument("--work", type=Path)
     paths.add_argument("--work-root", type=Path)
     args = parser.parse_args()
 
     def verify(root):
-        summary = dict(status="FAIL", ranks=args.ranks)
+        summary = dict(status="FAIL", ranks=args.ranks, persistent=args.persistent)
         try:
             run(args, root, summary)
             summary["status"] = "PASS"

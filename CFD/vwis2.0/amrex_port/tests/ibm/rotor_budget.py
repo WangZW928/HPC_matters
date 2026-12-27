@@ -12,11 +12,12 @@ import tempfile
 import numpy as np
 
 import regular_translation_restart as checkpoint
+from rotor_feedback import CONSTRAINT_PARTS, PREFIX
+from rotor_recovery import recovered_velocity
 
 CASES = Path(__file__).resolve().parents[2] / "cases" / "ibm"
 TERMS = ("geometry", "advection", "diffusion", "pressure", "constraint")
 EXTERNAL = ("capacity", "outer", "interior", "seam", "boundary")
-PREFIX = "rotor_reaction_"
 TOL = 3.e-11
 
 
@@ -122,7 +123,20 @@ def nearest_blade(point, angle):
     return closest
 
 
-def integrate_budget(old, new, row0, row, position, h, dt):
+def mirror_traces(tags, position, row, h, *fields):
+    """Evaluate frozen image stencils on the unforced start and predictor fields."""
+    eligible = tags == 0
+    traces = [u.copy() for u in fields]
+    for k, j, i in np.argwhere(tags == 1):
+        center = position[k, j, i]
+        hit = nearest_blade(center, row["rotor_angle"])
+        wall = rigid_velocity(hit, row["rotor_omega"])
+        for target, source in zip(traces, fields):
+            target[k, j, i] = recovered_velocity(i, j, k, center-hit, h, wall, eligible, source)
+    return traces
+
+
+def integrate_budget(old, new, row0, row, position, h, dt, *, persistent=False):
     old_tags, old_faces, _, old_velocity = old
     tags, new_faces, pressure, new_velocity = new
     volume = h**3
@@ -148,8 +162,6 @@ def integrate_budget(old, new, row0, row, position, h, dt):
 
     start = np.where(fluid[..., None], old_cart, wall)
     if np.any(revealed):
-        from rotor_recovery import recovered_velocity
-
         eligible = (tags == 0) & old_fluid
         for k, j, i in np.argwhere(revealed):
             center = position[k, j, i]
@@ -158,7 +170,7 @@ def integrate_budget(old, new, row0, row, position, h, dt):
                 i, j, k, center - image_origin, h,
                 rigid_velocity(image_origin, row["rotor_omega"]), eligible, old_velocity)
 
-    result = dict.fromkeys((*TERMS, *EXTERNAL), 0.)
+    result = dict.fromkeys((*TERMS, *EXTERNAL, *CONSTRAINT_PARTS), 0.)
     result["angular_before"] = volume * moment(old_cart, old_fluid)
     result["angular_after"] = volume * moment(cart, fluid)
     result["capacity"] = volume * (moment(wall, revealed) - moment(old_wall, covered))
@@ -166,6 +178,8 @@ def integrate_budget(old, new, row0, row, position, h, dt):
                                   - moment(old_cart - old_wall, covered))
     result.update(revealed=int(np.count_nonzero(revealed)), covered=int(np.count_nonzero(covered)))
     predictor_delta = np.zeros_like(start)
+    result.update(opened_faces=0, closed_faces=0, relaxed_faces=0, max_face_normal_error=0.,
+                  max_relaxation_normal=0.)
     normal_data = []
     impulse_scale = dt * h**2
 
@@ -209,25 +223,58 @@ def integrate_budget(old, new, row0, row, position, h, dt):
                 result["interior"] += float(np.sum(contribution[pair]))
                 if d == 2:
                     result["seam"] -= tags.shape[0] * float(np.sum(contribution[-1][pair[-1]]))
-            if d == 0:
-                continue
-            pressure_impulse = np.zeros_like(start)
-            pressure_impulse[..., d] = -side * impulse_scale * pressure
-            result["pressure"] += moment(pressure_impulse, interface)
-            result["outer"] += moment(pressure_impulse, outer)
+            if d:
+                pressure_impulse = np.zeros_like(start)
+                pressure_impulse[..., d] = -side * impulse_scale * pressure
+                result["pressure"] += moment(pressure_impulse, interface)
+                result["outer"] += moment(pressure_impulse, outer)
+                result["closed_faces"] += int(np.count_nonzero(interface & ~opened))
             gradient = side * (neighbor(pressure, axis, side) - pressure) / h
-            provisional_delta = q1 - q0 + np.where(pair, dt * gradient, 0.)
-            normal_data.append((d, axis, side, pair, interface, outer, provisional_delta))
+            provisional = q1 + np.where(pair, dt * gradient, 0.)
+            if d or persistent:
+                normal_data.append((d, axis, side, pair, interface, outer, opened, trace[..., d].copy(),
+                                    q0, provisional))
 
-    for d, axis, side, pair, interface, outer, provisional_delta in normal_data:
+    if persistent:
+        before, after = mirror_traces(tags, position, row, h, start, start + predictor_delta)
+        relaxation = -math.expm1(-dt / h)
+    for d, axis, side, pair, interface, outer, opened, trace, q0, provisional in normal_data:
+        newly_opened = pair & opened
+        surviving = pair & ~opened
+        if d and side == 1:
+            result["opened_faces"] += int(np.count_nonzero(newly_opened))
+        if persistent:
+            # Surviving pairs carry the old normal and the two frozen image
+            # increments. Only current forcing neighbors relax toward the start trace.
+            start_normal = .5 * (before[..., d] + neighbor(before[..., d], axis, side))
+            end_normal = .5 * (after[..., d] + neighbor(after[..., d], axis, side))
+            relaxing = surviving & ((tags == 1) | (neighbor(tags, axis, side) == 1))
+            relaxation_normal = relaxation * (start_normal - q0)
+            carried = q0 + (end_normal - start_normal) + np.where(relaxing, relaxation_normal, 0.)
+            modeled = np.where(interface, trace, np.where(newly_opened, end_normal, carried))
+            active = pair | interface
+            error = float(np.max(np.abs(modeled[active] - provisional[active]), initial=0.))
+            if not error <= TOL:
+                index = np.unravel_index(np.argmax(np.where(active, np.abs(modeled-provisional), 0.)), tags.shape)
+                close(error, 0., f"{'xyz'[d]} side {side} at {index} provisional normal error")
+            result["max_face_normal_error"] = max(result["max_face_normal_error"], error)
+            provisional = np.where(active, modeled, provisional)
+            if d and side == 1:
+                result["relaxed_faces"] += int(np.count_nonzero(relaxing))
+                magnitude = float(np.max(np.abs(relaxation_normal[relaxing]), initial=0.))
+                result["max_relaxation_normal"] = max(result["max_relaxation_normal"], magnitude)
+        if d == 0:
+            continue
         increment = predictor_delta[..., d]
         average = .5 * (increment + neighbor(increment, axis, side))
-        difference = provisional_delta - np.where(pair, average, increment)
+        difference = (provisional - q0) - np.where(pair, average, increment)
         arm = position[..., 1] if d == 2 else -position[..., 2]
         impulse = .5 * volume * arm * difference
-        result["constraint"] += float(np.sum(impulse[pair | interface]))
+        for key, mask in zip(CONSTRAINT_PARTS, (interface, newly_opened, surviving)):
+            result[key] += float(np.sum(impulse[mask]))
         result["boundary"] += float(np.sum(impulse[outer]))
 
+    result["constraint"] = math.fsum(result[key] for key in CONSTRAINT_PARTS)
     result["torque"] = -sum(result[key] for key in TERMS) / dt
     result["delta"] = result["angular_after"] - result["angular_before"]
     result["residual"] = result["delta"] - (sum(result[key] for key in EXTERNAL) - dt * result["torque"])
@@ -242,30 +289,26 @@ def compare(expected, row, dt):
     close(expected["delta"], sum(expected[key] for key in EXTERNAL) - dt * torque,
           f"step {step} measured torque balance")
     close(row[PREFIX + "recorded"], 1., f"step {step} recording flag")
-    for key in ("angular_before", "angular_after", "torque", *TERMS, *EXTERNAL):
+    for key in ("angular_before", "angular_after", "torque", *TERMS, *EXTERNAL, *CONSTRAINT_PARTS):
         close(row[PREFIX + key], expected[key], f"step {step} {key}")
     for key in ("covered", "revealed"):
         require(row["newly_" + key] == expected[key], f"step {step} wrong {key} count")
 
 
 def check_tampering(expected, row, dt):
-    for key in ("torque", *TERMS, *EXTERNAL):
+    # Compensating errors can obey both reported sum identities.
+    pairs = [(key, None) for key in ("torque", *TERMS, *EXTERNAL, *CONSTRAINT_PARTS)]
+    pairs += [("advection", "diffusion"), *zip(CONSTRAINT_PARTS, CONSTRAINT_PARTS[1:])]
+    for key, compensate in pairs:
         altered = row.copy()
         altered[PREFIX + key] += 1.e-5
+        if compensate:
+            altered[PREFIX + compensate] -= 1.e-5
         try:
             compare(expected, altered, dt)
         except AssertionError:
             continue
-        raise AssertionError(f"oracle accepted corrupted {key}")
-    # An internally consistent but biased decomposition must fail too.
-    altered = row.copy()
-    altered[PREFIX + "advection"] += 1.e-5
-    altered[PREFIX + "diffusion"] -= 1.e-5
-    try:
-        compare(expected, altered, dt)
-    except AssertionError:
-        return
-    raise AssertionError("oracle accepted compensating transport corruptions")
+        raise AssertionError(f"oracle accepted corrupted {key} ({compensate=})")
 
 
 def audit(args, root):
@@ -281,13 +324,16 @@ def audit(args, root):
     command += [f"ibm.n_cell={nx} {ny} {nz}", f"ibm.dt={args.dt:.17g}",
                 f"ibm.rotor_angle={args.angle:.17g}", f"ibm.rotor_omega={args.omega:.17g}",
                 "ibm.rotor_reaction=1", "ibm.plot_interval=1"]
+    if args.persistent:
+        command.append("ibm.persistent_increment=1")
     if args.feedback:
         command += ["ibm.shaft_torque=reaction", "ibm.rotor_inertia=0.2",
                     "ibm.generator_damping=0.02"]
 
     rows, budgets = [], []
     summary = dict(status="FAIL", ranks=args.ranks, feedback=args.feedback, steps=args.steps,
-                   dt=args.dt, omega=args.omega, angle=args.angle, grid=[nx, ny, nz])
+                   persistent=args.persistent, dt=args.dt, omega=args.omega,
+                   angle=args.angle, grid=[nx, ny, nz])
     try:
         for step in range(args.steps + 1):
             label = f"step-{step:04d}"
@@ -324,7 +370,8 @@ def audit(args, root):
                 else:
                     close(row["rotor_omega"], args.omega, "prescribed speed")
                     close(row.get("torque_used", 0.), 0., "startup shaft torque")
-                budget = integrate_budget(old, state, previous, row, position, h, args.dt)
+                budget = integrate_budget(old, state, previous, row, position, h, args.dt,
+                                          persistent=args.persistent)
                 budgets.append(dict(step=step, **budget, reported={k[len(PREFIX):]: v
                                     for k, v in row.items() if k.startswith(PREFIX)}))
                 compare(budget, row, args.dt)
@@ -332,20 +379,31 @@ def audit(args, root):
             else:
                 close(row["rotor_angle"], args.angle, "initial angle")
                 close(row["rotor_omega"], args.omega, "initial speed")
-                for key in ("recorded", "torque", "angular_before", "angular_after", *TERMS, *EXTERNAL):
+                for key in ("recorded", "torque", "angular_before", "angular_after",
+                            *TERMS, *EXTERNAL, *CONSTRAINT_PARTS):
                     close(row[PREFIX + key], 0., f"startup {key}")
             rows.append(row)
             old = state
 
-        summary.update(revealed=sum(entry["revealed"] for entry in budgets),
-                       covered=sum(entry["covered"] for entry in budgets),
-                       unchanged=sum(not (entry["revealed"] or entry["covered"]) for entry in budgets),
-                       max_impulse_residual=max(abs(entry["residual"]) for entry in budgets))
+        summary.update({key: sum(entry[key] for entry in budgets)
+                        for key in ("revealed", "covered", "opened_faces", "closed_faces", "relaxed_faces")})
+        summary.update(unchanged=sum(not (entry["revealed"] or entry["covered"]) for entry in budgets),
+                       max_impulse_residual=max(abs(entry["residual"]) for entry in budgets),
+                       max_face_normal_error=max(entry["max_face_normal_error"] for entry in budgets),
+                       max_relaxation_normal=max(entry["max_relaxation_normal"] for entry in budgets))
         if not args.feedback and args.steps == 10 and args.grid_factor == 1 and (
             args.dt, args.angle, args.omega
         ) == (.01, .07, .125):
-            require(all(summary[key] > 0 for key in ("covered", "revealed", "unchanged")),
+            require(all(summary[key] > 0 for key in ("covered", "revealed", "unchanged",
+                                                    "opened_faces", "closed_faces")),
                     "default regression must exercise mask changes and an unchanged mask")
+        if args.persistent:
+            require(summary["relaxed_faces"] > 0, "persistent regression did not exercise trace relaxation")
+            if args.grid_factor == 1 and args.dt == .01 and args.angle == .07:
+                require(summary["max_relaxation_normal"] > TOL, "trace relaxation was numerically inactive")
+        if not args.feedback and args.omega == 0:
+            require(summary["unchanged"] == args.steps and not summary["opened_faces"],
+                    "stationary rotor opened faces")
         summary["status"] = "PASS"
     except Exception as error:
         summary["error"] = str(error)
@@ -364,6 +422,7 @@ def main():
     target.add_argument("--work", type=Path, help="new directory retaining checkpoints and reports")
     target.add_argument("--work-root", type=Path, help="parent of a temporary work directory")
     parser.add_argument("--feedback", action="store_true")
+    parser.add_argument("--persistent", action="store_true", help="audit persistent_increment face normals")
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--dt", type=float, default=.01)
     parser.add_argument("--omega", type=float, default=.125)

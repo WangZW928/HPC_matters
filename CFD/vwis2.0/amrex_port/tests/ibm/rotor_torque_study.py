@@ -8,8 +8,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-from rotor_feedback import (CASES, DAMPING, INERTIA, INTERFACE, PREFIX, audit, close,
-                            reaction, require, same_trajectory)
+from rotor_feedback import (CASES, CONSTRAINT_PARTS, DAMPING, INERTIA, INTERFACE, PREFIX,
+                            audit, close, reaction, require, same_trajectory)
+from rotor_implicit import CONTROLS, check_shaft
 
 
 MODES = {"fixed": None, "surface": "torque_x", "reaction": PREFIX + "torque"}
@@ -17,19 +18,27 @@ WIDTHS = (36, 54, 72)
 COUNTS = (144, 288)
 
 
-def simulate(exe, ranks, work, mode, width, count, *, increments=False):
+def simulate(exe, ranks, work, mode, width, count, *, increments=False, persistent=False,
+             coupled=False):
     size = 8 * width // 9
     name = f"{mode}-{width}-{count}"
     command = ["mpiexec", "-n", str(ranks)] if ranks > 1 else []
-    dt = (2 * math.tau if mode == "turn" else .36) / count
+    end = .12 if coupled else .36
+    dt = (2 * math.tau if mode == "turn" else end) / count
     command += [str(exe.resolve()), str(CASES / "rotor.in"), f"ibm.output={name}.csv",
-                f"ibm.steps={count}", f"ibm.dt={dt}", f"ibm.n_cell={width} {size} {size}",
-                "ibm.persistent_increment=1" if increments else "ibm.rotor_reaction=1"]
+                f"ibm.steps={count}", f"ibm.dt={dt}", f"ibm.n_cell={width} {size} {size}"]
+    if increments or persistent:
+        command.append("ibm.persistent_increment=1")
+    if not increments:
+        command.append("ibm.rotor_reaction=1")
     if mode != "turn":
         command += ["ibm.rotor_omega=0"]
     if mode in ("surface", "reaction"):
+        hold = 5 * count // 6 if coupled else 5 * count // 18
         command += [f"ibm.rotor_inertia={INERTIA}", f"ibm.generator_damping={DAMPING}",
-                    f"ibm.rotor_hold_steps={5*count//18}", f"ibm.shaft_torque={mode}"]
+                    f"ibm.rotor_hold_steps={hold}", f"ibm.shaft_torque={mode}"]
+        if coupled:
+            command.extend(CONTROLS)
     with (work / f"{name}.log").open("x") as log:
         subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True)
 
@@ -51,9 +60,16 @@ def read(path, width, count, *, speed=0., increments=False):
     return rows
 
 
-def statistics(rows, mode, count):
+def constraint_components(rows, scale, constraint):
+    parts = {key: scale * math.fsum(reaction(row, key) for row in rows) for key in CONSTRAINT_PARTS}
+    close(math.fsum(parts.values()), constraint, "integrated normal constraint")
+    return parts
+
+
+def statistics(rows, mode, count, *, persistent=False):
     dt, hold = .36 / count, 5 * count // 18
-    result = audit(rows, MODES[mode], dt=dt, hold=count if mode == "fixed" else hold)
+    result = audit(rows, MODES[mode], dt=dt, hold=count if mode == "fixed" else hold,
+                   require_decomposition=persistent)
     close(rows[hold]["time"], .10, "release time")
     close(rows[-1]["time"], .36, "end time")
     require(mode != "fixed" or result["switch_steps"] == 0, "locked rotor changed geometry")
@@ -91,17 +107,19 @@ def statistics(rows, mode, count):
                   work_difference=result["reaction_work"]-result["applied_work"],
                   seam=math.fsum(reaction(row, "seam") for row in actual),
                   max_surface_defect=max(abs(row["torque_x"]-reaction(row, "torque"))*dt for row in actual))
+    if "constraint_residual" in result:
+        result["constraint_components"] = constraint_components(loads, -1., body["constraint"])
     return result
 
 
-def revolution(work, width, count, exe, ranks):
+def revolution(work, width, count, exe, ranks, *, persistent=False):
     """Check the same angle span, retaining the transient first sector."""
     name = f"turn-{width}-{count}"
     dt = 2 * math.tau / count
     if exe:
-        simulate(exe, ranks, work, "turn", width, count)
+        simulate(exe, ranks, work, "turn", width, count, persistent=persistent)
     rows = read(work / f"{name}.csv", width, count, speed=.5)
-    result = audit(rows, None, dt=dt, hold=count)
+    result = audit(rows, None, dt=dt, hold=count, require_decomposition=persistent)
     close(rows[-1]["rotor_angle"] - rows[0]["rotor_angle"], math.tau, "one revolution")
     covered = int(sum(r["newly_covered"] for r in rows))
     require(covered == sum(r["newly_revealed"] for r in rows) > 0, "unbalanced full-turn mask changes")
@@ -116,16 +134,23 @@ def revolution(work, width, count, exe, ranks):
         parts = {key: -.5 * math.fsum(reaction(row, key) for row in segment) for key in INTERFACE}
         body = dt * .5 * math.fsum(reaction(row, "torque") for row in segment)
         close(sum(parts.values()), body, "work by angular impulse components")
-        sectors.append(dict(surface=dt * math.fsum(r["aero_power"] for r in segment),
-                            reaction=body, components=parts))
+        sector = dict(surface=dt * math.fsum(r["aero_power"] for r in segment),
+                      reaction=body, components=parts)
+        if "constraint_residual" in result:
+            sector["constraint_components"] = constraint_components(segment, -.5, parts["constraint"])
+        sectors.append(sector)
     result.update(covered=covered, sectors=sectors, width=width, steps=count,
                   max_divergence=max(r["divergence"] for r in rows),
                   surface_work=sum(s["surface"] for s in sectors))
     close(result["reaction_work"], sum(s["reaction"] for s in sectors), "full revolution work")
+    result["components"] = {key: math.fsum(s["components"][key] for s in sectors) for key in INTERFACE}
+    if "constraint_residual" in result:
+        result["constraint_components"] = {
+            key: math.fsum(s["constraint_components"][key] for s in sectors) for key in CONSTRAINT_PARTS}
     return result
 
 
-def analyze(work, modes, increments):
+def analyze(work, modes, increments, *, persistent=False):
     results, comparisons = [], []
     for count in COUNTS:
         grids = {}
@@ -135,7 +160,8 @@ def analyze(work, modes, increments):
             first = 5 * count // 18 + 1
             for mode in modes[1:]:
                 same_trajectory(histories["fixed"][:first], histories[mode][:first], tol=2.e-9)
-            grids[width] = {mode: statistics(rows, mode, count) for mode, rows in histories.items()}
+            grids[width] = {mode: statistics(rows, mode, count, persistent=persistent)
+                            for mode, rows in histories.items()}
             results.append(dict(width=width, steps=count, dt=.36/count, modes=grids[width]))
         for mode in modes:
             medium, fine = (grids[w][mode] for w in (54, 72))
@@ -144,27 +170,65 @@ def analyze(work, modes, increments):
             if not increments:
                 change["reaction"] = fine["reaction"]-medium["reaction"]
                 change["components"] = {k: fine["components"][k]-medium["components"][k] for k in INTERFACE}
+                if "constraint_components" in fine and "constraint_components" in medium:
+                    change["constraint_components"] = {
+                        key: fine["constraint_components"][key] - medium["constraint_components"][key]
+                        for key in CONSTRAINT_PARTS}
             if mode != "fixed" and fine["omega"]:
                 change["relative_omega"] = abs(change["omega"]/fine["omega"])
             comparisons.append(dict(steps=count, mode=mode, fine_minus_medium=change))
     return dict(cases=results, comparisons=comparisons)
 
 
+def release_comparison(work, baseline, exe, ranks):
+    """Hold until t=.10, compare the same .02 interval with both exchange rules."""
+    results = []
+    for full in COUNTS:
+        steps, hold, dt = full // 3, 5 * full // 18, .36 / full
+        for width in WIDTHS:
+            for mode in ("surface", "reaction"):
+                if exe:
+                    simulate(exe, ranks, work, mode, width, steps, persistent=True, coupled=True)
+                old = read(baseline / f"{mode}-{width}-{full}.csv", width, full)[:steps+1]
+                new = read(work / f"{mode}-{width}-{steps}.csv", width, steps)
+                same_trajectory(old[:hold+1], new[:hold+1], common=True, tol=2.e-9)
+                close(new[hold]["time"], .10, "release time")
+                close(new[-1]["time"], .12, "short run end time")
+                source = MODES[mode]
+                weak = audit(old, source, hold=hold, dt=dt, require_decomposition=True)
+                strong = check_shaft(new, source, hold=hold, dt=dt)
+                for stats, rows in ((weak, old), (strong, new)):
+                    stats["omega"] = rows[-1]["rotor_omega"]
+                    # Isolate transfer lag from the difference between the two torque models.
+                    stats["fluid_work_difference"] = math.fsum(
+                        (r[source]-r["torque_used"]) * (r["rotor_angle"]-prev["rotor_angle"])
+                        for prev, r in zip(rows[hold:], rows[hold+1:]))
+                results.append(dict(width=width, mode=mode, steps=steps, dt=dt, weak=weak, strong=strong))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="CSV directory (new if running the solver)")
-    parser.add_argument("--exe", type=Path, help="generate the 18 runs before analysis")
+    parser.add_argument("--exe", type=Path, help="generate the requested histories before analysis")
     parser.add_argument("--ranks", type=int, default=1, choices=(1, 4))
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--increments", action="store_true", help="check 12 fixed and surface runs with persistent_increment")
-    group.add_argument("--turns", action="store_true", help="compare four prescribed revolutions instead")
+    group.add_argument("--persistent", action="store_true", help="enable persistent_increment with reaction diagnostics")
+    group.add_argument("--release-against", type=Path, metavar="WEAK",
+                       help="compare 12 implicit starts to an existing --persistent directory")
+    parser.add_argument("--turns", action="store_true", help="compare four prescribed revolutions instead")
     args = parser.parse_args()
+    if args.turns and (args.increments or args.release_against):
+        parser.error("--turns accepts only the default or --persistent scheme")
     if args.exe:
         args.work.mkdir(parents=True)
         subprocess.run([sys.executable, "-B", str(CASES / "make_rotor.py"), "rotor.ucd"],
                        cwd=args.work, check=True)
-    if args.turns:
-        report = [revolution(args.work, w, n, args.exe, args.ranks)
+    if args.release_against:
+        report = release_comparison(args.work, args.release_against, args.exe, args.ranks)
+    elif args.turns:
+        report = [revolution(args.work, w, n, args.exe, args.ranks, persistent=args.persistent)
                   for w in (36, 54) for n in (480, 960)]
     else:
         modes = ("fixed", "surface") if args.increments else tuple(MODES)
@@ -172,8 +236,9 @@ def main():
             for count in COUNTS:
                 for width in WIDTHS:
                     for mode in modes:
-                        simulate(args.exe, args.ranks, args.work, mode, width, count, increments=args.increments)
-        report = analyze(args.work, modes, args.increments)
+                        simulate(args.exe, args.ranks, args.work, mode, width, count,
+                                 increments=args.increments, persistent=args.persistent)
+        report = analyze(args.work, modes, args.increments, persistent=args.persistent)
     print(json.dumps(report, allow_nan=False, indent=2))
 
 

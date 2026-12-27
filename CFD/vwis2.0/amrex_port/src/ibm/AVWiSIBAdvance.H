@@ -130,6 +130,9 @@ struct RotorReaction {
     double interior = 0;
     double seam = 0;
     double boundary = 0;
+    double constraint_wall = 0;       // Normal component at a current immersed wall face.
+    double constraint_opened = 0;     // Current fluid pair with an old solid on either side.
+    double constraint_persistent = 0; // Current fluid pair with fluid on both sides before the step.
 };
 
 struct AdvanceReport {
