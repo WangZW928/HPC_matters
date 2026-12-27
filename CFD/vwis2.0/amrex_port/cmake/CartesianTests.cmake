@@ -27,18 +27,23 @@ if (NOT AMReX_MPI AND NOT AMReX_CUDA)
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/nonlinear_taylor_green.in
         --work ${CMAKE_CURRENT_BINARY_DIR}/nonlinear_taylor_green)
     set_tests_properties(avwis_nonlinear_taylor_green_audit PROPERTIES TIMEOUT 600)
+endif()
+if (avwis_numpy_import_result STREQUAL "0" AND NOT AMReX_MPI AND NOT AMReX_CUDA)
     avwis_add_python_test(avwis_m2_startup_pressure_audit m2_startup_pressure_audit.py
         --exe $<TARGET_FILE:avwis_contracts>
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
         --work ${CMAKE_CURRENT_BINARY_DIR}/m2_startup_pressure)
     set_tests_properties(avwis_m2_startup_pressure_audit PROPERTIES TIMEOUT 600)
 endif()
-avwis_add_python_test(avwis_m2_pressure_increment pressure_increment_audit.py
-    --exe $<TARGET_FILE:avwis_contracts> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
-    --work ${CMAKE_CURRENT_BINARY_DIR}/m2_pressure_increment)
-set_tests_properties(avwis_m2_pressure_increment PROPERTIES TIMEOUT 360)
-avwis_add_python_test(avwis_mapped_pressure_wave_comparator_contract test_mapped_pressure_wave_audit.py)
-if (NOT AMReX_MPI AND NOT AMReX_CUDA)
+if (avwis_numpy_import_result STREQUAL "0")
+    avwis_add_python_test(avwis_m2_pressure_increment pressure_increment_audit.py
+        --exe $<TARGET_FILE:avwis_contracts> --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in
+        --work ${CMAKE_CURRENT_BINARY_DIR}/m2_pressure_increment)
+    set_tests_properties(avwis_m2_pressure_increment PROPERTIES TIMEOUT 360)
+    avwis_add_python_test(avwis_m2_pressure_increment_audit_contract test_pressure_increment_audit.py)
+    avwis_add_python_test(avwis_mapped_pressure_wave_comparator_contract test_mapped_pressure_wave_audit.py)
+endif()
+if (avwis_numpy_import_result STREQUAL "0" AND NOT AMReX_MPI AND NOT AMReX_CUDA)
     avwis_add_python_test(avwis_p5_coupled_pressure_time coupled_pressure_time_audit.py
         --exe $<TARGET_FILE:avwis_contracts>
         --input ${CMAKE_CURRENT_SOURCE_DIR}/inputs/m2_pressure_increment.in

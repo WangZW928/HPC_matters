@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Guard audit acceptance against corrupt evidence and pressure-only nonconvergence."""
 import copy
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
 import math
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 from c3_hydrostatic import check_mode
-from c3_temporal_audit import LOCK_SHA, compare, temporal_evidence, validate
+from c3_temporal_audit import LOCK_SHA, compare, main, temporal_evidence, validate
 
 
 def snapshot(level=0):
@@ -61,6 +67,41 @@ class AuditContract(unittest.TestCase):
         self.assertEqual(evidence['Ucat']['gate'], 'PASS')
         self.assertEqual(evidence['P']['gate'], 'BLOCKED')
         self.assertAlmostEqual(evidence['P']['ratio'], 0.5)
+
+    def test_report_and_strict_pressure_gate(self):
+        def mock_run(command, *_args, **_kwargs):
+            fields = dict(arg.split('=', 1) for arg in command[2:])
+            dt = float(fields['avwis.dt'])
+            steps = int(fields['avwis.run_steps'])
+            value = snapshot(round(math.log2(.001/dt)))
+            value.update(steps=steps, step=steps, time=steps*dt,
+                         projections=[value['projections'][0]]*steps)
+            if converged:
+                value['fields']['P'] = [(-1)**i*(1+dt) for i in range(8)]
+            Path(fields['avwis.metadata_file']).write_text(json.dumps(value))
+            return 0, '', False
+
+        for converged in (False, True):
+            for strict in (False, True):
+                with self.subTest(converged=converged, strict=strict), ExitStack() as context:
+                    work = context.enter_context(tempfile.TemporaryDirectory())
+                    context.enter_context(patch('c3_temporal_audit.run_logged', side_effect=mock_run))
+                    stdout = context.enter_context(redirect_stdout(io.StringIO()))
+                    args = ['--exe', 'unused', '--input', 'unused', '--work', work,
+                            '--steps', '16', '--dt', '.001']
+                    if strict:
+                        args.append('--require-pressure-convergence')
+                    if strict and not converged:
+                        with self.assertRaisesRegex(RuntimeError, 'pressure temporal gate BLOCKED'):
+                            main(args)
+                    else:
+                        main(args)
+                    summary = json.loads((Path(work)/'audit.json').read_text())
+                    expected = 'PASS' if converged else 'BLOCKED'
+                    self.assertEqual(summary['velocity_time_gate'], 'PASS')
+                    self.assertEqual(summary['pressure_time_gate'], expected)
+                    self.assertEqual(summary['joint_time_gate'], expected)
+                    self.assertIn(f'Joint time gate {expected}', stdout.getvalue())
 
     def test_correction_time_layers_do_not_replace_cumulative_pressure(self):
         runs = [snapshot(level) for level in range(3)]

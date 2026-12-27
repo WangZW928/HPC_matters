@@ -117,6 +117,13 @@ include(cmake/Flow.cmake)
 include(CTest)
 if (BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    # Shared by the flow and IBM suites. Registration must use the
+    # interpreter selected by this build, independent of include order.
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"
+                    RESULT_VARIABLE avwis_numpy_import_result OUTPUT_QUIET ERROR_QUIET)
+    if (NOT avwis_numpy_import_result STREQUAL "0")
+        message(STATUS "NumPy unavailable in ${Python3_EXECUTABLE}: skipping NumPy-dependent checks")
+    endif()
     include(cmake/CartesianTests.cmake)
     include(cmake/CurvilinearTests.cmake)
     include(cmake/FlowAudits.cmake)

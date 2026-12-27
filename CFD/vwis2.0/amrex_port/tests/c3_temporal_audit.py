@@ -133,7 +133,7 @@ def compare(reference, candidate, observe=False):
     return differences
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--exe', required=True)
     p.add_argument('--input', required=True)
@@ -152,10 +152,11 @@ def main():
     p.add_argument('--tile')
     p.add_argument('--reference', help='Existing independently validated audit summary for full-field comparison')
     p.add_argument('--require-active-ranks', action='store_true')
-    p.add_argument('--require-pressure-convergence', action='store_true')
+    p.add_argument('--require-pressure-convergence', action='store_true',
+                   help='Require the joint velocity and cumulative pressure time gate')
     p.add_argument('--observe-peer', action='store_true',
                    help='Keep failed peer field gates BLOCKED in evidence; require all advance invariants')
-    args = p.parse_args()
+    args = p.parse_args(argv)
     require(args.steps >= 16 and 8*args.steps <= 4096 and args.ranks > 0, 'audit step/rank range')
     require(math.isfinite(args.dt) and args.dt > 0, 'positive finite dt')
     require(math.isfinite(args.timeout) and args.timeout > 0, 'positive timeout budget')
@@ -192,8 +193,11 @@ def main():
         require(runs[name]['fields']['cell_volume'] == runs['dt']['fields']['cell_volume'], 'metric changed')
         require(runs[name]['fields']['initial_Ucat'] == runs['dt']['fields']['initial_Ucat'], 'initial state depends on dt')
     temporal = temporal_evidence([runs[k] for k in ('dt', 'dt2', 'dt4')])
-    require(all(temporal[k]['gate'] == 'PASS' for k in ('Ucat', 'Ucont_0', 'Ucont_1', 'Ucont_2')),
-            'velocity/face temporal gate blocked')
+    velocity_gate = ('PASS' if all(temporal[k]['gate'] == 'PASS'
+                                   for k in ('Ucat', 'Ucont_0', 'Ucont_1', 'Ucont_2')) else 'BLOCKED')
+    pressure_gate = temporal['P']['gate']
+    joint_gate = 'PASS' if velocity_gate == pressure_gate == 'PASS' else 'BLOCKED'
+    require(velocity_gate == 'PASS', 'velocity/face temporal gate blocked')
     peer = {}
     if args.reference:
         reference = json.loads(Path(args.reference).read_text())
@@ -203,13 +207,15 @@ def main():
             peer[name] = compare(old, v, observe=args.observe_peer)
     backend_gate = ('PASS' if all(f['gate'] == 'PASS' for run in peer.values() for f in run.values())
                     else 'BLOCKED') if peer else 'NOT_RUN'
-    value = {'backend_field_gate': backend_gate, 'invariant_status': 'PASS', 'velocity_time_gate': 'PASS',
-             'pressure_time_gate': temporal['P']['gate'], 'state_contract': 'experimental_dual_state',
+    value = {'backend_field_gate': backend_gate, 'invariant_status': 'PASS',
+             'velocity_time_gate': velocity_gate, 'pressure_time_gate': pressure_gate,
+             'joint_time_gate': joint_gate, 'state_contract': 'experimental_dual_state',
              'temporal': temporal, 'peer_fields': peer, 'runs': runs}
     summary.write_text(json.dumps(value, indent=2)+'\n')
-    print(f"C3 long advance invariants PASS; velocity time gate PASS; pressure time gate {value['pressure_time_gate']}; peer field gate {backend_gate}")
+    print(f"C3 long advance invariants PASS. Velocity time gate {velocity_gate}. "
+          f"Pressure time gate {pressure_gate}. Joint time gate {joint_gate}. Peer field gate {backend_gate}.")
     if args.require_pressure_convergence:
-        require(value['pressure_time_gate'] == 'PASS', 'pressure temporal gate BLOCKED; P is accumulated correction history')
+        require(joint_gate == 'PASS', 'pressure temporal gate BLOCKED. P is accumulated correction history')
 
 
 if __name__ == '__main__':

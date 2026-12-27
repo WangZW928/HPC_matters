@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Small fixed-time acceptance of actual incremental-pressure production advances.
+"""Audit the incremental-pressure recurrence and cross-contract comparisons.
 
-No continuous physical-pressure or backend gate is promoted by this audit.
+Report the unequal-startup first step separately from the default checks.
 """
 import argparse
 import json
@@ -12,6 +12,9 @@ import subprocess
 import numpy as np
 
 
+PRESSURE_RMS_LIMIT = 1.e-10
+
+
 def require(ok, why):
     if not ok:
         raise RuntimeError(why)
@@ -20,6 +23,7 @@ def require(ok, why):
 def run(args, name, dt, steps, instantaneous=False, startup_control=False, *,
         dump_faces=False, replay=None):
     path = args.work / (name+'.json')
+    path.unlink(missing_ok=True)
     command = ([args.mpi_exec, '-n', str(args.ranks)] if args.mpi_exec else []) + [
         str(args.exe), str(args.input), f'avwis.dt={dt:.17g}', f'avwis.run_steps={steps}',
         f'avwis.metadata_file={path}']
@@ -108,16 +112,41 @@ def same_faces(args, source):
     return compare_pressures(source, replay)
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def pressure_comparison_gates(raw, budget, matched):
+    require(len(raw) == len(budget) == len(matched) == 4, 'incomplete pressure comparison')
+    raw_first_ok = 0 <= raw[0] <= PRESSURE_RMS_LIMIT
+    raw_later_ok = all(0 <= rms <= PRESSURE_RMS_LIMIT for rms in raw[1:])
+    budget_ok = all(0 <= rms <= PRESSURE_RMS_LIMIT for rms in budget)
+    matched_ok = all(0 <= rms <= PRESSURE_RMS_LIMIT for rms in matched)
+    default_ok = raw_later_ok and budget_ok and matched_ok
+
+    def gate(passed):
+        return 'PASS' if passed else 'BLOCKED'
+
+    status = gate(raw_first_ok) if default_ok else 'FAIL'
+    return {'status': status,
+            'default_gate': gate(default_ok),
+            'unequal_startup_gate': gate(raw_first_ok and raw_later_ok),
+            'raw_first_step_gate': gate(raw_first_ok),
+            'raw_later_steps_gate': gate(raw_later_ok),
+            'budget_controlled_gate': gate(budget_ok),
+            'same_faces_gate': gate(matched_ok)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--mpi-exec')
     parser.add_argument('--ranks', type=int, default=4)
-    args = parser.parse_args()
+    parser.add_argument('--require-raw-startup-agreement', action='store_true',
+                        help='Also require the original first-step pressure RMS to meet the same limit')
+    args = parser.parse_args(argv)
     args.exe = args.exe.resolve(); args.input = args.input.resolve(); args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
+    summary = args.work/'audit.json'
+    summary.unlink(missing_ok=True)
     series = [run(args, f'dt{factor}', .0005/factor, 4*factor, dump_faces=(factor == 1))
               for factor in (1, 2, 4)]
     final_p, final_phi = [], []
@@ -158,24 +187,25 @@ def main():
             'independent startup budget')
     comparisons = compare_pressures(controlled, old)
     matched = same_faces(args, series[0])
-    limit = 1.e-10
     # Only the first RHS contains the unequal projection defects divided
-    # by dt. Keep the original limit on every later unmodified comparison.
-    passed = max(comparisons+matched+raw[1:]) <= limit
-    report = {'status': 'PASS' if passed else 'FAIL', 'final_time': .002,
+    # by dt. Preserve the original limit for all comparisons.
+    gates = pressure_comparison_gates(raw, comparisons, matched)
+    report = {**gates, 'final_time': .002,
               'discrete_pressure_time_gate': 'PASS', 'pressure_difference_rms': p_differences,
               'pressure_refinement_ratio': p_ratio, 'final_P_rms': [rms(x) for x in final_p],
               'final_Phi_rms': phi_norms, 'Phi_refinement_ratios': phi_ratios,
               'instantaneous_comparison_rms': raw, 'startup_prediction': defect,
-              'unequal_startup_gate': 'PASS' if max(raw) <= limit else 'BLOCKED',
-              'pressure_rms_limit': limit,
+              'pressure_rms_limit': PRESSURE_RMS_LIMIT,
               'budget_controlled_rms': comparisons, 'same_faces_rms': matched,
               'physical_pressure_convergence': 'NOT_TESTED',
               'historical_pressure_backend_gate': 'BLOCKED',
               'model': 'face multiplier; explicit Euler old-P predictor, alpha=1'}
-    (args.work/'audit.json').write_text(json.dumps(report, indent=2)+'\n')
+    summary.write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report, indent=2))
-    require(passed, 'independent budget or identical face multiplier mismatch')
+    require(gates['default_gate'] == 'PASS', 'independent budget or identical face multiplier mismatch')
+    if args.require_raw_startup_agreement:
+        require(gates['raw_first_step_gate'] == 'PASS',
+                'original first-step pressure RMS exceeds the unequal-startup limit')
 
 
 if __name__ == '__main__':

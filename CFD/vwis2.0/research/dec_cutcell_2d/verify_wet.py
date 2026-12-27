@@ -1,6 +1,7 @@
 """Transport both momentum components on every swept cell using the projected flux."""
 import argparse
 import csv
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -168,7 +169,33 @@ def verify(exe, full, centered, face_history=False):
                 yield from rows
 
 
-if __name__ == '__main__':
+def report_refinement(rows):
+    # The trip duration is fixed. At fixed grid size, more steps reduce dt.
+    # At fixed step count, a larger grid also refines the polygonal wall.
+    endpoints = [row for row in rows if row['case'] == 'vortex' and row['step'] == row['steps']]
+    status = {}
+    for axis, fixed, refined in (('time', 'n', 'steps'), ('space', 'steps', 'n')):
+        groups = {}
+        for row in endpoints:
+            groups.setdefault(row[fixed], []).append((row[refined], row['velocity_rms']))
+        trends = []
+        for level, series in sorted(groups.items()):
+            if len(series) < 2:
+                continue
+            series.sort()
+            decreasing = all(a[0] < b[0] and a[1] > b[1] for a, b in zip(series, series[1:]))
+            trends.append(decreasing)
+            values = ', '.join(f'{refined}={size} RMS={error:.9g}' for size, error in series)
+            trend = 'decreasing' if decreasing else 'not decreasing'
+            print(f'face-history {axis} refinement at fixed {fixed}={level}, {values}, {trend}',
+                  flush=True)
+        if not trends:
+            print(f'face-history {axis} refinement has no comparable levels', flush=True)
+        status[axis] = bool(trends) and all(trends)
+    return status
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('--full', action='store_true')
@@ -177,10 +204,27 @@ if __name__ == '__main__':
     parser.add_argument('--centered', action='store_true',
                         help='add an explicit correction between full cells')
     parser.add_argument('--output', type=Path)
-    args = parser.parse_args()
+    parser.add_argument('--strict-refinement', choices=('time', 'space', 'both'),
+                        help='require strictly decreasing final vortex RMS in each comparable series')
+    args = parser.parse_args(argv)
+    if args.strict_refinement and not (args.face_history and args.full):
+        parser.error('--strict-refinement requires --full and --face-history')
     rows = list(verify(args.exe.resolve(), args.full, args.centered, args.face_history))
     if args.output:
         with args.output.open('x', newline='') as out:
             writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator='\n')
             writer.writeheader()
             writer.writerows(rows)
+    if args.face_history:
+        status = report_refinement(rows)
+        if args.strict_refinement:
+            axes = ('time', 'space') if args.strict_refinement == 'both' else (args.strict_refinement,)
+            failed = [axis for axis in axes if not status[axis]]
+            if failed:
+                print('strict face-history refinement failed for ' + ', '.join(failed), file=sys.stderr)
+                return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
