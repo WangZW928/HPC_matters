@@ -143,6 +143,11 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
         columns(header[axis],[&](CsvRow const& data) {
             out << ',' << data.shaft.rotor.angle << ',' << data.shaft.rotor.omega << ',' << torque;
         });
+        if (m_config.vwis_kinematics) {
+            columns(",rotor_wall_omega",[&](CsvRow const& data) {
+                out << ',' << data.motion.rotor.omega;
+            });
+        }
         if (m_config.advance.rotor_shear_stages) {
             columns(",rotor_shear_predicted,rotor_shear_mirrored,rotor_shear_provisional,rotor_shear_projected",
                     [&](CsvRow const& data) {
@@ -167,6 +172,11 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
             if (m_config.shaft_iterations > 1) {
                 columns(",shaft_iterations,shaft_residual",[&](CsvRow const& data) {
                     out << ',' << data.shaft.iterations << ',' << data.shaft.residual;
+                });
+            }
+            if (m_config.shaft_trapezoidal) {
+                columns(",shaft_previous_torque,shaft_torque_target",[&](CsvRow const& data) {
+                    out << ',' << data.shaft.previous_torque << ',' << data.shaft.torque_target;
                 });
             }
             if (m_config.shaft_aitken) {

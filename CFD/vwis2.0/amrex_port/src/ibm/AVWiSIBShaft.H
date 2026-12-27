@@ -18,6 +18,8 @@ struct ShaftStep {
     int iterations = 0;
     double residual = 0; // Absolute torque defect for a converged coupled step.
     double weight = 0; // Last relaxation used to form the accepted trial torque.
+    double previous_torque = 0; // Previous accepted fluid torque endpoint.
+    double torque_target = 0; // Trapezoidal fluid torque of the accepted trial.
 };
 
 // Construct one history per physical step. Supply a finite signed torque defect

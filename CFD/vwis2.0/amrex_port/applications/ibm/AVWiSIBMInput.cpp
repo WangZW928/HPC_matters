@@ -332,6 +332,16 @@ static Config read_common(amrex::ParmParse const& global)
     advance.interface_reaction = read_switch(global,"interface_reaction");
     advance.rotor_reaction = read_switch(global,"rotor_reaction");
     advance.rotor_shear_stages = read_switch(global,"rotor_shear_stages");
+    std::string kinematics = "analytic";
+    read_scalar(global,"rotor_kinematics",kinematics,false);
+    if (kinematics != "analytic" && kinematics != "vwis") {
+        throw std::invalid_argument("ibm.rotor_kinematics requires analytic or vwis");
+    }
+    config.vwis_kinematics = kinematics == "vwis";
+    read_scalar(global,"rotor_step_offset",config.rotor_step_offset,false);
+    if (config.rotor_step_offset < 0 || (global.contains("rotor_step_offset") && !config.vwis_kinematics)) {
+        throw std::invalid_argument("ibm.rotor_kinematics=vwis requires a nonnegative ibm.rotor_step_offset");
+    }
     std::string shaft_torque = "surface";
     read_scalar(global,"shaft_torque",shaft_torque,false);
     if (shaft_torque != "surface" && shaft_torque != "reaction") {
@@ -351,7 +361,16 @@ static Config read_common(amrex::ParmParse const& global)
     if (!std::isfinite(config.shaft_applied_torque)) {
         throw std::invalid_argument("ibm.shaft_applied_torque must be finite");
     }
+    std::string shaft_quadrature = "endpoint";
+    read_scalar(global,"shaft_quadrature",shaft_quadrature,false);
+    if (shaft_quadrature != "endpoint" && shaft_quadrature != "trapezoidal") {
+        throw std::invalid_argument("ibm.shaft_quadrature requires endpoint or trapezoidal");
+    }
+    config.shaft_trapezoidal = shaft_quadrature == "trapezoidal";
     read_scalar(global,"shaft_iterations",config.shaft_iterations,false);
+    if (config.shaft_trapezoidal && config.shaft_iterations < 2) {
+        throw std::invalid_argument("ibm.shaft_quadrature=trapezoidal requires ibm.shaft_iterations >= 2");
+    }
     read_scalar(global,"shaft_tolerance",config.shaft_tolerance,false);
     read_scalar(global,"shaft_relaxation",config.shaft_relaxation,false);
     config.shaft_aitken = read_switch(global,"shaft_aitken");
@@ -421,6 +440,17 @@ static void check_body_modes(Config const& config, bool multiple, amrex::ParmPar
     bool const fsi = config.coupling && !rfsi;
     bool const independent_shaft = config.rotor.enabled && config.rotor.axis == 0 &&
         config.inertia > 0 && !config.coupling;
+    if (config.vwis_kinematics &&
+        (multiple || !config.rotor.enabled || config.coupling || config.inertia > 0)) {
+        throw std::invalid_argument("ibm.rotor_kinematics requires one prescribed-speed rotor without inertia");
+    }
+    if (config.vwis_kinematics) {
+        if (config.rotor.angle != 0) {
+            throw std::invalid_argument("ibm.rotor_kinematics=vwis requires ibm.rotor_angle=0, use ibm.rotor_step_offset");
+        }
+        // Check the full prescribed phase range before creating any output.
+        vwis_prescribed_rotor(config.rotor,config.dt,config.steps,config.rotor_step_offset);
+    }
     if (config.shaft_reaction && !independent_shaft) {
         throw std::invalid_argument("ibm.shaft_torque=reaction requires an independent x-axis rotor with positive ibm.rotor_inertia");
     }
@@ -441,6 +471,10 @@ static void check_body_modes(Config const& config, bool multiple, amrex::ParmPar
     if (global.contains("shaft_applied_torque") && (multiple || !independent_shaft)) {
         throw std::invalid_argument(
             "ibm.shaft_applied_torque requires one independent x-axis rotor with positive ibm.rotor_inertia");
+    }
+    if (global.contains("shaft_quadrature") && (multiple || !independent_shaft)) {
+        throw std::invalid_argument(
+            "ibm.shaft_quadrature requires one independent x-axis rotor with positive ibm.rotor_inertia");
     }
     if (global.contains("shaft_iterations") && (multiple || !independent_shaft)) {
         throw std::invalid_argument(
@@ -523,8 +557,14 @@ static void check_dimensions(Config const& config)
 static Config read_body(Config config, std::string const& name, amrex::ParmParse const& global)
 {
     amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
+    if (!name.empty() && (inputs.contains("rotor_kinematics") || inputs.contains("rotor_step_offset"))) {
+        throw std::invalid_argument("ibm.rotor_kinematics and ibm.rotor_step_offset require a single unnamed rotor");
+    }
     if (!name.empty() && inputs.contains("shaft_applied_torque")) {
         throw std::invalid_argument("Set shaft_applied_torque in the global ibm namespace");
+    }
+    if (!name.empty() && inputs.contains("shaft_quadrature")) {
+        throw std::invalid_argument("Set shaft_quadrature in the global ibm namespace");
     }
     config.id = name.empty() ? "body" : name;
     read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);

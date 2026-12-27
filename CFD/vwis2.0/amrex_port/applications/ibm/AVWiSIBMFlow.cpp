@@ -100,7 +100,8 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
                                  std::optional<double>& reaction_torque)
 {
     detail::CouplingTrialGuard transaction(flow);
-    double guess = config.shaft_reaction ? reaction_torque.value() : load.moment[0];
+    double const previous_torque = config.shaft_reaction ? reaction_torque.value() : load.moment[0];
+    double guess = previous_torque;
     ShaftAitken aitken(config.shaft_relaxation);
     double last_weight = 0;
     MultiCouplingReport result;
@@ -118,7 +119,13 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
             actual_load = BodyLoad::total(result.loads.front());
         }
         double const actual_torque = actual_reaction.value_or(actual_load.moment[0]);
-        double const defect = actual_torque-guess;
+        double const target = config.shaft_trapezoidal
+            ? 0.5*(previous_torque+actual_torque) : actual_torque;
+        double const defect = target-guess;
+        if (config.shaft_trapezoidal) {
+            next.previous_torque = previous_torque;
+            next.torque_target = target;
+        }
         next.iterations = iteration;
         next.residual = std::abs(defect);
         next.weight = last_weight;
@@ -149,7 +156,7 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
             throw std::runtime_error(message.str());
         }
         last_weight = config.shaft_aitken ? aitken.update(defect) : config.shaft_relaxation;
-        guess = last_weight == 1 ? actual_torque : guess+last_weight*defect;
+        guess = last_weight == 1 ? target : guess+last_weight*defect;
     }
 }
 
@@ -318,6 +325,15 @@ void run()
                 if (c.coupling) {
                     if (step == 0) prescribed[i] = {c.initial.displacement,c.initial.velocity,
                                                     structure_rotor(models[i],c.initial)};
+                    continue;
+                }
+                if (c.vwis_kinematics) {
+                    // Geometry advances at the requested speed. The centered
+                    // node difference supplies the wall velocity to the flow.
+                    auto const wall = vwis_prescribed_rotor(c.rotor,c.dt,step,c.rotor_step_offset);
+                    prescribed[i] = {{},{},wall};
+                    shafts[i].rotor = c.rotor;
+                    shafts[i].rotor.angle = wall.angle;
                     continue;
                 }
                 if (step > 0 && c.rotor.enabled) {

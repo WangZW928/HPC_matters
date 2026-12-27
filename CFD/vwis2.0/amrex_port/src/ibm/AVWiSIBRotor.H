@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace avwis::ibm {
@@ -40,6 +41,36 @@ struct Rotor {
         return r;
     }
 };
+
+// Pose and wall rate used by the flow solve at logical step + offset.
+inline Rotor vwis_prescribed_rotor(Rotor const& configured, double dt, int step, int offset)
+{
+    configured.validate();
+    if (!configured.enabled || configured.angle != 0 || !std::isfinite(dt) ||
+        dt <= 0 || step < 0 || offset < 0) {
+        throw std::invalid_argument("Invalid ibm.rotor_kinematics=vwis pose parameters");
+    }
+
+    double const increment = configured.omega * dt;
+    Rotor pose = configured;
+    double const index = static_cast<double>(step) + static_cast<double>(offset);
+    pose.angle = increment * index;
+    if (std::abs(increment) < std::numeric_limits<double>::min()) {
+        // Scale a factor below one first so a single increment can underflow
+        // without losing a representable phase at the requested index.
+        pose.angle = dt < 1 ? configured.omega * (dt * index)
+                            : (configured.omega * index) * dt;
+    }
+    if (!std::isfinite(pose.angle)) {
+        throw std::invalid_argument("Non-finite ibm.rotor_kinematics=vwis pose angle");
+    }
+
+    // The centered difference is omega*sinc(increment). This form retains
+    // the instantaneous rate when the timestep is too small to resolve a turn.
+    pose.omega = std::abs(increment) < 1e-8 ? configured.omega : std::sin(increment) / dt;
+    pose.validate();
+    return pose;
+}
 
 namespace detail {
 

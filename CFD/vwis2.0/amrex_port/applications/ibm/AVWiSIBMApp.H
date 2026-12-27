@@ -30,12 +30,15 @@ struct Config {
     double motion_period = 1;
     double y_stretch = 0;
     Rotor rotor{};
+    bool vwis_kinematics = false;
+    int rotor_step_offset = 0;
     double inertia = 0;
     double damping = 0;
     int rotor_hold_steps = 1;
     int shaft_iterations = 1;
     double shaft_tolerance = 1.e-9;
     double shaft_relaxation = 0.5;
+    bool shaft_trapezoidal = false;
     bool shaft_aitken = false;
     bool shaft_reaction = false;
     double shaft_applied_torque = 0;
