@@ -55,6 +55,8 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 | [旋转圆柱剪切矩](ibm/RotatingShear.cpp) | `avwis_ibm_rotating_shear` | 用给定的切向速度场和圆柱解析阻力矩检查三档网格、三档采样及两种剪切重构，另核对反转和共转 |
 | [圆柱从静止起转](ibm/RotatingSpinup.cpp) | `avwis_ibm_rotating_spinup` | 转速从零平滑增大。在相同的几何和网格上分别用计算速度和解析速度求取黏性矩，检查静止初场、散度与末阶段取矩 |
 | [独立转轴外矩](ibm/shaft_applied.py) | `avwis_ibm_shaft_applied` | 保持期、正负外矩、轴功、两种反馈、零值与重启兼容性。串行 CPU 另用独立二分法核对释放首步 |
+| [原版定速节点运动](ibm/rotor_vwis.py) | `avwis_ibm_rotor_vwis` | 三轴位姿、偏心、正反转、零转速、初始载荷、换分块续算和模式拒绝 |
+| [前后两步平均矩](ibm/shaft_quadrature.py) | `avwis_ibm_shaft_quadrature` | 表面与反力矩、恒定外矩、释放前后续算、拒绝步与默认兼容。串行 CPU 另核对二分根 |
 | [流体角冲量](ibm/rotor_budget.py) | `avwis_ibm_rotor_budget` | 有 NumPy 的串行 CPU 构建从相邻检查点和掩码重算各项。独立脚本也支持四进程 MPI 和单卡 CUDA |
 | [轴向离散反力](ibm/axial_reaction.py) | `avwis_ibm_axial_reaction` | 有 NumPy 的串行 CPU 构建只测 32 格的静止、正反向与冲量。全窗误差趋势需另跑三档 |
 | [轴向剪切解析力](../../_Docs/verification/轴向剪切载荷与功.md) | `avwis_ibm_exact_load_fast` | 有 NumPy 的串行 CPU 构建检查两档。完整三档从头运行 `exact_load.py`，省略 `--quick` |
@@ -70,6 +72,8 @@ CMake 用配置时的 `Python3_EXECUTABLE` 尝试导入 NumPy。缺少它时，`
 [采样距离和松弛的复算](../../_Docs/verification/转子采样距离与转轴松弛.md#复算)用 `rotor_torque_study.py --revolution 72 480` 读取单圈。生成轨迹时可另加 `--load-offset`。起转对照用 `--release-against` 加 `--aitken`。联合续算用 `rotor_restart.py --implicit --persistent --aitken --load-offset 1.25`。
 
 [起转圆柱与轴功复算](../../_Docs/verification/旋转剪切与外加轴矩.md#复算)用 [spinup_audit.py](ibm/spinup_audit.py) 核对圆柱历史，整圈用 `rotor_torque_study.py --revolution 72 480 --shear-stages`。生成轨迹时可加 `--quadratic`。[rotor_stage_audit.py](ibm/rotor_stage_audit.py) 读取相邻检查点和同一步的掩码，用 NumPy 独立复算四个阶段的黏性矩。
+
+[定速和受力转轴复算](../../_Docs/verification/VWiS风轮运动与转轴时序.md#复算)用 [rotor_vwis_study.py](ibm/rotor_vwis_study.py)检查成对的整圈和起转轨迹，用 [rotor_span.py](ibm/rotor_span.py)读取逐步检查点、掩码和 CSV。跨后端重启脚本可加 `--implicit --trapezoidal` 核对上一接受步的流体矩。原版方程对照见[旋转函数回放](legacy_replay/ROTATION_REPLAY.md)。
 
 [逐叶片分解](ibm/rotor_face_split.py)读取 `rotor_budget.py` 保存的逐步原场，核对持续连通面的两项速度修正。[表面积分](ibm/rotor_surface_split.py)从同一目录的压力、速度和三角形重建逐片力矩。用 `--range 1:10 --range 161:170` 可核对两个窗口。需要保留各窗口前一步的检查点与 CSV。 可重复传入 `--offset`，在同一批原场上分别积分。脚本只用检查点记录的实际采样距离核对 CSV。
 

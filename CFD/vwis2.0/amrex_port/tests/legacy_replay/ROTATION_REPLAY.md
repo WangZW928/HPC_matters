@@ -51,7 +51,13 @@ centroid, velocity at the nodes and startup velocity history.
   with `theta=angvel*dt`. The initial `uold` uses the previous pose and
   `sin(1e-6*theta)/theta` because its denominator remains `2*dt`.
   `sinc_error` and `old_sinc_error` check those two identities. They do
-  not set the moving-wall velocity in the AMReX driver.
+  not change the default AMReX wall velocity. The opt-in
+  `ibm.rotor_kinematics=vwis` uses the centered difference for the
+  current wall. It does not reproduce the native startup history.
+* `vwis_pose_error` and `vwis_wall_error` compare the production pose
+  and wall field directly to the three vertices from the original code.
+  These comparisons use the prescribed rate even in the cases that expose
+  a discrepancy between the native stored state and the moving mesh.
 * `opposite_moment_omega_gap` flips both fluid moments and leaves the
   external moment unchanged. This isolates a sign error from a change in
   time level. When replaying a recorded legacy grid-face moment, use
@@ -76,7 +82,31 @@ does not test actual IBM interpolation, and the three-body dispatch cases
 use empty meshes. Agreement of the isolated methods does not establish
 a coupled rotating-flow or turbine validation.
 
+## Replay accepted shaft loads
+
+Repeat `--shaft-history PATH` to feed a complete `surface-*.csv` or
+`reaction-*.csv` from the trapezoidal starts into the original x-axis
+equation. Each file has 144 or 288 steps to time 0.36 with the shaft held
+through time 0.10. The fixture uses inertia 0.2 and generator damping
+0.02, corresponding to native `mu_s=5` and `damp=0.05`. Input moments
+are the two measured fluid values on successive accepted rows and the
+signed applied moment on the current row.
+
+Each replay starts at the preceding accepted angle and rate. The test
+bounds the one-step difference using the unrelaxed residual and checks
+its sign. The recorded reaction is already a step average. This test
+checks only the angular equation for the supplied loads. The original
+fluid solver does not run. See the per-file errors in `rotation.json`.
+
 ## AMReX prescribed speed
+
+Set `ibm.rotor_angle=0` and choose `ibm.rotor_kinematics=indexed` or
+`vwis` to compute the same angle at each absolute step. Both add
+`ibm.rotor_step_offset` to the step index. The former uses the prescribed
+instantaneous rate at the wall. The latter supplies the centered
+difference rate. Both report `rotor_wall_omega` separately from the
+prescribed shaft rate. The default `analytic` adds angular increments to
+the previous angle and retains its existing output and restart format.
 
 The prescribed shaft and load-driven FSI modes share one rigid pose and
 wall field. Set `ibm.rotor_omega` for a prescribed angular speed. The

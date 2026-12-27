@@ -199,6 +199,8 @@ python3 -B "$case_dir/make_cylinder.py" cylinder.ucd
 
 [转子算例](rotor.in)用三片封闭的矩形叶片检查旋转边界和转轴响应。每片弦长 0.36，厚度 0.16，根部距轴 0.50，最外顶点距轴 1，默认安装角 30°。来流沿 +x。初始方位角 0.07 rad，按右手定则计正。叶片共用一根刚性转轴。这里没有轮毂、机舱、塔架和结构变形。
 
+这里采用浸入边界法直接表示有厚度的叶片。求解器按刚体运动施加壁速，从流场求压力矩和黏性矩。没有致动线、致动面或致动盘的力分布输入。与仓库原版的对应关系见[风力机模型](../../../_Docs/风力机开发计划.md#风力机用哪种模型)。
+
 沿用上节的构建目录。三条命令依次计算给定角速度、带初速的转矩反馈、从静止锁轴到 `t=0.10` 后起转。
 
 ~~~bash
@@ -219,6 +221,8 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 | --- | --- |
 | `moment_center`、`reference_area` | 对 x 轴转子，给出轴心和扫掠面积 $\pi R^2$。半径取顶点至轴线的最大距离。输入面积的相对误差须在 $10^{-6}$ 内 |
 | `rotor_omega`、`rotor_angle` | 指定角速度即启用旋转，零值也有效。角速度用 rad/时间单位，初始转角用 rad，默认转角为零。不可同时平移或使用 `stationary_increment` |
+| `rotor_kinematics` | 默认 `analytic`，每步累加角度，用瞬时角速度设置壁速。`indexed` 和 `vwis` 都按绝对步号算转角，前者用瞬时壁速，后者用原版节点中心差分壁速。两者都限单个定速转子，可绕任一坐标轴，要求 `rotor_angle=0`，不能给转动惯量 |
+| `rotor_step_offset` | 仅用于 `indexed` 或 `vwis`，非负整数，默认 0。只给计算转角的步号加偏移，时间和 CSV 步号照常从零开始 |
 | `rotor_inertia` | 省略时保持给定转速。指定正转动惯量时，流体转矩反馈给转轴。密度取 1，惯量和阻尼须与流体单位一致 |
 | `generator_damping` | 需同时指定转动惯量。非负线性阻尼，默认零。仅模拟转轴上的阻力矩 |
 | `shaft_applied_torque` | 作用于独立 x 轴的常量力矩，正值沿 +x，默认零。仅用于有正惯量的单个转子。保持初速结束后生效 |
@@ -227,12 +231,26 @@ python3 -B "$case_dir/make_rotor.py" rotor.ucd
 | `rotor_shear_stages` | 设为 1 时记录四个阶段绕当前轴的黏性矩，默认 0。要求单个闭合定轴转子、均匀直角网格、三角面载荷和标准投影 |
 | `shaft_torque` | 默认 `surface`。选 `reaction` 时须指定正惯量，程序自动记录反力矩，不能同时显式设置 `rotor_reaction=0` |
 | `shaft_iterations` | 有惯量的单体 x 轴转子每步最多试算几次。默认 1，直接使用上一步的流体转矩。取 2 或更大值时，在本步内迭代 |
+| `shaft_quadrature` | 默认 `endpoint`。在同一步内迭代时，`endpoint` 用当前试步流体矩，`trapezoidal` 用前一接受步和当前试步流体矩的平均值。后者要求 `shaft_iterations` 至少为 2 |
 | `shaft_tolerance`、`shaft_relaxation` | 只在迭代时指定。前者为绝对力矩容差，默认 $10^{-9}$，须为有限正数。后者为松弛系数，默认 0.5，取值 $(0,1]$ |
 | `shaft_aitken` | 默认 0。设为 1 时要求 `shaft_iterations` 至少为 2，`shaft_relaxation` 为初始权重，取值 $[0.1,1]$。与结构振子的 `ibm.aitken` 分别设置 |
 
 x 轴转子的叶尖每步弧长须满足 $R|\Delta\theta|\le\min(\Delta y,\Delta z)$。扫掠圆盘在 y、z 两侧均须留出至少一格，并给两层载荷采样留出流体空间。替换叶片时，可使用同一转轴上的多个互不相交的闭合 UCD 表面。当前不支持转子跨越周期接缝。
 
 x 轴转子 CSV 追加 `rotor_angle`、`rotor_omega`、`torque_x` 和 `aero_power`。其中 $Q$ 是流体对转轴的压力与黏性转矩之和，气动功率为 $Q\omega$。`torque_used` 和 `generator_power` 分别是该步实际使用的流体转矩和按中点转速计算的阻尼耗功。保持初速时两者均记零。`tsr`、`Ct`、`Cp` 分别为 $\omega R/U$、$F_x/(\tfrac12 AU^2)$、$Q\omega/(\tfrac12 AU^3)$。`velocity_*` 记录轴心平移速度，因此为零。
+
+### 按 VWiS 的定速节点运动计算
+
+在已生成 `rotor.ucd` 的目录中运行。算例文件带有初相位，须显式覆盖。下面从原版逻辑步 7 的位置开始，写到物理步 12。
+
+~~~bash
+"$exe" "$case_dir/rotor.in" ibm.output=vwis.csv \
+  ibm.rotor_kinematics=vwis ibm.rotor_angle=0 ibm.rotor_step_offset=7
+~~~
+
+第 $n$ 步的转角为 $\omega\Delta t(n+7)$。CSV 的 `rotor_omega` 是给定轴速，`rotor_wall_omega` 是由节点中心差分得到的等效壁面角速度 $\sin(\omega\Delta t)/\Delta t$。叶片求积和流体边界用后者。绕 x 轴时，`aero_power`、`tsr`、`Cp` 仍按给定轴速计算。续算需保留原模式、原偏移和给定轴速。不要把已算步数再加进偏移。[定速对照](../../../_Docs/verification/VWiS风轮运动与转轴时序.md#定速旋转)列出与原版的对应范围。
+
+若需单独检查壁速的影响，将 `vwis` 换为 `indexed`，其余物理参数保持一致，并另给输出文件名。两次计算在同一步使用相同转角。`indexed` 的 `rotor_wall_omega` 和 `rotor_omega` 相等。若叶根恰经过单元中心，直接与默认累加角度的算例比较，可能受舍入误差引起的分类变化影响。
 
 `ibm.shaft_applied_torque` 非零时，另写 `shaft_applied_torque` 与 `shaft_applied_power`。保持初速时均为零。释放后，外矩正负按轴向约定，功率正负由外矩和中点角速度的乘积决定。外矩不计入流体转矩、`aero_power` 或 `Cp`。续算时要保留外矩的值。设为零和省略该项使用相同的历史格式。原版结构转动路径 `ibm.rfsi=1` 仍用 `ibm.applied_moment`。
 
@@ -281,7 +299,7 @@ done
 
 - `torque_x`、`aero_power`、`Cp` 始终按表面应力计算。`rotor_reaction_torque` 是刚结束这一步的离散平均反力矩。第 0 步 `rotor_reaction_recorded=0`，新增各列为零。
 - `rotor_reaction_constraint` 为面约束对流体的角冲量。后缀 `_wall`、`_opened`、`_persistent` 对应当前固壁面、本步新开的流体面和两步均连通的流体面。三项相加应等于总量。
-- `torque_used` 乘本步转角增量得到轴输入功，再扣除 `generator_power` 乘步长，结果应等于转轴动能增量。默认使用上一步的力矩。
+- `torque_used` 与 `shaft_applied_torque` 之和乘本步转角增量，再扣除 `generator_power` 乘步长，结果应等于转轴动能增量。没有外矩列时按零计算。
 - 重启可增减纯观测列。启用反力矩反馈时，联合检查点保存最后接受的反力矩，续算必须保持反馈来源不变。面通量方法、迭代上限、容差、松弛方式、初始权重和载荷采样距离也须保持一致。
 
 ### 在同一步内迭代转轴和流场
@@ -296,7 +314,9 @@ done
   ibm.shaft_iterations=64 ibm.shaft_tolerance=1.e-9 ibm.shaft_relaxation=0.65
 ~~~
 
-释放后先以上一步流体力矩估计当前转速和转角。每次试算均从上一步已接受的流场出发。`shaft_iterations` 输出本步实际试算次数，`shaft_residual` 输出所选流体力矩与 `torque_used` 的绝对差。程序在松弛前判断收敛，锁轴阶段两列均为零。耗尽试算次数时，程序报告残差并退出，CSV 和流场图只保留已接受的步，终点检查点不会写出。
+释放后先以上一步流体力矩估计当前转速和转角。每次试算均从上一步已接受的流场出发。`shaft_iterations` 输出本步实际试算次数，`shaft_residual` 输出目标流体力矩与 `torque_used` 的绝对差。程序在松弛前判断收敛，锁轴阶段两列均为零。耗尽试算次数时，程序报告残差并退出，CSV 和流场图只保留已接受的步，终点检查点不会写出。
+
+给上面的命令追加 `ibm.shaft_quadrature=trapezoidal`，并更换输出文件名。释放后，新增列 `shaft_previous_torque` 保存上一步接受的流体矩，`shaft_torque_target` 保存它与本步接受矩的平均值。保持期两列均为零。恒定外矩单独计入一次。续算要保留取矩方式。若选 `reaction`，平均的是相邻两个时间步内的平均反力矩。详见[转轴功和时间步](../../../_Docs/verification/VWiS风轮运动与转轴时序.md#受力起转)。
 
 要启用 Aitken 松弛，在上面的命令中加 `ibm.shaft_aitken=1` 并换一个输出文件名。每个物理步都从 0.65 开始，后续权重限制在 $[0.1,1.2]$。新增的 `shaft_weight` 是产生接受试步时所用的最后一个权重。保持初速或第一次试算即收敛时，该列为零。[转轴对照](../../../_Docs/verification/转子采样距离与转轴松弛.md)分别核对两种力矩反馈。
 
