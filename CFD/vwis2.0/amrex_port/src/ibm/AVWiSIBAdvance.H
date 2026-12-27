@@ -88,6 +88,8 @@ struct AdvanceOptions {
     bool momentum_budget = false;
     bool interface_reaction = false; // Record the discrete reaction on positive-time mirror_remap steps.
     bool rotor_reaction = false; // Record the x-axis reaction on positive-time rotor steps.
+    bool rotor_shear_stages = false; // Integrate shaft torque on the four standard Cartesian stages.
+    ShearScheme rotor_shear_scheme = ShearScheme::LinearFit;
     bool wall_extrapolation = false; // Experimental solid-neighbor trace for explicit diffusion.
     // First triangle load sample in projected cell widths, in [1, 2].
     double load_offset = default_load_offset;
@@ -137,6 +139,14 @@ struct RotorReaction {
     double constraint_persistent = 0; // Current fluid pair with fluid on both sides before the step.
 };
 
+struct RotorShearStages {
+    bool recorded = false;
+    double predicted = 0;
+    double mirrored = 0;
+    double provisional = 0;
+    double projected = 0;
+};
+
 struct AdvanceReport {
     ProjectionReport projection{};
     amrex::Long fluid = 0;  // Regular fluid cells.
@@ -162,6 +172,7 @@ struct AdvanceReport {
     MomentumBudget momentum_budget{};
     InterfaceReaction reaction{};
     RotorReaction rotor_reaction{};
+    RotorShearStages rotor_shear{};
 };
 
 // Single-level Cartesian incompressible flow with independent,

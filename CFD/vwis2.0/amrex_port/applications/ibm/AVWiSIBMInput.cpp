@@ -331,6 +331,7 @@ static Config read_common(amrex::ParmParse const& global)
     advance.momentum_budget = read_switch(global,"momentum_budget");
     advance.interface_reaction = read_switch(global,"interface_reaction");
     advance.rotor_reaction = read_switch(global,"rotor_reaction");
+    advance.rotor_shear_stages = read_switch(global,"rotor_shear_stages");
     std::string shaft_torque = "surface";
     read_scalar(global,"shaft_torque",shaft_torque,false);
     if (shaft_torque != "surface" && shaft_torque != "reaction") {
@@ -345,6 +346,10 @@ static Config read_common(amrex::ParmParse const& global)
     }
     if (advance.rotor_reaction && global.contains("bodies")) {
         throw std::invalid_argument("ibm.rotor_reaction requires one body without ibm.bodies");
+    }
+    read_scalar(global,"shaft_applied_torque",config.shaft_applied_torque,false);
+    if (!std::isfinite(config.shaft_applied_torque)) {
+        throw std::invalid_argument("ibm.shaft_applied_torque must be finite");
     }
     read_scalar(global,"shaft_iterations",config.shaft_iterations,false);
     read_scalar(global,"shaft_tolerance",config.shaft_tolerance,false);
@@ -375,6 +380,7 @@ static Config read_common(amrex::ParmParse const& global)
         throw std::runtime_error("IBM increment modes are mutually exclusive");
     }
     read_load_options(config,global);
+    advance.rotor_shear_scheme = config.shear_scheme;
     read_projection_options(config,global);
     read_momentum_options(config,global);
     read_output_paths(config,global);
@@ -418,14 +424,23 @@ static void check_body_modes(Config const& config, bool multiple, amrex::ParmPar
     if (config.shaft_reaction && !independent_shaft) {
         throw std::invalid_argument("ibm.shaft_torque=reaction requires an independent x-axis rotor with positive ibm.rotor_inertia");
     }
-    bool const standard_rotor = !multiple && config.rotor.enabled && config.rotor.axis == 0 &&
+    bool const triangle_rotor = !multiple && config.rotor.enabled &&
         !config.thin && !config.coupling && !has_motion(config.motion_amplitude) && config.y_stretch == 0 &&
         config.load_scheme == LoadScheme::Triangles && !advance.wallfunction &&
         !advance.stationary_increment && !advance.mirror_remap && !advance.legacy_regular;
+    if (advance.rotor_shear_stages && !triangle_rotor) {
+        throw std::invalid_argument(
+            "ibm.rotor_shear_stages requires one closed fixed-axis rotor with triangle loads and standard projection");
+    }
+    bool const standard_rotor = triangle_rotor && config.rotor.axis == 0;
     if (advance.rotor_reaction && !standard_rotor) {
         throw std::invalid_argument(
             "ibm.rotor_reaction requires one closed non-thin fixed-center x-axis rotor on the standard uniform grid"
             " with triangle loads, without FSI, wallfunction, stationary_increment, mirror_remap or legacy_regular");
+    }
+    if (global.contains("shaft_applied_torque") && (multiple || !independent_shaft)) {
+        throw std::invalid_argument(
+            "ibm.shaft_applied_torque requires one independent x-axis rotor with positive ibm.rotor_inertia");
     }
     if (global.contains("shaft_iterations") && (multiple || !independent_shaft)) {
         throw std::invalid_argument(
@@ -508,6 +523,9 @@ static void check_dimensions(Config const& config)
 static Config read_body(Config config, std::string const& name, amrex::ParmParse const& global)
 {
     amrex::ParmParse const inputs(name.empty() ? "ibm" : "ibm."+name);
+    if (!name.empty() && inputs.contains("shaft_applied_torque")) {
+        throw std::invalid_argument("Set shaft_applied_torque in the global ibm namespace");
+    }
     config.id = name.empty() ? "body" : name;
     read_scalar(inputs,"char_length_ibm",config.transform.char_length,false);
     if (inputs.contains("offset")) config.transform.offset = read_vector<double>(inputs,"offset");

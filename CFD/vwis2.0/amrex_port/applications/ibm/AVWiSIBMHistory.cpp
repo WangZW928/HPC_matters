@@ -49,6 +49,7 @@ std::string signature(Config const& c)
         if (m.structure_solve == StructureSolve::Direct) os << " direct-bdf2-v1";
         if (c.viscous_start) os << " viscous-start-v1";
     }
+    if (c.shaft_applied_torque != 0) os << " applied-shaft-torque-v1 " << c.shaft_applied_torque;
     // The accepted surface load seeds the next structural or shaft step.
     if (c.advance.load_offset != default_load_offset) {
         os << " load-offset-v1 " << c.advance.load_offset;

@@ -38,6 +38,7 @@ struct Config {
     double shaft_relaxation = 0.5;
     bool shaft_aitken = false;
     bool shaft_reaction = false;
+    double shaft_applied_torque = 0;
     std::optional<CouplingOptions> coupling;
     StructureState initial{};
     // The weak predictor normally takes the full projected load. The

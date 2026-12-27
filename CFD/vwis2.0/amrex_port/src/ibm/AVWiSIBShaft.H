@@ -13,6 +13,8 @@ struct ShaftStep {
     Rotor rotor;
     double torque_used = 0;
     double generator_power = 0;
+    double applied_torque = 0;
+    double applied_power = 0;
     int iterations = 0;
     double residual = 0; // Absolute torque defect for a converged coupled step.
     double weight = 0; // Last relaxation used to form the accepted trial torque.
@@ -49,10 +51,12 @@ private:
 };
 
 // Unit density. Treat the supplied torque as constant over the step and use
-// the midpoint speed for linear damping and angular travel. A missing torque
-// holds speed, including the first physical step after projecting the initial inflow.
+// the midpoint speed for linear damping and angular travel. Applied torque
+// is positive along +x. A missing fluid torque holds speed and suppresses
+// both applied torque and damping.
 inline ShaftStep advance_shaft(Rotor const& old, double dt, double inertia,
-                               double damping, std::optional<double> torque)
+                               double damping, std::optional<double> torque,
+                               double applied_torque = 0)
 {
     old.validate();
     if (!old.enabled || !std::isfinite(dt) || dt <= 0 ||
@@ -60,10 +64,24 @@ inline ShaftStep advance_shaft(Rotor const& old, double dt, double inertia,
         (inertia == 0 && (damping != 0 || torque)) || (torque && !std::isfinite(*torque))) {
         throw std::invalid_argument("Invalid IBM shaft parameters");
     }
+    if (!std::isfinite(applied_torque) ||
+        (applied_torque != 0 && (inertia <= 0 || old.axis != 0))) {
+        throw std::invalid_argument("Invalid IBM shaft applied torque");
+    }
     ShaftStep next{old};
     if (torque) {
         next.torque_used = *torque;
-        next.rotor.omega += dt*(*torque-damping*old.omega)/(inertia+0.5*dt*damping);
+        next.applied_torque = applied_torque;
+        if (applied_torque == 0) {
+            next.rotor.omega += dt*(*torque-damping*old.omega)/(inertia+0.5*dt*damping);
+        } else {
+            double const impulse = dt*((*torque+applied_torque)-damping*old.omega);
+            double const effective_inertia = inertia+0.5*dt*damping;
+            if (!std::isfinite(impulse) || !std::isfinite(effective_inertia)) {
+                throw std::runtime_error("Non-finite IBM shaft update with applied torque");
+            }
+            next.rotor.omega += impulse/effective_inertia;
+        }
     }
     double const mid = 0.5*(old.omega+next.rotor.omega);
     next.rotor.angle += dt*mid;
@@ -71,6 +89,12 @@ inline ShaftStep advance_shaft(Rotor const& old, double dt, double inertia,
     next.rotor.validate();
     if (!std::isfinite(next.generator_power)) {
         throw std::runtime_error("Non-finite IBM generator power");
+    }
+    if (next.applied_torque != 0) {
+        next.applied_power = next.applied_torque*mid;
+        if (!std::isfinite(next.applied_power)) {
+            throw std::runtime_error("Non-finite IBM shaft applied power");
+        }
     }
     return next;
 }

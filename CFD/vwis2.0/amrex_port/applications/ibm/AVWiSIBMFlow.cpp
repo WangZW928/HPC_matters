@@ -105,7 +105,8 @@ MultiCouplingReport couple_shaft(Advance& flow, Config const& config, std::vecto
     double last_weight = 0;
     MultiCouplingReport result;
     for (int iteration = 1; ; ++iteration) {
-        auto next = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,guess);
+        auto next = advance_shaft(shaft.rotor,config.dt,config.inertia,config.damping,guess,
+                                  config.shaft_applied_torque);
         result.flow = flow.trial(config.dt,{},{},next.rotor);
 
         BodyLoad actual_load;
@@ -324,7 +325,8 @@ void run()
                     if (c.inertia > 0 && step-1 >= c.rotor_hold_steps) {
                         torque = c.shaft_reaction ? shaft_reaction_torque.value() : loads[i].moment[c.rotor.axis];
                     }
-                    shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque);
+                    shafts[i] = advance_shaft(shafts[i].rotor,c.dt,c.inertia,c.damping,torque,
+                                              c.shaft_applied_torque);
                 }
                 prescribed[i] = prescribed_motion(c,time,shafts[i].rotor);
             }

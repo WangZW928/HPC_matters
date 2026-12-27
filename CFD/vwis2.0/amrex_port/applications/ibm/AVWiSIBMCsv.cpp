@@ -143,6 +143,15 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
         columns(header[axis],[&](CsvRow const& data) {
             out << ',' << data.shaft.rotor.angle << ',' << data.shaft.rotor.omega << ',' << torque;
         });
+        if (m_config.advance.rotor_shear_stages) {
+            columns(",rotor_shear_predicted,rotor_shear_mirrored,rotor_shear_provisional,rotor_shear_projected",
+                    [&](CsvRow const& data) {
+                auto const& shear = data.report.flow.rotor_shear;
+                if (!shear.recorded) throw std::logic_error("Missing IBM rotor shear stages");
+                out << ',' << shear.predicted << ',' << shear.mirrored
+                    << ',' << shear.provisional << ',' << shear.projected;
+            });
+        }
         if (axis == 0) {
             columns(",aero_power,torque_used,generator_power,tsr,Ct,Cp",[&](CsvRow const& data) {
                 double const omega = data.shaft.rotor.omega;
@@ -150,6 +159,11 @@ void Csv::write_columns(std::ostream& out, CsvRow const* row) const
                     << ',' << omega*m_radius/m_inlet << ',' << drag/m_force_scale
                     << ',' << torque*omega/(m_force_scale*m_inlet);
             });
+            if (m_config.shaft_applied_torque != 0) {
+                columns(",shaft_applied_torque,shaft_applied_power",[&](CsvRow const& data) {
+                    out << ',' << data.shaft.applied_torque << ',' << data.shaft.applied_power;
+                });
+            }
             if (m_config.shaft_iterations > 1) {
                 columns(",shaft_iterations,shaft_residual",[&](CsvRow const& data) {
                     out << ',' << data.shaft.iterations << ',' << data.shaft.residual;

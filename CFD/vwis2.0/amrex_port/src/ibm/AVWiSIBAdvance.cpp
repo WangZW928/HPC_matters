@@ -353,6 +353,7 @@ struct detail::AdvanceImpl {
     void step_regular(GeometryPlan const& geometry_plan, WallTable const& walls, bool initialize,
                       Real dt, AdvanceReport& report);
     AdvanceReport step(bool initialize, double dt, Motions motions);
+    PlacedLoadSurface load_surface(std::size_t id, BodyMotion const& motion, double radius) const;
     std::vector<Loads> loads(Motions const& motions, GeometryPlan const& geometry_plan,
                              State const& state, std::vector<Vec> const& reference_centers,
                              ShearScheme scheme, LoadScheme method) const;
@@ -493,6 +494,12 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
     if (options.rotor_reaction && (bodies.size() != 1 || bodies.front().thin ||
         options.wallfunction || options.mirror_remap || options.stationary_increment || options.legacy_regular)) {
         throw std::invalid_argument("IBM rotor reaction requires one closed rotor and the standard Cartesian advance");
+    }
+    if (options.rotor_shear_stages &&
+        (bodies.size() != 1 || bodies.front().thin || options.wallfunction ||
+         options.mirror_remap || options.stationary_increment || options.legacy_regular ||
+         options.surface_statistics)) {
+        throw std::invalid_argument("IBM rotor shear stages require one closed rotor and the standard Cartesian advance");
     }
     std::set<std::string> ids;
     for (auto const& body : bodies) {
@@ -1444,6 +1451,9 @@ double detail::AdvanceImpl::validate_motion(std::size_t id, BodyMotion const& mo
                                    displacement != Vec{} || wall != Vec{})) {
         throw std::invalid_argument("IBM rotor reaction requires pure rotation about a fixed x-axis");
     }
+    if (options.rotor_shear_stages && !rotor.enabled) {
+        throw std::invalid_argument("IBM rotor shear stages require an enabled rotor");
+    }
     if (options.wall_extrapolation && rotor.enabled) {
         throw std::invalid_argument("IBM wall_extrapolation requires a nonrotating body");
     }
@@ -1706,6 +1716,22 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
     WallTable const walls(fields,geometry_plan.owner.get());
     const Real inlet = options.inlet_velocity;
     const bool record_rotor = options.rotor_reaction && !initialize;
+    auto& shear = report.rotor_shear;
+    shear.recorded = options.rotor_shear_stages;
+    std::vector<PlacedLoadSurface> shear_surfaces;
+    if (shear.recorded) {
+        shear_surfaces.push_back(load_surface(0,motions.front(),trial.radii.front()));
+        // The first three samples only report viscous torque. The same zero
+        // pressure field also seeds the standard projection below.
+        candidate.pressure.setVal(0);
+    }
+    auto const shaft_shear = [&](MultiFab const& velocity) {
+        auto const& motion = motions.front();
+        auto const load = integrate_loads(geometry,shear_surfaces,0,motion.wall_velocity,motion.rotor.center,
+            geometry_plan.tags,velocity,candidate.pressure,options.viscosity,
+            options.rotor_shear_scheme,options.load_offset);
+        return load.viscous_moment[motion.rotor.axis];
+    };
     if (options.legacy_regular) {
         step_regular(geometry_plan,walls,initialize,dt,report);
     } else {
@@ -1732,6 +1758,8 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             predict_momentum(geometry_plan,walls,dt);
         }
         predicted.FillBoundary(geometry.periodicity(),false);
+        // Triangle load stencils stay inside XY and use periodic halos in Z.
+        if (shear.recorded) shear.predicted = shaft_shear(predicted);
         if (geometry_plan.observer) geometry_plan.observer->capture(predicted);
         MultiFab::Copy(candidate.velocity,predicted,0,0,3,0);
         for (amrex::MFIter mfi(candidate.velocity); mfi.isValid(); ++mfi) {
@@ -1743,6 +1771,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
             }
         }
         fill_velocity_halos(geometry,candidate.velocity,inlet);
+        if (shear.recorded) shear.mirrored = shaft_shear(candidate.velocity);
         MultiFab const* flux_start = &start;
         if (!initialize && (options.stationary_increment || options.persistent_increment)) {
             // Transfer the explicit mirror increment separately from trace relaxation.
@@ -1781,7 +1810,13 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
                                           candidate.flux,area,spacing,budget);
         }
 
-        candidate.pressure.setVal(0);
+        if (shear.recorded) {
+            reconstruct(geometry_plan,walls);
+            candidate.velocity.FillBoundary(geometry.periodicity(),false);
+            shear.provisional = shaft_shear(candidate.velocity);
+        } else {
+            candidate.pressure.setVal(0);
+        }
         report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
                                            walls,dt,options.projection_tolerance,
                                            options.projection_max_iterations,geometry_plan.cuts.get(),
@@ -1798,6 +1833,7 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
                          inlet,initialize,false,options.regular_symmetry);
     }
     fill_pressure_halos(geometry,candidate.pressure,options.legacy_regular);
+    if (shear.recorded) shear.projected = shaft_shear(candidate.velocity);
     fill_flux_halos(geometry,candidate.flux,inlet,area,metric);
     if (candidate.velocity.contains_nan() || candidate.velocity.contains_inf()) {
         throw std::runtime_error("IBM momentum update produced a nonfinite velocity");
@@ -1848,6 +1884,9 @@ Advance::Advance(amrex::Geometry const& geometry, MetricData const& metric,
     }
     if (options.rotor_reaction) {
         throw std::invalid_argument("IBM rotor reaction requires a uniform Cartesian grid");
+    }
+    if (options.rotor_shear_stages) {
+        throw std::invalid_argument("IBM rotor shear stages require a uniform Cartesian grid");
     }
     if (options.inlet_velocity == 0) {
         throw std::invalid_argument("Mapped IBM advance requires positive inflow");
@@ -2104,6 +2143,27 @@ Motions const& Advance::trial_body_motions() const
     return impl_->pending->motions;
 }
 
+detail::PlacedLoadSurface detail::AdvanceImpl::load_surface(std::size_t id, BodyMotion const& motion,
+                                                           double radius) const
+{
+    auto const& rotor = motion.rotor;
+    auto const& box = bounds[id];
+    Vec lower, upper;
+    for (int d = 0; d < 3; ++d) {
+        if (rotor.enabled && rotor.axis != d) {
+            // The validated swept disk encloses both the accepted and trial poses.
+            lower[d] = rotor.center[d]-radius;
+            upper[d] = rotor.center[d]+radius;
+        } else {
+            lower[d] = box.lower[d]+motion.displacement[d];
+            upper[d] = box.upper[d]+motion.displacement[d];
+        }
+    }
+    bool const spans_period = (!rotor.enabled || rotor.axis == 2) &&
+                              box.upper[2]-box.lower[2] >= geometry.ProbLength(2);
+    return {*bodies[id].surface,lower,upper,motion.displacement,rotor,spans_period};
+}
+
 std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPlan const& geometry_plan,
                                               State const& state, std::vector<Vec> const& reference_centers,
                                               ShearScheme scheme, LoadScheme method) const
@@ -2123,25 +2183,8 @@ std::vector<Loads> detail::AdvanceImpl::loads(Motions const& motions, GeometryPl
     std::vector<PlacedLoadSurface> surfaces;
     if (!metric && method == LoadScheme::Triangles) {
         surfaces.reserve(bodies.size());
-        double const period = geometry.ProbLength(2);
         for (std::size_t id = 0; id < bodies.size(); ++id) {
-            auto const& motion = motions[id];
-            auto const& rotor = motion.rotor;
-            auto const& box = bounds[id];
-            Vec lower, upper;
-            for (int d = 0; d < 3; ++d) {
-                if (rotor.enabled && rotor.axis != d) {
-                    // The same validated swept disk encloses the accepted and trial poses.
-                    lower[d] = rotor.center[d]-accepted_radii[id];
-                    upper[d] = rotor.center[d]+accepted_radii[id];
-                } else {
-                    lower[d] = box.lower[d]+motion.displacement[d];
-                    upper[d] = box.upper[d]+motion.displacement[d];
-                }
-            }
-            bool const spans_period = (!rotor.enabled || rotor.axis == 2) &&
-                                      box.upper[2]-box.lower[2] >= period;
-            surfaces.push_back({*bodies[id].surface,lower,upper,motion.displacement,rotor,spans_period});
+            surfaces.push_back(load_surface(id,motions[id],accepted_radii[id]));
         }
     }
     std::vector<Loads> results;
