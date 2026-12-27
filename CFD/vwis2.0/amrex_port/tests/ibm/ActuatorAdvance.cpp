@@ -2,6 +2,7 @@
 #include "AVWiSIBInterpolation.H"
 
 #include <AMReX.H>
+#include <AMReX_GpuLaunch.H>
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Print.H>
 
@@ -102,6 +103,113 @@ void compare(Advance const& reference, Advance const& result, double tolerance)
     compare(reference.velocity(),result.velocity(),tolerance);
     compare(reference.pressure(),result.pressure(),tolerance);
     for (int d = 0; d < 3; ++d) compare(reference.flux()[d],result.flux()[d],tolerance);
+}
+
+AMREX_GPU_HOST_DEVICE
+Real transport_profile(int i) noexcept
+{
+    const Real x = Real(i-9)/6;
+    const Real amplitude = Real(1)-x*x;
+    return amplitude > 0 ? amplitude*amplitude : Real(0);
+}
+
+void check_advection(std::string const& checkpoint)
+{
+    const amrex::Box domain(IntVect(0,0,0),IntVect(31,3,3));
+    const amrex::RealBox physical({0,0,0},{32*h,4*h,4*h});
+    const amrex::Geometry geometry(domain,physical,amrex::CoordSys::cartesian,{0,0,1});
+    amrex::BoxArray cells(domain), alternate(domain);
+    cells.maxSize(4);
+    alternate.maxSize(2);
+    const amrex::DistributionMapping mapping(cells), alternate_mapping(alternate);
+    constexpr Real step = h/(2*inlet);
+    constexpr int steps = 8;
+
+    AdvanceOptions donor_options;
+    donor_options.inlet_velocity = inlet;
+    donor_options.viscosity = 0;
+    donor_options.projection_tolerance = projection_tolerance;
+    auto mc_options = donor_options;
+    mc_options.limited_advection = true;
+    auto unsupported = mc_options;
+    unsupported.legacy_regular = true;
+    rejected<std::invalid_argument>([&] { Advance flow(geometry,cells,mapping,unsupported); },
+                                    "MC advection accepted the legacy projection");
+    Surface mesh;
+    mesh.points = {{1,0.25,0.25},{1,0.75,0.25},{1,0.25,0.75}};
+    mesh.faces = {{0,1,2}};
+    SurfaceSearch const sheet(mesh);
+    rejected<std::invalid_argument>([&] {
+        Advance flow(geometry,cells,mapping,std::vector<Body>{{"sheet",&sheet,true}},mc_options);
+    }, "MC advection accepted an immersed sheet");
+
+    Advance donor(geometry,cells,mapping,donor_options);
+    Advance mc(geometry,cells,mapping,mc_options);
+    donor.initialize_bodies(step,{});
+    mc.initialize_bodies(step,{});
+    compare(donor,mc,0);
+    MultiFab acceleration(cells,mapping,3,0), exact(cells,mapping,1,0);
+    MultiFab alternate_acceleration(alternate,alternate_mapping,3,0);
+    acceleration.setVal(0);
+    alternate_acceleration.setVal(0);
+    // Spanwise shear varying only with x is divergence-free. The prescribed
+    // uniform x speed transports it by half a cell per step.
+    for (amrex::MFIter mfi(acceleration); mfi.isValid(); ++mfi) {
+        auto const force = acceleration.array(mfi);
+        auto const reference = exact.array(mfi);
+        amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            force(i,j,k,2) = transport_profile(i)/step;
+            reference(i,j,k) = transport_profile(i-steps/2);
+        });
+    }
+    donor.advance_forced(step,acceleration);
+    mc.advance_forced(step,acceleration);
+    compare(donor,mc,roundoff);
+    const Real initial_mean = mc.velocity().sum(2)/domain.numPts();
+    mc.checkpoint(checkpoint,"actuator-transport","seed");
+    Advance wrong_scheme(geometry,cells,mapping,donor_options);
+    rejected<std::runtime_error>([&] { wrong_scheme.restart(checkpoint,"actuator-transport"); },
+                                 "Donor-cell restart accepted an MC checkpoint");
+    Advance restarted(geometry,alternate,alternate_mapping,mc_options);
+    check(restarted.restart(checkpoint,"actuator-transport") == "seed","Wrong MC checkpoint metadata");
+    compare(mc,restarted,roundoff);
+
+    acceleration.setVal(0);
+    for (int s = 0; s < steps; ++s) {
+        donor.advance_forced(step,acceleration);
+        mc.advance_forced(step,acceleration);
+        restarted.advance_forced(step,alternate_acceleration);
+        check(mc.velocity().min(2) >= -roundoff && mc.velocity().max(2) <= 1+roundoff,
+              "MC transport introduced a new extremum");
+    }
+    compare(mc,restarted,32*projection_tolerance);
+    check(std::abs(mc.velocity().sum(2)/domain.numPts()-initial_mean) <= roundoff,
+          "MC transport changed the total spanwise momentum");
+    MultiFab error(cells,mapping,1,0);
+    MultiFab::Copy(error,exact,0,0,1,0);
+    MultiFab::Subtract(error,donor.velocity(),2,0,1,0);
+    const Real donor_error = error.norm0(0);
+    MultiFab::Copy(error,exact,0,0,1,0);
+    MultiFab::Subtract(error,mc.velocity(),2,0,1,0);
+    check(error.norm0(0) < Real(0.5)*donor_error,"MC transport did not improve the translated profile");
+
+    // A z-dependent perturbation exercises nonzero slopes at the periodic
+    // seam with z split into two-cell boxes in the restarted flow.
+    for (MultiFab* force : {&acceleration,&alternate_acceleration}) {
+        for (amrex::MFIter mfi(*force); mfi.isValid(); ++mfi) {
+            auto const a = force->array(mfi);
+            amrex::ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                a(i,j,k,1) = k == 1 ? Real(0.125) : (k == 3 ? Real(-0.125) : Real(0));
+            });
+        }
+    }
+    mc.advance_forced(step,acceleration);
+    restarted.advance_forced(step,alternate_acceleration);
+    acceleration.setVal(0);
+    alternate_acceleration.setVal(0);
+    mc.advance_forced(step,acceleration);
+    restarted.advance_forced(step,alternate_acceleration);
+    compare(mc,restarted,64*projection_tolerance);
 }
 
 void run(std::string const& checkpoint)
@@ -230,6 +338,8 @@ void run(std::string const& checkpoint)
     check_report(forced.advance_forced(dt,acceleration),domain.numPts(),0);
     check_report(restarted.advance_forced(dt,alternate_acceleration),domain.numPts(),0);
     compare(forced,restarted,roundoff);
+
+    check_advection(checkpoint+"-mc");
 }
 
 } // namespace

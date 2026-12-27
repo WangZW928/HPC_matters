@@ -24,15 +24,22 @@ def table(path):
             yield tuple(map(float, data))
 
 
-def uniform_load(ratios=None):
+def strip_samples(subdivisions):
+    for r, width, chord, twist, index in table(NREL_CASE / "elements.dat"):
+        dr = width/subdivisions
+        for j in range(subdivisions):
+            yield r, r-width/2+(j+0.5)*dr, dr, chord, twist, index
+
+
+def uniform_load(ratios=None, subdivisions=1, omega=OMEGA):
     foils = {}
     for index, alpha, cl, cd in table(NREL_CASE / "airfoils.dat"):
         foils.setdefault(index, []).append((alpha, cl, cd))
     factors = {r: (a, t) for r, _, _, _, a, t in table(ratios)} if ratios else {}
     thrust = torque = 0.
-    for r, width, chord, twist, index in table(NREL_CASE / "elements.dat"):
-        axial, tangential = factors[r] if ratios else (1., 1.)
-        u, v = 8 * axial, OMEGA * r * tangential
+    for parent, r, width, chord, twist, index in strip_samples(subdivisions):
+        axial, tangential = factors[parent] if ratios else (1., 1.)
+        u, v = 8 * axial, omega * r * tangential
         phi = math.atan2(u, v)
         alpha = math.degrees(phi) - twist
         curve = foils[index]

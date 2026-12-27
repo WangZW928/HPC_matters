@@ -6,6 +6,11 @@
 
 namespace avwis::actuator::app {
 
+struct TipStation {
+    double tsr;
+    std::vector<std::array<double,2>> ratios;
+};
+
 struct Config {
     Parameters model;
     ibm::AdvanceOptions flow;
@@ -23,8 +28,10 @@ struct Config {
     double scale = 1;
     double kernel_width = 0;
     bool correct_loads = false;
+    std::vector<TipStation> tip_curve;
     double sweep_radius = 0;
     int plot_interval = 0;
+    bool plot_vortex = false;
     std::string plot_dir;
     std::string output;
     std::string checkpoint;
@@ -32,6 +39,7 @@ struct Config {
 };
 
 Config read_config();
+void update_tip_ratios(std::vector<TipStation> const& curve, double tsr, std::vector<Element>& elements);
 std::string signature(Config const& config);
 void check_travel(Config const& config, double omega);
 

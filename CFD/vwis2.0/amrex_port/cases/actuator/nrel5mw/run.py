@@ -42,14 +42,21 @@ def main():
     p.add_argument("--steps-per-turn", type=int, default=96)
     p.add_argument("--cells-per-diameter", type=int, default=12)
     p.add_argument("--max-grid-size", type=int, default=24, help="maximum AMReX box width in cells")
-    p.add_argument("--wide", action="store_true", help="8D x 6D x 6D instead of 4D x 3D x 3D")
+    domain = p.add_mutually_exclusive_group()
+    domain.add_argument("--wide", action="store_true", help="8D x 6D x 6D instead of 4D x 3D x 3D")
+    domain.add_argument("--focus", action="store_true", help="3D x 2D x 2D near-wake sensitivity test")
+    p.add_argument("--subdivisions", type=int, default=1, help="radial samples per tabulated strip")
+    p.add_argument("--advection", choices=("upwind", "mc"), default="upwind")
     p.add_argument("--kernel-width", type=float, default=0., help="physical spline scale in metres (0 = grid)")
     p.add_argument("--coupling", choices=("predict_correct", "explicit"), default="predict_correct")
     p.add_argument("--tip", action="store_true", help="apply the paired BEM velocity ratios")
     p.add_argument("--plot", action="store_true", help="write the initial and final AMReX plotfiles")
+    p.add_argument("--vortex", action="store_true", help="write plotfiles including curl and Q")
+    p.add_argument("--plot-interval", type=int, help="also output every N steps")
     args = p.parse_args()
     n = args.cells_per_diameter
-    if (min(args.ranks, args.turns, args.steps_per_turn) < 1 or n < 4 or args.max_grid_size < 4 or
+    if (min(args.ranks, args.turns, args.steps_per_turn, args.subdivisions) < 1 or
+            (args.plot_interval is not None and args.plot_interval < 1) or n < 4 or args.max_grid_size < 4 or
             not math.isfinite(args.kernel_width) or args.kernel_width < 0 or
             0 < args.kernel_width < 126/n or args.steps_per_turn < math.ceil(1.001*math.pi*n)):
         p.error("invalid counts, kernel narrower than one cell or excessive tip travel")
@@ -59,23 +66,26 @@ def main():
     prefix = ["mpiexec", "-n", str(args.ranks)] if args.ranks > 1 else []
     options = dict(elements=CASE / "elements.dat", airfoils=CASE / "airfoils.dat",
                    steps=args.turns*args.steps_per_turn, dt=60/RPM/args.steps_per_turn,
-                   coupling=args.coupling, kernel_width=args.kernel_width, max_grid_size=args.max_grid_size)
+                   coupling=args.coupling, kernel_width=args.kernel_width, max_grid_size=args.max_grid_size,
+                   advection=args.advection, subdivisions=args.subdivisions)
     if args.tip:
         subprocess.run([sys.executable, "-B", str(CASE / "bem.py"), "--case", str(CASE),
                         "--out", str(out / "bem")], check=True)
         options["tip_ratios"] = out / "bem" / "tip_ratios.dat"
-    scale = 2 if args.wide else 1
-    options["n_cell"] = " ".join(str(i*n*scale) for i in (4, 3, 3))
+    shape = (3, 2, 2) if args.focus else (8, 6, 6) if args.wide else (4, 3, 3)
+    options["n_cell"] = " ".join(str(i*n) for i in shape)
     if args.wide:
         options.update(prob_lo="-378 -378 -378", prob_hi="630 378 378")
-    if args.plot:
-        options["plot_interval"] = options["steps"]
+    if args.focus:
+        options.update(prob_lo="-126 -126 -126", prob_hi="252 126 126", projection_max_iterations=2400)
+    if args.plot or args.vortex or args.plot_interval:
+        options.update(plot_interval=args.plot_interval or options["steps"], plot_vortex=int(args.vortex))
     results = []
     for model in MODELS if args.model == "all" else (args.model,):
         options.update(model=model, output=model+".csv")
         if model == "disk":
             options["azimuthal"] = 64
-        if args.plot:
+        if "plot_interval" in options:
             options["plot_dir"] = model+"-fields"
         cmd = [*prefix, str(exe), str(CASE/"rotor.in"), *(f"actuator.{k}={v}" for k, v in options.items())]
         with (out / (model+".log")).open("x") as stream:
@@ -87,7 +97,8 @@ def main():
         for row in turns(out / (model+".csv"), args.turns, args.steps_per_turn):
             result = dict(model=model, tip=int(args.tip), cells_per_diameter=n,
                           width_m=args.kernel_width or 126/n, wide=int(args.wide),
-                          steps_per_turn=args.steps_per_turn, coupling=args.coupling, **row)
+                          steps_per_turn=args.steps_per_turn, coupling=args.coupling, **row,
+                          focus=int(args.focus), advection=args.advection, subdivisions=args.subdivisions)
             results.append(result)
             print(model, "turn", row["turn"], "Ct", row["ct"], "Cp", row["cp"], flush=True)
     with (out / "turns.csv").open("x", newline="") as stream:

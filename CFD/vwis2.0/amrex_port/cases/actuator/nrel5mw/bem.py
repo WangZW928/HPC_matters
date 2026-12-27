@@ -12,6 +12,7 @@ from bisect import bisect_left
 import csv
 import math
 from pathlib import Path
+import tempfile
 from typing import NamedTuple
 
 
@@ -139,10 +140,20 @@ def inverse_axial_factor(loading, loss):
     return 5.0 / 3.0 - loss + math.sqrt(0.5 * loading - loss * (4.0 / 3.0 - loss))
 
 
-def solve_section(element, polar, tip_loss):
+def validate_tsr(tsr):
+    if not math.isfinite(tsr) or tsr <= 0.0:
+        raise ValueError(f"TSR must be finite and positive, got {tsr:g}")
+
+
+def solve_section(element, polar, tip_loss, tsr=TSR):
     """Return a blade-element midpoint solution with its full-disk CP and CT weights."""
+    validate_tsr(tsr)
     radius, width, chord, twist, foil = element
-    local_tsr = OMEGA * radius / INFLOW
+    # Keep the published design-point RPM and the original operation order.
+    omega = OMEGA if tsr == TSR else (tsr / RADIUS) * INFLOW
+    local_tsr = omega * radius / INFLOW
+    if not math.isfinite(local_tsr) or local_tsr <= 0.0:
+        raise ValueError("local TSR exceeds the representable positive range")
     solidity = BLADES * chord / (math.tau * radius)
     setting = twist + PITCH_DEG
 
@@ -178,7 +189,7 @@ def solve_section(element, polar, tip_loss):
     one_plus_ap = 1.0 / (1.0 - kappa_prime)
     a, ap = 1.0 - one_minus_a, one_plus_ap - 1.0
     ux = INFLOW * one_minus_a
-    ut = OMEGA * radius * one_plus_ap
+    ut = omega * radius * one_plus_ap
     speed_ratio_squared = (math.hypot(ux, ut) / INFLOW)**2
 
     # Check the root against the velocity triangle and both original annular
@@ -202,30 +213,43 @@ def solve_section(element, polar, tip_loss):
                 dcp=weight * ct * local_tsr, dct=weight * cn)
 
 
-def solve_case(case):
-    """Compute summary and per-section rows for Prandtl tip loss off and on."""
-    elements, polars = load_case(case)
+def solve_rotor(elements, polars, tsr):
+    """Compute both Prandtl modes for a fixed inflow, pitch and rotor TSR."""
+    validate_tsr(tsr)
     summary, radial = [], []
     for tip_loss in (False, True):
         sections = []
         for element in elements:
             try:
-                sections.append(solve_section(element, polars[element.foil], tip_loss))
+                sections.append(solve_section(element, polars[element.foil], tip_loss, tsr))
             except (ArithmeticError, ValueError) as error:
                 raise ValueError(
-                    f"r={element.radius:g} m, foil={element.foil}, tip_loss={int(tip_loss)}: {error}"
+                    f"TSR={tsr:.17g}, r={element.radius:g} m, foil={element.foil}, "
+                    f"tip_loss={int(tip_loss)}: {error}"
                 ) from error
-        cp = math.fsum(section["dcp"] for section in sections)
-        ct = math.fsum(section["dct"] for section in sections)
-        if not (math.isfinite(cp) and math.isfinite(ct) and cp > 0 and ct > 0):
+        try:
+            cp = math.fsum(section["dcp"] for section in sections)
+            ct = math.fsum(section["dct"] for section in sections)
+        except (ArithmeticError, ValueError) as error:
+            raise ValueError(f"TSR={tsr:.17g}, tip_loss={int(tip_loss)}: {error}") from error
+        if not (math.isfinite(cp) and math.isfinite(ct)):
+            raise ValueError(f"TSR={tsr:.17g}, tip_loss={int(tip_loss)}: nonfinite rotor coefficients")
+        if tsr == TSR and (cp <= 0 or ct <= 0):
             raise ValueError("the design-point rotor must have positive finite power and thrust")
         summary.append(dict(tip_loss=int(tip_loss), cp=cp, ct=ct))
         radial.extend(sections)
     return summary, radial
 
 
-def tip_ratio_rows(radial):
+def solve_case(case, tsr=TSR):
+    """Compute summary and per-section rows for the specified positive rotor TSR."""
+    elements, polars = load_case(case)
+    return solve_rotor(elements, polars, tsr)
+
+
+def tip_ratio_rows(radial, tsr=TSR):
     """Pair the two solutions at each midpoint and return rows in input-table order."""
+    validate_tsr(tsr)
     no_tip = [row for row in radial if row["tip_loss"] == 0]
     tip = [row for row in radial if row["tip_loss"] == 1]
     if len(no_tip) != len(tip) or not tip:
@@ -239,8 +263,33 @@ def tip_ratio_rows(radial):
         tangential = (1.0 + corrected["a_prime"]) / (1.0 + plain["a_prime"])
         if not (math.isfinite(axial) and axial > 0 and math.isfinite(tangential) and tangential > 0):
             raise ValueError(f"nonpositive or nonfinite tip ratios at r={radius:g} m")
-        ratios.append((radius, TSR, PITCH_DEG, BLADES, axial, tangential))
+        ratios.append((radius, tsr, PITCH_DEG, BLADES, axial, tangential))
     return ratios
+
+
+def validate_tsr_grid(grid):
+    if len(grid) < 2:
+        raise ValueError("--tsr-grid requires at least two TSR values")
+    for tsr in grid:
+        validate_tsr(tsr)
+    if any(lower >= upper for lower, upper in zip(grid, grid[1:])):
+        raise ValueError("--tsr-grid values must be strictly increasing")
+
+
+def solve_curve(elements, polars, grid):
+    """Build coefficient rows and radius-sorted ratio blocks for a validated TSR grid."""
+    summary, ratios = [], []
+    for tsr in grid:
+        point, radial = solve_rotor(elements, polars, tsr)
+        try:
+            block = sorted(tip_ratio_rows(radial, tsr))
+            if any(lower[0] >= upper[0] for lower, upper in zip(block, block[1:])):
+                raise ValueError("tip correction requires distinct blade radii")
+        except ValueError as error:
+            raise ValueError(f"TSR={tsr:.17g}: {error}") from error
+        ratios.extend(block)
+        summary.extend(dict(tsr=tsr, **row) for row in point)
+    return summary, ratios
 
 
 def self_test():
@@ -271,26 +320,49 @@ def write_tip_ratios(path, rows):
             stream.write(f"{radius:.17g} {tsr:.17g} {pitch:.17g} {blades:d} {axial:.17g} {tangential:.17g}\n")
 
 
+def write_outputs(out, summary, radial, ratios, curve):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".bem-", dir=out.parent) as directory:
+        staged = Path(directory) / "output"
+        staged.mkdir()
+        write_csv(staged / "summary.csv", summary)
+        write_csv(staged / "radial.csv", radial)
+        write_tip_ratios(staged / "tip_ratios.dat", ratios)
+        if curve is not None:
+            curve_summary, curve_ratios = curve
+            write_csv(staged / "curve_summary.csv", curve_summary)
+            write_tip_ratios(staged / "tip_curve.dat", curve_ratios)
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(f"output directory already exists: {out}")
+        # Publish the complete set only after all files have been written.
+        staged.rename(out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--case", type=Path, help="directory with elements.dat and airfoils.dat")
-    parser.add_argument("--out", type=Path, help="new directory for summary.csv, radial.csv and tip_ratios.dat")
+    parser.add_argument("--out", type=Path, help="new directory for BEM outputs")
+    parser.add_argument("--tsr-grid", type=float, nargs="+", metavar="TSR",
+                        help="two or more increasing TSRs for tip_curve.dat and curve_summary.csv")
     parser.add_argument("--self-test", action="store_true", help="check analytic section and high-induction solutions")
     args = parser.parse_args()
     try:
         if args.self_test:
-            if args.case is not None or args.out is not None:
-                parser.error("--self-test is used without --case or --out")
+            if args.case is not None or args.out is not None or args.tsr_grid is not None:
+                parser.error("--self-test is used without --case, --out or --tsr-grid")
             self_test()
             return
         if args.case is None or args.out is None:
             parser.error("provide both --case and --out")
-        summary, radial = solve_case(args.case)
+        if args.tsr_grid is not None:
+            validate_tsr_grid(args.tsr_grid)
+        elements, polars = load_case(args.case)
+        summary, radial = solve_rotor(elements, polars, TSR)
         ratios = tip_ratio_rows(radial)
-        args.out.mkdir(parents=True)
-        write_csv(args.out / "summary.csv", summary)
-        write_csv(args.out / "radial.csv", radial)
-        write_tip_ratios(args.out / "tip_ratios.dat", ratios)
+        curve = None
+        if args.tsr_grid is not None:
+            curve = solve_curve(elements, polars, args.tsr_grid)
+        write_outputs(args.out, summary, radial, ratios, curve)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 

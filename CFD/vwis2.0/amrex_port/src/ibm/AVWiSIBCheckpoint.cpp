@@ -200,6 +200,7 @@ std::string contract(amrex::Geometry const& grid, std::vector<Body> const& bodie
     if (options.regular_les) out << " regular-les-v1";
     if (options.regular_wall == RegularWallModel::Integral) out << " regular-integral-v1";
     if (options.regular_wall == RegularWallModel::Power) out << " regular-power-v1";
+    if (options.limited_advection) out << " mc-advection-v1";
     if (options.regular_translation == RegularTranslation::MovingWall) out << " regular-moving-wall-v1";
     if (options.regular_translation == RegularTranslation::NativeReplay) out << " regular-native-replay-v1";
     if (options.legacy_regular) {

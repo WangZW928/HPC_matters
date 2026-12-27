@@ -1,9 +1,10 @@
-"""Compare the NREL-5MW BEM preprocessor output with published design-point loads."""
+"""Check NREL-5MW BEM design-point loads and variable-TSR tip corrections."""
 
 import argparse
 import csv
 import math
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import tempfile
 
 NREL_CASE = Path(__file__).resolve().parents[2] / "cases" / "actuator" / "nrel5mw"
 PREPROCESSOR = NREL_CASE / "bem.py"
+DESIGN_TSR = (9.1552 * math.tau / 60.0) * 63.0 / 8.0
 # Selvatici and Stevens (2025), §2, doi:10.1016/j.renene.2024.122265.
 PUBLISHED = {0: (0.5249, 0.8096), 1: (0.4898, 0.7892)}  # CP, CT
 # Separate the numerical regression for the supplied 17 strips from the paper's values.
@@ -49,11 +51,10 @@ def audit(case, out):
             "radial solutions and tip ratio table must cover the same midpoints")
 
     # Verify the exported §4 Fig. 3 ratios from the solved velocity components.
-    expected_tsr = (9.1552 * math.tau / 60.0) * 63.0 / 8.0
     for radius, row in zip(radii, ratios):
         require(len(row) == 6, "expected six fields in each tip ratio row")
         r, tsr, pitch, blades, axial, tangential = map(float, row)
-        require(r == radius and abs(tsr - expected_tsr) <= 1.e-14 and pitch == 0 and blades == 3,
+        require(r == radius and abs(tsr - DESIGN_TSR) <= 1.e-14 and pitch == 0 and blades == 3,
                 f"invalid tip ratio table metadata at r={radius:g} m")
         for ratio, velocity in ((axial, "axial_m_s"), (tangential, "tangential_m_s")):
             reference = radial[0][radius][velocity]
@@ -81,11 +82,98 @@ def audit(case, out):
     return comparison, len(radii)
 
 
+def check_momentum(section, tsr):
+    radius = section["radius_m"]
+    local_tsr = tsr * radius / 63.0
+    axial = section["axial_m_s"] / 8.0
+    tangent = section["tangential_m_s"] / 8.0
+    a = 1.0 - axial
+    ap = tangent / local_tsr - 1.0
+    loss = section["loss_factor"]
+    axial_load = 4.0 * loss * a * axial
+    if a > 0.4:
+        axial_load = ((50.0 / 9.0 - 4.0 * loss) * a**2
+                      - (40.0 / 9.0 - 4.0 * loss) * a + 8.0 / 9.0)
+    tangent_load = 4.0 * loss * axial * ap * local_tsr
+    solidity = 3.0 * section["chord_m"] / (math.tau * radius)
+    dynamic_load = solidity * (axial**2 + tangent**2)
+    require(abs(section["residual"]) <= 1.e-12
+            and math.isclose(section["phi_deg"], math.degrees(math.atan2(axial, tangent)), abs_tol=1.e-8)
+            and math.isclose(dynamic_load * section["cn"], axial_load, rel_tol=1.e-9, abs_tol=1.e-9)
+            and math.isclose(dynamic_load * section["ct_section"], tangent_load, rel_tol=1.e-9, abs_tol=1.e-9),
+            f"TSR={tsr:g}, r={radius:g} m: velocity triangle or annular momentum mismatch")
+
+
+def audit_curve(root, design, sections):
+    grid = (6.0, 7.0, DESIGN_TSR, 8.0, 9.0, 10.0)
+    out = root / "curve"
+    run_preprocessor("--case", NREL_CASE, "--out", out, "--tsr-grid", *grid)
+    for filename in ("summary.csv", "radial.csv", "tip_ratios.dat"):
+        require((design / filename).read_bytes() == (out / filename).read_bytes(),
+                f"--tsr-grid changed design-point {filename}")
+    lines = (out / "tip_curve.dat").read_bytes().splitlines(keepends=True)
+    summary = csv_rows(out / "curve_summary.csv")
+    require(len(lines) == sections * len(grid) and len(summary) == 2 * len(grid),
+            "curve must cover all TSRs, sections and rotor solutions")
+    design_index = grid.index(DESIGN_TSR)
+    require(b"".join(lines[design_index * sections:(design_index + 1) * sections])
+            == (design / "tip_ratios.dat").read_bytes(), "design TSR block differs from tip_ratios.dat")
+    require([{key: value for key, value in row.items() if key != "tsr"}
+             for row in summary[2 * design_index:2 * (design_index + 1)]] == csv_rows(design / "summary.csv"),
+            "design TSR coefficients differ from summary.csv")
+
+    solve_case = runpy.run_path(str(PREPROCESSOR))["solve_case"]
+    axial_profiles = []
+    for index, tsr in enumerate(grid):
+        point_summary, radial = solve_case(NREL_CASE, tsr)
+        for offset, expected in enumerate(point_summary):
+            require(summary[2 * index + offset] == dict(tsr=tsr, **expected),
+                    f"TSR={tsr:g}: invalid rotor curve coefficients")
+        for section in radial:
+            check_momentum(section, tsr)
+        plain, corrected = radial[:sections], radial[sections:]
+        axial_profile = []
+        for line, reference, tip in zip(lines[index * sections:(index + 1) * sections], plain, corrected):
+            fields = line.split()
+            require(len(fields) == 6, "expected six fields in each tip curve row")
+            radius, row_tsr, pitch, blades, axial, tangent = map(float, fields)
+            require(row_tsr == tsr and radius == reference["radius_m"] == tip["radius_m"]
+                    and pitch == 0 and blades == 3,
+                    f"TSR={tsr:g}, r={radius:g} m: incorrect tip curve metadata or order")
+            for ratio, velocity in ((axial, "axial_m_s"), (tangent, "tangential_m_s")):
+                require(math.isfinite(ratio) and ratio > 0
+                        and math.isclose(ratio, tip[velocity] / reference[velocity], rel_tol=1.e-12),
+                        f"TSR={tsr:g}, r={radius:g} m: incorrect {velocity} tip ratio")
+            axial_profile.append(axial)
+        axial_profiles.append(axial_profile)
+    require(any(abs(first - last) > 1.e-6 for first, last in zip(axial_profiles[0], axial_profiles[-1]))
+            and abs(summary[0]["cp"] - summary[-2]["cp"]) > 1.e-6,
+            "tip correction and rotor power must vary with TSR")
+    resumed_summary, resumed_radial = solve_case(NREL_CASE)
+    require(resumed_summary == csv_rows(design / "summary.csv")
+            and resumed_radial == csv_rows(design / "radial.csv"),
+            "sweeping the TSR changed the default operating point")
+
+    invalid_grids = (((6,), "at least two"), ((0, 6), "positive"), ((-1, 6), "positive"),
+                     ((6, "nan"), "finite"), ((6, "inf"), "finite"),
+                     ((6, 6), "strictly increasing"), ((7, 6), "strictly increasing"),
+                     ((6, "1e308"), "TSR="))
+    for values, diagnostic in invalid_grids:
+        target = root / "invalid-grid"
+        cmd = [sys.executable, "-B", str(PREPROCESSOR), "--case", str(NREL_CASE),
+               "--out", str(target), "--tsr-grid", *map(str, values)]
+        proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        require(proc.returncode and diagnostic in proc.stdout and not target.exists(),
+                f"grid {values} must fail with a diagnostic before publishing the output")
+
+
 def self_test():
     run_preprocessor("--self-test")
     with tempfile.TemporaryDirectory(prefix="avwis-actuator-bem-") as directory:
         root = Path(directory)
         comparison, sections = audit(NREL_CASE, root / "bem")
+        require(sections == 17, "expected all 17 NREL-5MW element midpoints")
+        audit_curve(root, root / "bem", sections)
         # A missing hub strip must fail before the ratio table is published.
         strips = (NREL_CASE / "elements.dat").read_text().splitlines(keepends=True)
         strips = [line for line in strips if line.partition("#")[0].strip()]
@@ -95,7 +183,6 @@ def self_test():
         proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         require(proc.returncode and "discontinuous" in proc.stdout and not (root / "bad").exists(),
                 "missing hub element passed the BEM geometry checks")
-    require(sections == 17, "expected all 17 NREL-5MW element midpoints")
     plain, corrected = comparison
     for index, coefficient in enumerate(("cp", "ct")):
         require(corrected[coefficient] < plain[coefficient], f"tip correction should lower rotor {coefficient}")

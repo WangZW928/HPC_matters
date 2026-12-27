@@ -1,5 +1,6 @@
 #include "AVWiSActuatorApp.H"
 #include "AVWiSActuatorTransfer.H"
+#include "AVWiSActuatorVortex.H"
 #include "AVWiSIBShaft.H"
 
 #include <AMReX.H>
@@ -78,13 +79,16 @@ std::string row(Config const& c, int step, ibm::ShaftStep const& shaft, Loading 
 void write_plot(Config const& c, int step, amrex::Geometry const& geometry, ibm::Advance const& flow,
                 amrex::MultiFab const& acceleration)
 {
-    amrex::MultiFab plot(acceleration.boxArray(),acceleration.DistributionMap(),7,0);
+    amrex::Vector<std::string> names{"u","v","w","p","ax","ay","az"};
+    if (c.plot_vortex) names.insert(names.end(),{"omega_x","omega_y","omega_z","Q"});
+    amrex::MultiFab plot(acceleration.boxArray(),acceleration.DistributionMap(),static_cast<int>(names.size()),0);
     amrex::MultiFab::Copy(plot,flow.velocity(),0,0,3,0);
     amrex::MultiFab::Copy(plot,flow.pressure(),0,3,1,0);
     amrex::MultiFab::Copy(plot,acceleration,0,4,3,0);
+    if (c.plot_vortex) vortex_fields(geometry,flow.velocity(),plot,7);
     std::ostringstream path;
     path << c.plot_dir << "/plt" << std::setfill('0') << std::setw(5) << step;
-    amrex::WriteSingleLevelPlotfile(path.str(),plot,{"u","v","w","p","ax","ay","az"},
+    amrex::WriteSingleLevelPlotfile(path.str(),plot,names,
                                     geometry,step*c.dt,step);
 }
 
@@ -107,11 +111,20 @@ int restore(Config const& c, std::string const& extra, ibm::Rotor& rotor)
 class Source {
 public:
     Source(Config const& config, amrex::Geometry const& geometry)
-        : config_(config), geometry_(geometry) {}
+        : config_(config), geometry_(geometry)
+    {
+        // Do not mutate the initial correction or restart signature when
+        // evaluating a predicted speed. Reuse the working tables across steps.
+        if (!config.tip_curve.empty()) working_model_.emplace(config.model);
+    }
 
     Loading sample(ibm::Rotor const& rotor, amrex::MultiFab const& velocity)
     {
-        auto const& p = config_.model;
+        if (working_model_) {
+            double const tsr = rotor.omega*config_.model.radius/config_.flow.inlet_velocity;
+            update_tip_ratios(config_.tip_curve,tsr,working_model_->elements);
+        }
+        auto const& p = working_model_ ? *working_model_ : config_.model;
         if (!transfer_ || (p.model != Model::Disk && rotor.angle != angle_)) {
             transfer_.emplace(geometry_,velocity,points(p,rotor.angle),config_.kernel_width);
             angle_ = rotor.angle;
@@ -136,6 +149,7 @@ public:
 private:
     Config const& config_;
     amrex::Geometry const& geometry_;
+    std::optional<Parameters> working_model_;
     std::optional<Transfer> transfer_;
     double angle_ = 0;
 };
@@ -229,7 +243,9 @@ int main(int argc, char** argv)
                       "Use a new actuator.output path. Optional actuator.plot_dir and actuator.plot_interval\n"
                       "write AMReX fields. For shaft feedback set actuator.inertia > 0.\n"
                       "Use actuator.elements with actuator.airfoils for tabulated blade elements.\n"
-                      "Optional actuator.coupling=predict_correct averages both load endpoints.");
+                      "Optional actuator.coupling=predict_correct averages both load endpoints.\n"
+                      "Use actuator.advection=mc for limited transport, actuator.plot_vortex=1 for curl and Q.\n"
+                      "For variable shaft speed supply actuator.tip_curve with tabulated elements.");
             return 0;
         }
     }

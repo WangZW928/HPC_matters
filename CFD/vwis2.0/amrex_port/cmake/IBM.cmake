@@ -42,6 +42,7 @@ avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
 
 set(actuator_sources
     src/actuator/AVWiSActuatorModel.cpp
+    src/actuator/AVWiSActuatorVortex.cpp
     src/actuator/AVWiSActuatorTransfer.cpp)
 add_library(avwis_actuator STATIC ${actuator_sources})
 target_include_directories(avwis_actuator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/actuator)
@@ -75,6 +76,12 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_actuator_transfer tests/ibm/ActuatorTransfer.cpp)
     target_link_libraries(avwis_ibm_actuator_transfer PRIVATE avwis_actuator)
     avwis_ibm_test(avwis_ibm_actuator_advance tests/ibm/ActuatorAdvance.cpp)
+    avwis_ibm_test(avwis_ibm_actuator_vortex tests/ibm/ActuatorVortex.cpp)
+    target_link_libraries(avwis_ibm_actuator_vortex PRIVATE avwis_actuator)
+    add_test(NAME avwis_ibm_actuator_wake
+        COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_tip_audit.py"
+            --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(avwis_ibm_actuator_wake PROPERTIES TIMEOUT 420)
     add_test(NAME avwis_ibm_actuator_flow
         COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_audit.py"
             --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")

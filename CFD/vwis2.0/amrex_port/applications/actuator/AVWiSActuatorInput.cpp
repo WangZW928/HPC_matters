@@ -4,6 +4,7 @@
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_ParmParse.H>
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -132,15 +133,22 @@ void read_elements(amrex::ParmParse const& pp, Parameters& p)
     }
 }
 
-// A BEM velocity-ratio table describes one prescribed operating point.
-// A freely rotating shaft would require a new table as its speed changes.
+// Each block covers all original strips in input order. Only multi-point
+// curves can be sampled at the changing speed of a free shaft.
 void read_tip_ratios(amrex::ParmParse const& pp, Config& c)
 {
-    if (!pp.contains("tip_ratios")) return;
+    bool const curve = pp.contains("tip_curve");
+    if (!curve && !pp.contains("tip_ratios")) return;
+    if (curve && pp.contains("tip_ratios")) {
+        throw std::invalid_argument("Choose either actuator.tip_ratios or actuator.tip_curve");
+    }
     std::string path;
-    scalar(pp,"tip_ratios",path);
+    scalar(pp,curve ? "tip_curve" : "tip_ratios",path);
     auto& p = c.model;
-    if (path.empty() || p.elements.empty() || c.inertia != 0) {
+    if (curve && (path.empty() || p.elements.empty())) {
+        throw std::invalid_argument("actuator.tip_curve requires tabulated elements and a curve");
+    }
+    if (!curve && (path.empty() || p.elements.empty() || c.inertia != 0)) {
         throw std::invalid_argument("actuator.tip_ratios requires fixed speed and tabulated elements");
     }
     std::vector<TipRow> rows;
@@ -149,19 +157,39 @@ void read_tip_ratios(amrex::ParmParse const& pp, Config& c)
         return std::isfinite(x) && std::isfinite(y) && std::abs(x-y) <= 1.e-10*std::max(1.,std::abs(y));
     };
     double const tsr = c.rotor.omega*p.radius/c.flow.inlet_velocity;
-    if (rows.size() != p.elements.size()) {
-        throw std::invalid_argument("Expected one tip correction per element");
+    auto const count = p.elements.size();
+    if (rows.size()%count || (curve ? rows.size()/count < 2 : rows.size() != count)) {
+        throw std::invalid_argument("Incomplete tip table: expected one entry per element at each TSR");
     }
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        auto const& row = rows[i];
-        auto& e = p.elements[i];
-        if (!matches(row.radius,e.radius) || !matches(row.tsr,tsr) ||
-            !matches(row.pitch_deg,p.pitch_deg) || row.blades != p.blades) {
-            throw std::invalid_argument("Incompatible tip correction radius, TSR, pitch or blade count");
+    for (std::size_t start = 0; start < rows.size(); start += count) {
+        double const speed = rows[start].tsr;
+        if (curve) {
+            if (!std::isfinite(speed) || speed <= 0 ||
+                (!c.tip_curve.empty() && speed <= c.tip_curve.back().tsr)) {
+                throw std::invalid_argument("Tip curve needs strictly increasing positive TSR values");
+            }
+            c.tip_curve.push_back({speed,{}});
+            c.tip_curve.back().ratios.reserve(count);
         }
-        e.axial_ratio = row.axial;
-        e.tangential_ratio = row.tangential;
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& row = rows[start+i];
+            auto& e = p.elements[i];
+            if (!matches(row.radius,e.radius) || !(curve ? row.tsr == speed : matches(row.tsr,tsr)) ||
+                !matches(row.pitch_deg,p.pitch_deg) || row.blades != p.blades) {
+                throw std::invalid_argument("Incompatible tip correction radius, TSR, pitch or blade count");
+            }
+            if (!std::isfinite(row.axial) || row.axial <= 0 ||
+                !std::isfinite(row.tangential) || row.tangential <= 0) {
+                throw std::invalid_argument("Tip correction requires positive finite ratios");
+            }
+            if (curve) c.tip_curve.back().ratios.push_back({row.axial,row.tangential});
+            else {
+                e.axial_ratio = row.axial;
+                e.tangential_ratio = row.tangential;
+            }
+        }
     }
+    if (curve) update_tip_ratios(c.tip_curve,tsr,p.elements);
 }
 
 void check_paths(Config const& c)
@@ -220,6 +248,30 @@ void check_grid(Config& c)
 
 } // namespace
 
+void update_tip_ratios(std::vector<TipStation> const& curve, double tsr, std::vector<Element>& elements)
+{
+    // The parser has validated every station and its strip count. Never
+    // extrapolate to a stalled, reversed, or otherwise uncalibrated rotor.
+    double const low = curve.front().tsr;
+    double const high = curve.back().tsr;
+    // Allow roundoff when a table endpoint makes the TSR -> omega -> TSR round trip.
+    constexpr double eps = 8*std::numeric_limits<double>::epsilon();
+    if (!std::isfinite(tsr) || tsr <= 0 || tsr < low*(1-eps) || tsr > high*(1+eps)) {
+        throw std::invalid_argument("Rotor TSR outside actuator.tip_curve range");
+    }
+    tsr = std::clamp(tsr,low,high);
+    auto const upper = std::lower_bound(curve.begin()+1,curve.end(),tsr,
+        [](TipStation const& station, double value) { return station.tsr < value; });
+    auto const& left = upper[-1];
+    double const weight = (tsr-left.tsr)/(upper->tsr-left.tsr);
+    for (std::size_t i = 0; i < elements.size(); ++i) {
+        auto const& a = left.ratios[i];
+        auto const& b = upper->ratios[i];
+        elements[i].axial_ratio = (1-weight)*a[0]+weight*b[0];
+        elements[i].tangential_ratio = (1-weight)*a[1]+weight*b[1];
+    }
+}
+
 void check_travel(Config const& c, double omega)
 {
     if (c.model.model == Model::Disk) return;
@@ -244,8 +296,12 @@ Config read_config()
     scalar(pp,"radius",p.radius);
     scalar(pp,"hub_radius",p.hub_radius);
     bool const table = pp.contains("elements") || pp.contains("airfoils");
-    if (table) read_elements(pp,p);
-    else scalar(pp,"radial",p.radial);
+    if (table) {
+        read_elements(pp,p);
+        scalar(pp,"subdivisions",p.subdivisions);
+    } else {
+        scalar(pp,"radial",p.radial);
+    }
     if (p.model == Model::Disk) scalar(pp,"azimuthal",p.azimuthal);
     if (p.model == Model::Disk && !table) {
         std::string curve;
@@ -283,6 +339,10 @@ Config read_config()
     scalar(pp,"projection_tolerance",c.flow.projection_tolerance);
     scalar(pp,"projection_max_iterations",c.flow.projection_max_iterations);
     c.flow.persistent_increment = true;
+    std::string advection = "upwind";
+    scalar(pp,"advection",advection);
+    if (advection == "mc") c.flow.limited_advection = true;
+    else if (advection != "upwind") throw std::invalid_argument("actuator.advection must be upwind or mc");
     c.rotor = {true,p.center,0,3,0};
     scalar(pp,"angle",c.rotor.angle);
     scalar(pp,"omega",c.rotor.omega);
@@ -300,6 +360,12 @@ Config read_config()
         throw std::invalid_argument("actuator.coupling must be explicit or predict_correct");
     }
     scalar(pp,"plot_interval",c.plot_interval);
+    int vortex = 0;
+    scalar(pp,"plot_vortex",vortex);
+    if (vortex < 0 || vortex > 1 || (vortex && c.plot_interval <= 0)) {
+        throw std::invalid_argument("actuator.plot_vortex must be 0 or 1 and requires plot output when enabled");
+    }
+    c.plot_vortex = vortex == 1;
     scalar(pp,"plot_dir",c.plot_dir);
     scalar(pp,"output",c.output);
     scalar(pp,"checkpoint",c.checkpoint);
@@ -349,6 +415,14 @@ std::string signature(Config const& c)
     // Leave the v1 key byte-for-byte identical for existing checkpoints.
     if (c.kernel_width != 0) key << " width " << c.kernel_width;
     if (c.correct_loads) key << " predict-correct-v1";
+    if (p.subdivisions != 1) key << " subdivisions " << p.subdivisions;
+    if (!c.tip_curve.empty()) {
+        key << " tip-curve-v1 " << c.tip_curve.size() << ' ' << p.elements.size();
+        for (auto const& station : c.tip_curve) {
+            key << ' ' << station.tsr;
+            for (auto const& pair : station.ratios) key << ' ' << pair[0] << ' ' << pair[1];
+        }
+    }
     if (!p.elements.empty()) {
         key << " elements-v1 " << p.elements.size();
         for (auto const& e : p.elements) {

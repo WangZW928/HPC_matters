@@ -68,6 +68,9 @@ struct Parameters {
     std::vector<Element> elements;
     // Increasing angle in degrees, covering [-180,180] in each table.
     std::vector<std::vector<Polar>> airfoils;
+    // Composite midpoint integration within each tabulated strip. The strip's
+    // chord, twist, airfoil and velocity multipliers remain piecewise constant.
+    int subdivisions = 1;
 };
 
 struct Loading {

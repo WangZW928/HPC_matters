@@ -93,6 +93,8 @@ struct AdvanceOptions {
     bool wall_extrapolation = false; // Experimental solid-neighbor trace for explicit diffusion.
     // First triangle load sample in projected cell widths, in [1, 2].
     double load_offset = default_load_offset;
+    // Monotonized central face reconstruction for the all-fluid Cartesian advance.
+    bool limited_advection = false;
 };
 
 struct MomentumBudget {

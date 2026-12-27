@@ -19,6 +19,7 @@
 #include "AVWiSIBWallFunction.H"
 #include "AVWiSIBSurfaceObserver.H"
 
+#include <AMReX_Algorithm.H>
 #include <AMReX_Arena.H>
 #include <AMReX_BaseFab.H>
 #include <AMReX_BoxIterator.H>
@@ -154,6 +155,38 @@ struct State {
 FaceViews face_views(FaceFlux const& flux, amrex::MFIter const& mfi)
 {
     return {flux[0].const_array(mfi),flux[1].const_array(mfi),flux[2].const_array(mfi)};
+}
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real limited_momentum_flux(amrex::Array4<Real const> const& u, IntVect const& face,
+                           int d, int n, Real speed, Real dt_over_dx,
+                           IntVect const& lo, IntVect const& hi) noexcept
+{
+    static_assert(image_radius >= 2);
+    if (speed == 0) return 0;
+    auto upwind = face;
+    const int direction = speed > 0 ? 1 : -1;
+    if (direction > 0) --upwind[d];
+    const Real center = u(upwind,n);
+    // Use the same upwind stencil for both cells sharing the face. Only z
+    // has periodic halos. Fall back to donor flux at the physical edges.
+    if (d != 2 && (upwind[d] <= lo[d] || upwind[d] >= hi[d])) return speed*center;
+    const Real courant = (direction*speed)*dt_over_dx;
+    if (courant >= 1) return speed*center;
+
+    auto lower = upwind, upper = upwind;
+    --lower[d];
+    ++upper[d];
+    const Real backward = center - u(lower,n);
+    const Real forward = u(upper,n) - center;
+    const Real centered = Real(0.5)*(backward + forward);
+    Real slope = 0;
+    if (backward > 0 && forward > 0) {
+        slope = amrex::min(centered,amrex::min(2*backward,2*forward));
+    } else if (backward < 0 && forward < 0) {
+        slope = amrex::max(centered,amrex::max(2*backward,2*forward));
+    }
+    return speed*(center + Real(0.5)*direction*(Real(1)-courant)*slope);
 }
 
 void upload(std::vector<Interpolation> const& host, amrex::Gpu::DeviceVector<Interpolation>& device)
@@ -394,6 +427,9 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("IBM advance requires a complete Cartesian level with periodic z");
     }
     bool const all_fluid = bodies.empty() && allow_empty;
+    if (options.limited_advection && (!all_fluid || options.legacy_regular || options.legacy_cn)) {
+        throw std::invalid_argument("MC advection requires the standard all-fluid Cartesian advance");
+    }
     if (all_fluid &&
         (options.stationary_increment || options.wallfunction || options.load_offset != default_load_offset)) {
         throw std::invalid_argument("All-fluid IBM advance requires standard projection without wall options");
@@ -1200,6 +1236,7 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
     const int x_low = lo[0];
     const auto inv_dx = inv_spacing;
     const auto face_area = area;
+    const bool limited_advection = options.limited_advection;
     bool const sweeping = sweep_active(geometry_plan);
     for (amrex::MFIter mfi(predicted); mfi.isValid(); ++mfi) {
         const auto wall = walls.view(mfi);
@@ -1243,6 +1280,9 @@ void detail::AdvanceImpl::predict_momentum(GeometryPlan const& geometry_plan, Wa
                         }
                     } else if (d == 0 && side < 0 && i == x_low) {
                         momentum_flux = n == 0 ? inlet*inlet : Real(0);
+                    } else if (limited_advection) {
+                        const Real speed = old_flux[d](face)/face_area[d];
+                        momentum_flux = limited_momentum_flux(u,face,d,n,speed,dt*inv_dx[d],lo,hi);
                     } else {
                         // Reuse the accepted normal flux on surviving fluid faces.
                         // A newly opened face has no accepted fluid advector.

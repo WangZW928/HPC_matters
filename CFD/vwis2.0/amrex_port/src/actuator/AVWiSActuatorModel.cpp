@@ -206,7 +206,18 @@ void for_blade_elements(Parameters const& p, double angle, Visit visit)
                 visit_element(blade_element(p,p.hub_radius+(strip+0.5)*dr,dr));
             }
         } else {
-            for (auto const& element : p.elements) visit_element(element);
+            for (auto const& strip : p.elements) {
+                if (p.subdivisions == 1) {
+                    visit_element(strip);
+                    continue;
+                }
+                Element sample = strip;
+                sample.width = strip.width/p.subdivisions;
+                for (int j = 0; j < p.subdivisions; ++j) {
+                    sample.radius = strip.radius+(j+0.5-0.5*p.subdivisions)*sample.width;
+                    visit_element(sample);
+                }
+            }
         }
     }
 }
@@ -232,11 +243,15 @@ void add_force(Loading& result, Vec const& force, Vec const& velocity)
 
 int radial_count(Parameters const& p)
 {
-    if (p.elements.empty()) return p.radial;
-    if (p.elements.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (p.elements.empty()) {
+        if (p.subdivisions != 1) throw std::invalid_argument("Subdivisions require tabulated blade elements");
+        return p.radial;
+    }
+    if (p.subdivisions < 1 ||
+        p.elements.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()/p.subdivisions)) {
         throw std::invalid_argument("Actuator blade element count exceeds the radial count limit");
     }
-    return static_cast<int>(p.elements.size());
+    return static_cast<int>(p.elements.size())*p.subdivisions;
 }
 
 double max_chord(Parameters const& p)

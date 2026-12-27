@@ -9,6 +9,7 @@ import subprocess
 import numpy as np
 
 from actuator_audit import CASES, GRID, MODELS, check, history
+from actuator_bem import run_preprocessor
 from actuator_reference import GRID as REFERENCE_GRID, NREL_CASE, SHAFT
 from regular_translation_restart import field
 
@@ -19,7 +20,10 @@ def main():
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=2)
     parser.add_argument("--nrel", action="store_true", help="NREL elements, physical kernel and corrected shaft")
+    parser.add_argument("--wake", action="store_true", help="add MC transport, refined strips and TSR table to --nrel")
     args = parser.parse_args()
+    if args.wake and not args.nrel:
+        parser.error("--wake requires --nrel")
     root = args.work.resolve()
     root.mkdir(exist_ok=False)
     limits = {"Velocity": 1.e-9, "Pressure": 1.e-8, "Fx": 1.e-10, "Fy": 1.e-10, "Fz": 1.e-10,
@@ -27,6 +31,8 @@ def main():
     result = {}
     grid = REFERENCE_GRID if args.nrel else GRID
     scales = {}
+    if args.wake:
+        run_preprocessor("--case", NREL_CASE, "--out", root / "bem", "--tsr-grid", 6, 7, 8, 9)
     if args.nrel:
         # Compare dimensional loads against fixed inlet scales. This also
         # handles the almost-zero transverse resultant on the initial disk.
@@ -46,6 +52,8 @@ def main():
             control = dict(model=model, n_cell=" ".join(map(str, grid)), kernel_width=24,
                            projection_tolerance=1.e-14,
                            elements=NREL_CASE / "elements.dat", airfoils=NREL_CASE / "airfoils.dat", **SHAFT)
+            if args.wake:
+                control.update(advection="mc", subdivisions=3, tip_curve=root / "bem" / "tip_curve.dat")
         else:
             inputs = CASES / (model+".in")
             control = dict(inertia=0.4, generator_damping=0.02, applied_torque=-0.01)
