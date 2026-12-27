@@ -26,6 +26,8 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 
 ## 浸入边界回归
 
+[致动模型](../cases/actuator/README.md)的四项检查纳入 `avwis_ibm_checks`。用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_actuator_' --output-on-failure --no-tests=error` 可单独核对气动力、网格传力、体力推进和应用。带 NumPy 的[逐格验证和跨后端续算](../../_Docs/verification/三种致动模型与转轴反馈.md#复算方法)另行执行。
+
 日常回归和物理验收分开进行。[设计复核](../../_Docs/verification/IBM设计与代码风格复核.md)列出后端、进程数和旧版检查点对照。另可复算[等比网格阻力](../../_Docs/verification/浸入边界载荷加密.md#扩大加密范围后阻力差是否下降)、[换向步六阶段动量](../../_Docs/verification/平移圆柱动量与功.md#如何复算)和[六周期振子](../../_Docs/verification/IBM与FSI移植记录.md#受力圆柱的六周期响应)。
 
 `avwis_ibm_checks` 负责构建可执行文件。下面先列出本次配置已注册的用例，再用 CTest 运行。只看最短的入门验证时，可把最后一行的正则改成 `^avwis_ibm_(cylinder|fsi|rotor|structure)$`。
