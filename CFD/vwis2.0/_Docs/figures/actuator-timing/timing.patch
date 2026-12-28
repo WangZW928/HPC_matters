@@ -1,0 +1,68 @@
+--- a/amrex_port/applications/actuator/AVWiSActuatorFlow.cpp
++++ b/amrex_port/applications/actuator/AVWiSActuatorFlow.cpp
+@@ -4,6 +4,7 @@
+ #include "AVWiSIBShaft.H"
+
+ #include <AMReX.H>
++#include <AMReX_Gpu.H>
+ #include <AMReX_ParallelDescriptor.H>
+ #include <AMReX_PlotFileUtil.H>
+ #include <AMReX_Print.H>
+@@ -171,7 +172,24 @@
+     amrex::RealBox const physical({c.lo[0],c.lo[1],c.lo[2]},{c.hi[0],c.hi[1],c.hi[2]});
+     amrex::Geometry const geometry(domain,&physical,0,amrex::Array<int,3>{0,0,1}.data());
+     amrex::BoxArray boxes(domain);
+-    boxes.maxSize(c.max_grid_size);
++    namespace pd = amrex::ParallelDescriptor;
++    if (pd::NProcs() == 128) {
++        boxes.maxSize(amrex::IntVect(n[0]/8,n[1]/4,n[2]/4));
++    } else if (pd::NProcs() == 32) {
++        boxes.maxSize(amrex::IntVect(n[0]/8,n[1]/2,n[2]/2));
++    } else {
++        boxes.maxSize(c.max_grid_size);
++    }
+     amrex::DistributionMapping const distribution(boxes);
++    amrex::Long local_cells = 0;
++    for (int i = 0; i < boxes.size(); ++i) {
++        if (distribution[i] == pd::MyProc()) local_cells += boxes[i].numPts();
++    }
++    if (local_cells*pd::NProcs() != domain.numPts()) {
++        throw std::runtime_error("Unequal active rank volumes in benchmark");
++    }
++    amrex::Print() << "BENCH ranks " << pd::NProcs() << " boxes " << boxes.size()
++                   << " cells_per_rank " << local_cells << '\n';
++    double begin = 0.;
+     ibm::Advance flow(geometry,boxes,distribution,c.flow);
+     amrex::MultiFab acceleration(boxes,distribution,3,0);
+@@ -203,8 +221,30 @@
+                           (step%c.plot_interval == 0 || step == c.steps);
+         if (step < c.steps || plot) source.spread(load,acceleration);
+         if (emit) history.append(row(c,step,shaft,load,report.projection));
+-        if (plot) write_plot(c,step,geometry,flow,acceleration);
++        amrex::Gpu::streamSynchronize();
++        if (step > start) {
++            double elapsed = pd::second()-begin;
++            pd::ReduceRealMax(elapsed);
++            if (pd::IOProcessor()) {
++                std::printf("ADVANCE %d %.9f %d\n",step,elapsed,int(report.projection.iterations));
++                std::fflush(stdout);
++            }
++        }
++        if (plot) {
++            pd::Barrier();
++            double const before = pd::second();
++            write_plot(c,step,geometry,flow,acceleration);
++            amrex::Gpu::streamSynchronize();
++            double elapsed = pd::second()-before;
++            pd::ReduceRealMax(elapsed);
++            if (pd::IOProcessor()) {
++                std::printf("PLOT %d %.9f\n",step,elapsed);
++                std::fflush(stdout);
++            }
++        }
+         if (step == c.steps) break;
++        pd::Barrier();
++        begin = pd::second();
+
+         auto next = next_shaft(c,rotor,step,load.torque);
+         if (c.correct_loads) {
