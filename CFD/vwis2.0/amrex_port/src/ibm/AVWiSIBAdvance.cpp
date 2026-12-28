@@ -18,6 +18,9 @@
 #include "AVWiSIBWall.H"
 #include "AVWiSIBWallFunction.H"
 #include "AVWiSIBSurfaceObserver.H"
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+#include "AVWiSIBTensorPressure.H"
+#endif
 
 #include <AMReX_Algorithm.H>
 #include <AMReX_Arena.H>
@@ -404,6 +407,9 @@ struct detail::AdvanceImpl {
     State candidate;
     FaceFlux mobility;
     FaceFlux budget_flux;
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+    std::unique_ptr<TensorPressure> tensor;
+#endif
     MultiFab start;
     MultiFab predicted;
     MultiFab mirrored_start; // Trial scratch for persistent increments with rotor reaction.
@@ -427,6 +433,17 @@ detail::AdvanceImpl::AdvanceImpl(amrex::Geometry const& grid, amrex::BoxArray co
         throw std::invalid_argument("IBM advance requires a complete Cartesian level with periodic z");
     }
     bool const all_fluid = bodies.empty() && allow_empty;
+    if (options.tensor_pressure) {
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+        if (!all_fluid || options.legacy_regular || options.legacy_cn || options.mirror_remap ||
+            cells.size() != 1 || amrex::ParallelDescriptor::NProcs() != 1) {
+            throw std::invalid_argument("Tensor pressure requires all-fluid Cartesian flow on one rank and one box");
+        }
+        tensor = std::make_unique<TensorPressure>();
+#else
+        throw std::invalid_argument("Tensor pressure requires a CUDA build with AVWIS_IBM_TENSOR_PRESSURE");
+#endif
+    }
     if (options.limited_advection && (!all_fluid || options.legacy_regular || options.legacy_cn)) {
         throw std::invalid_argument("MC advection requires the standard all-fluid Cartesian advance");
     }
@@ -1870,10 +1887,14 @@ AdvanceReport detail::AdvanceImpl::step(bool initialize, double dt, Motions moti
         } else {
             candidate.pressure.setVal(0);
         }
+        TensorPressure* direct = nullptr;
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+        direct = tensor.get();
+#endif
         report.projection = project_bodies(geometry,geometry_plan.tags,candidate.flux,candidate.pressure,
                                            walls,dt,options.projection_tolerance,
                                            options.projection_max_iterations,geometry_plan.cuts.get(),
-                                           options.mirror_remap ? &mobility : nullptr,metric);
+                                           options.mirror_remap ? &mobility : nullptr,metric,direct);
         reconstruct(geometry_plan,walls);
         if (budget.recorded) {
             budget.projected = projected_momentum(geometry_plan.tags,candidate.velocity,spacing);

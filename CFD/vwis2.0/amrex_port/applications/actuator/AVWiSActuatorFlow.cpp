@@ -199,7 +199,8 @@ void run()
         auto const& rotor = shaft.rotor;
         auto const load = source.sample(rotor,flow.velocity());
         bool const emit = step != start || c.restart.empty();
-        bool const plot = emit && c.plot_interval && (step%c.plot_interval == 0 || step == c.steps);
+        bool const plot = emit && c.plot_interval && step >= c.plot_start &&
+                          (step%c.plot_interval == 0 || step == c.steps);
         if (step < c.steps || plot) source.spread(load,acceleration);
         if (emit) history.append(row(c,step,shaft,load,report.projection));
         if (plot) write_plot(c,step,geometry,flow,acceleration);
@@ -245,6 +246,7 @@ int main(int argc, char** argv)
                       "Use actuator.elements with actuator.airfoils for tabulated blade elements.\n"
                       "Optional actuator.coupling=predict_correct averages both load endpoints.\n"
                       "Use actuator.advection=mc for limited transport, actuator.plot_vortex=1 for curl and Q.\n"
+                      "Optional pressure_solver=tensor needs CUDA, one rank and a single box.\n"
                       "For variable shaft speed supply actuator.tip_curve with tabulated elements.");
             return 0;
         }

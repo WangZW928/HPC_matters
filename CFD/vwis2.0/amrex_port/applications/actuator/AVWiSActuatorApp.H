@@ -31,6 +31,7 @@ struct Config {
     std::vector<TipStation> tip_curve;
     double sweep_radius = 0;
     int plot_interval = 0;
+    int plot_start = 0;
     bool plot_vortex = false;
     std::string plot_dir;
     std::string output;

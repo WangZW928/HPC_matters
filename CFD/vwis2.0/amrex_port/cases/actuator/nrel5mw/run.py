@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+import hashlib
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -47,19 +49,27 @@ def main():
     domain.add_argument("--focus", action="store_true", help="3D x 2D x 2D near-wake sensitivity test")
     p.add_argument("--subdivisions", type=int, default=1, help="radial samples per tabulated strip")
     p.add_argument("--advection", choices=("upwind", "mc"), default="upwind")
+    p.add_argument("--pressure-solver", choices=("cg", "tensor"), default="cg",
+                   help="tensor requires a CUDA build, one rank and one box")
     p.add_argument("--kernel-width", type=float, default=0., help="physical spline scale in metres (0 = grid)")
     p.add_argument("--coupling", choices=("predict_correct", "explicit"), default="predict_correct")
     p.add_argument("--tip", action="store_true", help="apply the paired BEM velocity ratios")
     p.add_argument("--plot", action="store_true", help="write the initial and final AMReX plotfiles")
     p.add_argument("--vortex", action="store_true", help="write plotfiles including curl and Q")
     p.add_argument("--plot-interval", type=int, help="also output every N steps")
+    p.add_argument("--final-only", action="store_true", help="save only the last plotfile")
     args = p.parse_args()
     n = args.cells_per_diameter
+    if args.final_only and args.plot_interval is not None:
+        p.error("--final-only and --plot-interval cannot be combined")
     if (min(args.ranks, args.turns, args.steps_per_turn, args.subdivisions) < 1 or
             (args.plot_interval is not None and args.plot_interval < 1) or n < 4 or args.max_grid_size < 4 or
             not math.isfinite(args.kernel_width) or args.kernel_width < 0 or
             0 < args.kernel_width < 126/n or args.steps_per_turn < math.ceil(1.001*math.pi*n)):
         p.error("invalid counts, kernel narrower than one cell or excessive tip travel")
+    shape = (3, 2, 2) if args.focus else (8, 6, 6) if args.wide else (4, 3, 3)
+    if args.pressure_solver == "tensor" and (args.ranks != 1 or args.max_grid_size < max(shape)*n):
+        p.error("tensor requires one rank and --max-grid-size at least the length of the longest axis")
     out = args.out.resolve()
     exe = args.exe.resolve(strict=True)
     out.mkdir(parents=True, exist_ok=False)
@@ -72,14 +82,23 @@ def main():
         subprocess.run([sys.executable, "-B", str(CASE / "bem.py"), "--case", str(CASE),
                         "--out", str(out / "bem")], check=True)
         options["tip_ratios"] = out / "bem" / "tip_ratios.dat"
-    shape = (3, 2, 2) if args.focus else (8, 6, 6) if args.wide else (4, 3, 3)
+    if args.pressure_solver == "tensor":
+        options["pressure_solver"] = "tensor"
+    # Preserve content identities even if a later run uses different table paths.
+    inputs = [CASE / "rotor.in", options["elements"], options["airfoils"]]
+    if args.tip:
+        inputs.append(options["tip_ratios"])
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
+    (out / "inputs.json").write_text(json.dumps(hashes, indent=2, sort_keys=True)+"\n")
     options["n_cell"] = " ".join(str(i*n) for i in shape)
     if args.wide:
         options.update(prob_lo="-378 -378 -378", prob_hi="630 378 378")
     if args.focus:
         options.update(prob_lo="-126 -126 -126", prob_hi="252 126 126", projection_max_iterations=2400)
-    if args.plot or args.vortex or args.plot_interval:
+    if args.plot or args.vortex or args.plot_interval or args.final_only:
         options.update(plot_interval=args.plot_interval or options["steps"], plot_vortex=int(args.vortex))
+        if args.final_only:
+            options["plot_start"] = options["steps"]
     results = []
     for model in MODELS if args.model == "all" else (args.model,):
         options.update(model=model, output=model+".csv")
@@ -99,6 +118,7 @@ def main():
                           width_m=args.kernel_width or 126/n, wide=int(args.wide),
                           steps_per_turn=args.steps_per_turn, coupling=args.coupling, **row,
                           focus=int(args.focus), advection=args.advection, subdivisions=args.subdivisions)
+            result["pressure_solver"] = args.pressure_solver
             results.append(result)
             print(model, "turn", row["turn"], "Ct", row["ct"], "Cp", row["cp"], flush=True)
     with (out / "turns.csv").open("x", newline="") as stream:

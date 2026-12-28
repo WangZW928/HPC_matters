@@ -24,7 +24,16 @@ set(AVWIS_IBM_SOURCES
     src/ibm/AVWiSIBCheckpoint.cpp
     src/ibm/AVWiSIBLegacyFaceLoads.cpp
     src/ibm/AVWiSIBLoads.cpp)
+option(AVWIS_IBM_TENSOR_PRESSURE "Enable the single-box CUDA pressure solver for actuator flows" ${AMReX_CUDA})
+if (AVWIS_IBM_TENSOR_PRESSURE AND AMReX_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    list(APPEND AVWIS_IBM_SOURCES src/ibm/AVWiSIBTensorPressure.cpp)
+endif()
 add_library(avwis_ibm STATIC ${AVWIS_IBM_SOURCES})
+if (AVWIS_IBM_TENSOR_PRESSURE AND AMReX_CUDA)
+    target_link_libraries(avwis_ibm PRIVATE CUDA::cublas)
+    target_compile_definitions(avwis_ibm PRIVATE AVWIS_USE_TENSOR_PRESSURE)
+endif()
 target_include_directories(avwis_ibm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ibm)
 target_link_libraries(avwis_ibm PUBLIC AMReX::amrex avwis_metric)
 target_compile_features(avwis_ibm PUBLIC cxx_std_17)
@@ -76,6 +85,14 @@ if (BUILD_TESTING)
     avwis_ibm_test(avwis_ibm_actuator_transfer tests/ibm/ActuatorTransfer.cpp)
     target_link_libraries(avwis_ibm_actuator_transfer PRIVATE avwis_actuator)
     avwis_ibm_test(avwis_ibm_actuator_advance tests/ibm/ActuatorAdvance.cpp)
+    if (AVWIS_IBM_TENSOR_PRESSURE AND AMReX_CUDA)
+        avwis_ibm_test(avwis_ibm_tensor_pressure tests/ibm/TensorPressure.cpp)
+        target_compile_definitions(avwis_ibm_tensor_pressure PRIVATE AVWIS_USE_TENSOR_PRESSURE)
+        add_test(NAME avwis_ibm_actuator_tensor
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ibm/actuator_tensor_audit.py"
+                --exe $<TARGET_FILE:avwis_actuator_flow> --work-root "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(avwis_ibm_actuator_tensor PROPERTIES TIMEOUT 240)
+    endif()
     avwis_ibm_test(avwis_ibm_actuator_vortex tests/ibm/ActuatorVortex.cpp)
     target_link_libraries(avwis_ibm_actuator_vortex PRIVATE avwis_actuator)
     add_test(NAME avwis_ibm_actuator_wake

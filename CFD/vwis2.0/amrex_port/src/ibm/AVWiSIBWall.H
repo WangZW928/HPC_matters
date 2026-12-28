@@ -141,6 +141,8 @@ struct WallTable {
     amrex::iMultiFab const* owner;
 };
 
+class TensorPressure;
+
 // Optional dimensionless face mobility is the inverse diagonal of the
 // implicit mirror term. The provisional flux must use the same scaling.
 // Values in (0,1] are required on a single-component face layout.
@@ -149,7 +151,8 @@ ProjectionReport project_bodies(amrex::Geometry const& geometry, amrex::MultiFab
                                 WallTable const& walls, double dt, double tolerance,
                                 int max_iterations, amrex::iMultiFab const* cuts = nullptr,
                                 amrex::Array<amrex::MultiFab,3> const* mobility = nullptr,
-                                MetricData const* stationary_metric = nullptr);
+                                MetricData const* stationary_metric = nullptr,
+                                TensorPressure* tensor = nullptr);
 
 } // namespace avwis::ibm::detail
 #endif

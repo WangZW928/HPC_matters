@@ -95,6 +95,8 @@ struct AdvanceOptions {
     double load_offset = default_load_offset;
     // Monotonized central face reconstruction for the all-fluid Cartesian advance.
     bool limited_advection = false;
+    // Direct diagonalization for one CUDA rank, one box and no immersed walls.
+    bool tensor_pressure = false;
 };
 
 struct MomentumBudget {

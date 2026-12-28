@@ -338,6 +338,12 @@ Config read_config()
     scalar(pp,"viscosity",c.flow.viscosity);
     scalar(pp,"projection_tolerance",c.flow.projection_tolerance);
     scalar(pp,"projection_max_iterations",c.flow.projection_max_iterations);
+    std::string pressure_solver = "cg";
+    scalar(pp,"pressure_solver",pressure_solver);
+    if (pressure_solver == "tensor") c.flow.tensor_pressure = true;
+    else if (pressure_solver != "cg") {
+        throw std::invalid_argument("actuator.pressure_solver must be cg or tensor");
+    }
     c.flow.persistent_increment = true;
     std::string advection = "upwind";
     scalar(pp,"advection",advection);
@@ -360,6 +366,10 @@ Config read_config()
         throw std::invalid_argument("actuator.coupling must be explicit or predict_correct");
     }
     scalar(pp,"plot_interval",c.plot_interval);
+    scalar(pp,"plot_start",c.plot_start);
+    if (c.plot_start < 0 || c.plot_start > c.steps || (c.plot_start && !c.plot_interval)) {
+        throw std::invalid_argument("actuator.plot_start must lie within the run and needs plot output");
+    }
     int vortex = 0;
     scalar(pp,"plot_vortex",vortex);
     if (vortex < 0 || vortex > 1 || (vortex && c.plot_interval <= 0)) {

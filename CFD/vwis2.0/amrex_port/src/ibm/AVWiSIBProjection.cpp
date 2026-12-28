@@ -1,6 +1,9 @@
 #include "AVWiSIBProjection.H"
 #include "AVWiSIBRegularProjection.H"
 #include "AVWiSIBWall.H"
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+#include "AVWiSIBTensorPressure.H"
+#endif
 #include "AVWiSMetricData.H"
 
 #include <AMReX_Gpu.H>
@@ -35,7 +38,7 @@ struct Grid {
 Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
               Faces const& flux, MultiFab const& pressure,
               std::vector<detail::WallField> const& walls, double dt,
-              double tolerance, int max_iterations)
+              double tolerance, int max_iterations, bool all_fluid = false)
 {
     auto const& domain = geometry.Domain();
     if (geometry.Coord() != amrex::CoordSys::cartesian || !domain.ok() ||
@@ -111,7 +114,7 @@ Grid validate(amrex::Geometry const& geometry, MultiFab const& tags,
             Real const tag = mask(i,j,k);
             bool const physical_edge = i == grid.low[0] || i == grid.high[0] ||
                                        j == grid.low[1] || j == grid.high[1];
-            return {tag != 0 && tag != 1 && (tag != 3 || physical_edge)};
+            return {tag != 0 && (all_fluid || (tag != 1 && (tag != 3 || physical_edge)))};
         });
     }
     int invalid = amrex::get<0>(data.value());
@@ -526,7 +529,8 @@ void solve_pressure(MultiFab const& tags, Grid const& grid, amrex::Periodicity c
                     Faces& flux, MultiFab& pressure, Faces const& base, Faces const& conductance,
                     double tolerance, int max_iterations, ProjectionReport& report,
                     detail::RegularReport* probe, detail::WallTable const* walls,
-                    amrex::iMultiFab const* cuts, MetricData const* metric)
+                    amrex::iMultiFab const* cuts, MetricData const* metric,
+                    detail::TensorPressure* tensor = nullptr)
 {
     auto const& cells = tags.boxArray();
     auto const& distribution = tags.DistributionMap();
@@ -554,12 +558,6 @@ void solve_pressure(MultiFab const& tags, Grid const& grid, amrex::Periodicity c
         for (int d = 0; d < 3; ++d) {
             corrected[d].define(flux[d].boxArray(),distribution,1,0);
         }
-        MultiFab inverse_diagonal(cells,distribution,1,0);
-        MultiFab preconditioned(cells,distribution,1,0);
-        MultiFab direction(cells,distribution,1,1);
-        MultiFab product(cells,distribution,1,0);
-        set_inverse_diagonal(conductance,inverse_diagonal);
-
         int audited_iteration = 0;
         auto audit = [&] {
             if (probe) fix_gauge(tags,p,probe->active_cells);
@@ -568,39 +566,57 @@ void solve_pressure(MultiFab const& tags, Grid const& grid, amrex::Periodicity c
             audited_iteration = report.iterations;
         };
 
-        Real previous = 0;
-        while (report.iterations < max_iterations) {
-            MultiFab::Copy(preconditioned,residual,0,0,1,0);
-            MultiFab::Multiply(preconditioned,inverse_diagonal,0,0,1,0);
-            Real const rho = MultiFab::Dot(residual,0,preconditioned,0,1,0);
-            if (!std::isfinite(rho) || rho <= 0) break;
-            if (previous == 0) {
-                MultiFab::Copy(direction,preconditioned,0,0,1,0);
-            } else {
-                Real const beta = rho/previous;
-                if (!std::isfinite(beta)) break;
-                MultiFab::Xpay(direction,beta,preconditioned,0,0,1,0);
+        if (tensor) {
+#ifdef AVWIS_USE_TENSOR_PRESSURE
+            tensor->solve(residual,p,grid.conductance);
+            report.iterations = 1;
+            // Recompute physical divergence from the actual corrected faces.
+            // Neither solver may publish pressure or flux before this check.
+            audit();
+#else
+            throw std::logic_error("Tensor pressure unavailable in this build");
+#endif
+        } else {
+            MultiFab inverse_diagonal(cells,distribution,1,0);
+            MultiFab preconditioned(cells,distribution,1,0);
+            MultiFab direction(cells,distribution,1,1);
+            MultiFab product(cells,distribution,1,0);
+            set_inverse_diagonal(conductance,inverse_diagonal);
+
+            Real previous = 0;
+            while (report.iterations < max_iterations) {
+                MultiFab::Copy(preconditioned,residual,0,0,1,0);
+                MultiFab::Multiply(preconditioned,inverse_diagonal,0,0,1,0);
+                Real const rho = MultiFab::Dot(residual,0,preconditioned,0,1,0);
+                if (!std::isfinite(rho) || rho <= 0) break;
+                if (previous == 0) {
+                    MultiFab::Copy(direction,preconditioned,0,0,1,0);
+                } else {
+                    Real const beta = rho/previous;
+                    if (!std::isfinite(beta)) break;
+                    MultiFab::Xpay(direction,beta,preconditioned,0,0,1,0);
+                }
+
+                apply_pressure(direction,conductance,grid,period,product);
+                Real const curvature = MultiFab::Dot(direction,0,product,0,1,0);
+                if (!std::isfinite(curvature) || curvature <= 0) break;
+                Real const alpha = rho/curvature;
+                if (!std::isfinite(alpha) || alpha <= 0) break;
+                MultiFab::Saxpy(p,alpha,direction,0,0,1,0);
+                MultiFab::Saxpy(residual,-alpha,product,0,0,1,0);
+                ++report.iterations;
+                previous = rho;
+
+                if (divergence_norm(residual,grid,metric) <= tolerance) {
+                    audit();
+                    if (report.divergence <= tolerance || !std::isfinite(report.divergence)) break;
+                    // Restart CG with the true residual after losing recursive accuracy.
+                    previous = 0;
+                }
             }
 
-            apply_pressure(direction,conductance,grid,period,product);
-            Real const curvature = MultiFab::Dot(direction,0,product,0,1,0);
-            if (!std::isfinite(curvature) || curvature <= 0) break;
-            Real const alpha = rho/curvature;
-            if (!std::isfinite(alpha) || alpha <= 0) break;
-            MultiFab::Saxpy(p,alpha,direction,0,0,1,0);
-            MultiFab::Saxpy(residual,-alpha,product,0,0,1,0);
-            ++report.iterations;
-            previous = rho;
-
-            if (divergence_norm(residual,grid,metric) <= tolerance) {
-                audit();
-                if (report.divergence <= tolerance || !std::isfinite(report.divergence)) break;
-                // Restart CG with the true residual after losing recursive accuracy.
-                previous = 0;
-            }
+            if (audited_iteration != report.iterations) audit();
         }
-
-        if (audited_iteration != report.iterations) audit();
         if (!std::isfinite(report.divergence) || report.divergence > tolerance) {
             std::ostringstream message;
             message << "IBM projection did not converge in " << report.iterations
@@ -634,9 +650,12 @@ ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFa
                                         Faces& flux, MultiFab& pressure, WallTable const& walls,
                                         double dt, double tolerance, int max_iterations,
                                         amrex::iMultiFab const* cuts, Faces const* mobility,
-                                        MetricData const* metric)
+                                        MetricData const* metric, TensorPressure* tensor)
 {
-    auto const grid = validate(geometry,tags,flux,pressure,walls.host,dt,tolerance,max_iterations);
+    if (tensor && (metric || mobility || cuts || !walls.host.empty())) {
+        throw std::invalid_argument("Tensor pressure requires uniform Cartesian all-fluid coefficients");
+    }
+    auto const grid = validate(geometry,tags,flux,pressure,walls.host,dt,tolerance,max_iterations,tensor != nullptr);
     auto const& cells = tags.boxArray();
     auto const& distribution = tags.DistributionMap();
     auto const period = geometry.periodicity();
@@ -657,7 +676,7 @@ ProjectionReport detail::project_bodies(amrex::Geometry const& geometry, MultiFa
     prepare_faces(tags,flux,grid,walls,period,base,conductance,cuts,mobility,metric,dt);
     ProjectionReport report{};
     solve_pressure(tags,grid,period,flux,pressure,base,conductance,tolerance,max_iterations,
-                   report,nullptr,&walls,cuts,metric);
+                   report,nullptr,&walls,cuts,metric,tensor);
     return report;
 }
 
