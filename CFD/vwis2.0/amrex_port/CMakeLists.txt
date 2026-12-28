@@ -114,9 +114,15 @@ endif()
 
 include(cmake/Flow.cmake)
 
+# Keep the legacy command name in the build tree, next to the production drivers.
+configure_file(applications/vwis_control.py test_ COPYONLY
+    FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
 include(CTest)
 if (BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME avwis_control_options COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vwis_control.py" "${CMAKE_CURRENT_BINARY_DIR}/test_")
     # Shared by the flow and IBM suites. Registration must use the
     # interpreter selected by this build, independent of include order.
     execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"

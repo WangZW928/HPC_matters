@@ -6,6 +6,8 @@
 
 ## 选择程序
 
+已有 VWiS 算例的用户可以先看[如何沿用 `test_` 和 `control.dat`](../_Docs/04_编译与运行.md#按旧版方式启动)。[启动脚本](applications/vwis_control.py)只转换能对应的启动参数，实际计算仍由下表中的程序执行。对比旧版时先核对末步下标、网格和载荷时刻。
+
 | 可执行文件 | 输入与用途 | 直接相关的代码 |
 | --- | --- | --- |
 | `avwis_general_flow` | `avwis.*` 参数。一般曲线网格、动量和压力联合推进、CN 与 BDF2、LES | [流动算子](src/flow/)、[几何度量](src/geometry/) |

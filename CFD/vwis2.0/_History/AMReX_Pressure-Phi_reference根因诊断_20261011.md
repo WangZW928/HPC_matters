@@ -205,8 +205,8 @@ Box 大小与 tile 参数在每个 command JSON；本轮不是 CUDA-aware MPI �
 
 依据：[时间审计/M2 报告](./AMReX_C3_时间审计与M2拒绝契约_20261011.md)、
 [上一投影时间系数契约](./AMReX_P5-005_投影时间系数拒绝契约_20261011.md)、
-[生产时间推进](../amrex_port/src/AVWiSTime.cpp)、
-[生产投影](../amrex_port/src/AVWiSProjection.cpp)、
+[生产时间推进](../amrex_port/src/cartesian/AVWiSTime.cpp)、
+[生产投影](../amrex_port/src/cartesian/AVWiSProjection.cpp)、
 [新增 reference](../amrex_port/tests/contracts/AVWiSPressureReference.cpp)。
 
 最终保护复核：244 个基线文件中 233 个 SHA-256 不变，只有上述诊断接口、测试接入、

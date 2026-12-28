@@ -31,7 +31,7 @@ python3 -B "$example/plot.py" --raw "$example/raw" --out "$work/cycle.png"
 
 ## 从 Plotfile 重新取样
 
-按[圆柱命令](../../amrex_port/cases/ibm/README.md#在计算节点运行)生成 `out` 目录中的振荡轨迹及 `cycle/plt00016`。以下使用单进程 CPU 版 AMReX 安装前缀 `prefix` 与匹配的 C++17 编译器。[截面工具](extract_plane.cpp)按原文件的分盒和物理坐标提取数据，输出到新的工作目录。
+按[圆柱命令](../../amrex_port/cases/ibm/README.md#在计算节点运行圆柱)生成 `out` 目录中的振荡轨迹及 `cycle/plt00016`。以下使用单进程 CPU 版 AMReX 安装前缀 `prefix` 与匹配的 C++17 编译器。[截面工具](extract_plane.cpp)按原文件的分盒和物理坐标提取数据，输出到新的工作目录。
 
 ~~~bash
 example="$AVWIS_SOURCE/../run_cases/immersed_cylinder"

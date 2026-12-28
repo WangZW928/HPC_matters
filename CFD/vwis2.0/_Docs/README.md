@@ -6,14 +6,18 @@ AVWiS 使用 AMReX 的单层结构网格、分布式场和 CPU / GPU 执行接�
 
 ## 先选一个任务
 
+日常使用从三处开始。看[项目首页](../README.md#选择求解器)选程序，看[第 04 章](04_编译与运行.md)准备运行目录，看[第 07 章](07_算例与计算结果.md)查已有结果。复核具体数字再进入[专项验证](verification/README.md)。开发计划记录待验证问题，早期设计集中在[历史目录](../_History/README.md)。
+
 | 目标 | 建议顺序 |
 | --- | --- |
+| 沿用旧版命令 | [按旧版方式启动](04_编译与运行.md#按旧版方式启动) → [兼容参数](04_编译与运行.md#可以沿用的控制量) → [五组实算对照](04_编译与运行.md#两种启动方式的实算对照) → [与 PETSc 逐场对比](verification/静止圆柱原版动量.md) |
 | 看流场、了解可信范围 | [算例图解](07_算例与计算结果.md) → [通道图集](figures/full512/README.md) → [六条轨迹统计表](figures/full512/profiles/channel-summary.csv) |
 | 首次运行 | [远程构建](04_编译与运行.md#在远程计算节点运行) → [16 步压力波](04_编译与运行.md#运行一个可核验的算例) → [扭曲通道与重启](../amrex_port/README.md#原-vwis-时间积分与重启) |
 | 运行多卡平板通道 | [full512 输入和短测](../amrex_port/cases/full512/README.md) → [设备绑定与通信](06_湍流通道与DNS验证.md#多卡与跨节点续算) → [强弱扩展实测](05_可移植性与GPU优化分析.md#多卡强弱扩展) |
 | 检查几何、压力和边界 | [制造解](03_关键算法.md#三维制造解和空间加密) → [多块网格](verification/曲线网格与重启.md#共形多块与真实非正交网格) → [压力多重网格](verification/压力与局部守恒.md#分布式几何多重网格) → [入口与出口](verification/凸起通道.md) |
-| 复核 VWiS 的 IBM 和 FSI 移植 | [验收结果](verification/IBM与FSI移植记录.md#本轮交付与验收边界) → [原版行为与已知差异](verification/IBM与FSI移植记录.md#按原版入口检查移植范围) → [未通过的条件](verification/VWiS移植计划审核.md) |
-| 运行风力机模型 | [三叶片转子](../amrex_port/cases/ibm/README.md#三叶片转子) → [起转试验与开发计划](风力机开发计划.md) |
+| 复核 VWiS 的 IBM 和 FSI 移植 | [近期结果](07_算例与计算结果.md#受力圆柱与刚性转子) → [原版行为与已知差异](verification/IBM与FSI移植记录.md#按原版入口检查移植范围) → [未通过的条件](verification/VWiS移植计划审核.md) |
+| 算风轮载荷和近尾流 | [致动线、面、盘](../amrex_port/cases/actuator/README.md) → [NREL 5 MW](../amrex_port/cases/actuator/nrel5mw/README.md) → [叶尖涡和网格差异](verification/叶尖涡网格收敛.md) → [单节点耗时](verification/风轮算例单节点耗时.md) |
+| 算有厚度的叶片和转轴 | [三叶片转子](../amrex_port/cases/ibm/README.md#三叶片转子) → [表面功与反力矩功](verification/转轴强耦合与面约束分解.md) → [风力机计划](风力机开发计划.md) |
 | 计算浸入物体的升阻力 | [静止与振荡圆柱](../amrex_port/cases/ibm/README.md) → [镜像点、投影与载荷](09_浸入边界法.md) → [EB 对照](09_浸入边界法.md#与-amrex-eb-对照) |
 | 判断是否需要 AMR | [原版如何布点](08_局部加密与AMR.md#原版如何读取非均匀网格) → [单元数对比](08_局部加密与AMR.md#同一目标区需要多少单元) → [算例选择](08_局部加密与AMR.md#哪些算例值得尝试) |
 | 复演原 VWiS | [PETSc 兼容构建](../amrex_port/tests/legacy_replay/README.md) → [原生时间推进](verification/原生时间推进.md) → [逐步压降](verification/凸起通道.md#配对通道的逐步压力验证) |
