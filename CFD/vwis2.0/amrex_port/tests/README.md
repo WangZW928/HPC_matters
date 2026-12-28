@@ -26,7 +26,11 @@ ctest --test-dir "${AVWIS_BUILD:?}" --no-tests=error --output-on-failure \
 
 ## 浸入边界回归
 
-[致动模型](../cases/actuator/README.md)有八项检查。构建 `avwis_ibm_checks` 后，用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_actuator_' --output-on-failure --no-tests=error` 单独核对气动力、网格传力、体力推进、应用、叶素动量、NREL 风轮、涡量和变转速叶尖修正。
+[致动模型](../cases/actuator/README.md)有八项通用检查。构建 `avwis_ibm_checks` 后，用 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_actuator_' --output-on-failure --no-tests=error` 单独核对气动力、网格传力、体力推进、应用、叶素动量、NREL 风轮、涡量和变转速叶尖修正。
+
+启用 `AVWIS_IBM_TENSOR_PRESSURE` 的 CUDA 构建还应执行 `ctest --test-dir "$AVWIS_BUILD" -R '^avwis_ibm_(tensor_pressure|actuator_tensor)$' --output-on-failure --no-tests=error`。前者用独立差分模板构造右端项，后者对照三种风轮的 CG 结果，核查续算和失败处理。给 [actuator_tensor_audit.py](ibm/actuator_tensor_audit.py) 指定 `--exe "$AVWIS_BUILD/avwis_actuator_flow" --work-root "$AVWIS_RUN_ROOT" --fields`，还可用 NumPy 逐格核对末场 11 个分量。
+
+[网格收敛分析](ibm/actuator_convergence.py)需要 NumPy 和 SciPy。`--self-test` 覆盖共同截面插值、涡量符号、相位折回、弱信号、非等比加密及混用输入时的报错。[四档网格示例](../cases/actuator/nrel5mw/README.md#比较叶尖涡的网格差异)给出运行方法。
 
 带 NumPy 的[逐格验证和跨后端续算](../../_Docs/verification/三种致动模型与转轴反馈.md#复算方法)另行执行。[actuator_reference.py](ibm/actuator_reference.py) 的 `--fields` 核对网格合力、轴矩及功，[actuator_tip_audit.py](ibm/actuator_tip_audit.py) 的 `--fields` 从速度重算涡量与 Q。[actuator_restart.py](ibm/actuator_restart.py) 选 `--nrel --wake` 可同时检查限幅输运、展向细分、随转速变动的叶尖修正与跨后端续算。[厚叶片场](ibm/rotor_vortex.py)和[致动模型环带分析](ibm/actuator_vortex.py)各自支持 `--self-test`。参见[叶尖涡与变转速反馈](../../_Docs/verification/叶尖涡与变转速反馈.md)和[文献对照](../../_Docs/verification/NREL五兆瓦风轮与叶尖修正.md)。
 

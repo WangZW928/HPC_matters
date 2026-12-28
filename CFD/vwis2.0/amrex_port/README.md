@@ -29,6 +29,7 @@
 | `BUILD_TESTING` | ON | 启用 CTest、`avwis_contracts` 及验证驱动，包括 `avwis_nasa_bump_channel`。普通生产构建可关掉 |
 | `AVWIS_BUILD_CHANNEL` | ON | 在双精度 CPU 或 CUDA 构建中提供两种通道程序。设为 OFF 可省去两套专用驱动和它们的运行测试 |
 | `AVWIS_BUILD_IBM` | ON | 构建双精度 CPU 或 CUDA 浸入边界和致动模型程序。开启测试且 CPU 依赖支持 EB 时，另有独立的 EB 圆柱对照 |
+| `AVWIS_IBM_TENSOR_PRESSURE` | 随 AMReX 的 CUDA 开关 | 为 CUDA 构建链接 cuBLAS，允许[单块致动风轮](cases/actuator/nrel5mw/README.md#比较叶尖涡的网格差异)选用张量积直接解。运行时默认仍用 CG |
 | `AVWIS_TEST_CHANNEL_GPUS` | 0 | MPI + CUDA 下取 0 关闭分布式通道测试，取 ≥ 2 的整数指定测试卡数。生产运行由 MPI 进程数决定 |
 | `AVWIS_ENABLE_BOOMERAMG` | OFF | 仅 CPU MPI，可选 HYPRE。单进程的 `normal_ldlt` 依赖另外检测的 Eigen3 |
 | `AVWIS_ENABLE_LEGACY_SNES_COMPARISON`、`AVWIS_ENABLE_LEGACY_GRID_COMPARISON` | OFF | 可选的原 PETSc 对照，需要额外依赖，见[复演说明](tests/legacy_replay/README.md) |

@@ -64,6 +64,7 @@ tail -n 1 rest.csv
 | `n_cell`、`prob_lo`、`prob_hi`、`max_grid_size` | 三个方向的单元数、域下界、域上界和每个网格块的最大边长。只支持均匀笛卡尔单层网格。x 低端给来流，高端给零压，y 两侧滑移，z 周期 |
 | `inlet_velocity`、`viscosity` | 正的轴向来流速度、非负运动黏度。算例分别为 1 和 0.01 |
 | `steps`、`dt`、`projection_tolerance`、`projection_max_iterations` | 最终步号、正时间步、投影散度容差和迭代上限。示例步长 0.02，容差 1e−9，迭代上限默认 1000 |
+| `pressure_solver` | 默认 `cg`。选 `tensor` 须用启用了 cuBLAS 直接解的 CUDA 构建、一个进程和一个覆盖全域的网格块。`max_grid_size` 至少取三个方向单元数的最大值。续算时保持求解器不变 |
 | `center`、`radius`、`hub_radius`、`radial` | 三分量轴心坐标、叶尖半径、轮毂半径和径向采样数。轮毂不加力。扫掠范围距所有边界至少两个样条尺度，致动面还要留出弦长投影 |
 | `kernel_width` | 默认 0，沿各方向用当地格距。正数指定统一的物理长度，须至少等于最大格距。三次样条的支撑半宽是该长度的两倍 |
 | `coupling` | 默认 `explicit`，用步初载荷推进一次。选 `predict_correct` 时，预测一次步末流场和轴状态，按两个位置分别分配力，取网格力和轴矩的首尾平均量从原状态重新推进。每步求解两次 |
@@ -81,6 +82,7 @@ tail -n 1 rest.csv
 | `azimuthal`、`disk_ct`、`disk_cq`、`disk_curve` | 盘的方位数、推力与转矩系数，默认 24、0.8、0.06。选用曲线时不能再给常数系数 |
 | `checkpoint`、`restart` | 最终步的新检查点目录、要读取的已有检查点目录 |
 | `plot_interval`、`plot_dir` | 同时指定正间隔和新目录。输出初始步、间隔步及末步的 AMReX plotfile，续算时略过起始检查点。含 `u v w p ax ay az`，后三项是该行状态算出的流体加速度源 |
+| `plot_start` | 默认 0。忽略该步号以前的场输出，间隔仍按绝对步号计算。取 `steps` 时仅写末步，逐步载荷照常记录 |
 | `plot_vortex` | 默认为 0。设为 1 并开启场输出后，追加 `omega_x omega_y omega_z`（s⁻¹）和 `Q`（s⁻²）。见[叶尖涡示例](nrel5mw/README.md#观察叶尖涡) |
 
 时间步需满足来流与显式黏性的初始稳定性检查。线和面每步的叶尖行程还须不超过较小的横向网格间距，面按含半弦长的包络半径检查。转轴加速后也会检查。局部流速与载荷可能继续增长，计算前还要做步长敏感性试验。
@@ -94,6 +96,8 @@ tail -n 1 rest.csv
 - [disk_curve.dat](disk_curve.dat) 各列为有符号局部叶尖速比、非负推力系数和有符号转矩系数。局部速比用盘面平均轴速的绝对值作分母。超出表格范围取最近端点。盘面平均轴速为零时载荷为零。
 
 ## 读取结果
+
+压力投影的 `iterations` 记录已接受步的求解次数。用 CG 时记录迭代数，用张量积直接解时为 1，初始散度已在容差内时为 0。两条路径都用校正后的面通量检查散度，超过 `projection_tolerance` 就中止。直接解不使用 CG 的迭代上限。带实体边界、非均匀系数或多块的算例请用 CG。
 
 `step,time,angle,omega,n_points` 给出已接受的时间层、转轴状态和采样数。`thrust,force_y,force_z,torque` 是流体作用在转子上的力和轴矩。`power` 是该时刻的转矩乘角速度，`fluid_power` 是给流体的力与流场速度做内积后求和。两者之间还有相对运动和阻力耗散，不能直接当成一对相反数。
 

@@ -28,7 +28,9 @@ cat tip16/turns.csv
 | `--focus` | 近尾流小域，沿 x 从 −D 到 2D，横向各 2D。与 `--wide` 互斥。外边界更近，只用于灵敏度试验 |
 | `--subdivisions M` | 每段均分为 M 份，默认 1。子段中点单独取样和算力，沿用原段的翼型、弦长、扭角和修正倍率 |
 | `--advection mc` | 用单调中心差分（MC）限制迎风重构的斜率。默认 `upwind` |
-| `--vortex`、`--plot-interval J` | 前者在速度、压力和源项之后写三个涡量分量及 Q。后者每 J 步加写一帧。任一选项均保留初末两帧 |
+| `--vortex`、`--plot-interval J` | 前者在速度、压力和源项之后写三个涡量分量及 Q。后者每 J 步加写一帧。默认保留初末两帧 |
+| `--final-only` | 只写末步三维场。可与 `--vortex` 合用，不能同时指定 `--plot-interval` |
+| `--pressure-solver tensor` | 单个 CUDA 进程、单块均匀网格上用张量积直接解。默认 `cg`，可分块或多进程运行 |
 | `--kernel-width S` | 指定三次样条的物理尺度，单位 m，至少一个格距。默认 0 表示随格距改变。每个方向的支撑半宽为 2S |
 | `--steps-per-turn K` | 默认 96。时间步为 60/(9.1552 K) 秒。线和面的叶尖每步最多走一格。每直径 32 格可用 120 步 |
 | `--coupling explicit` | 每步只用起点载荷。算例默认 `predict_correct`，同时采用起点和预测终点的载荷 |
@@ -48,6 +50,26 @@ python3 -B "$AVWIS_SOURCE/tests/ibm/actuator_vortex.py" --run L48 near48 --out p
 ~~~
 
 `near48/line-fields/plt00648` 保存第三圈末的三维场。`profiles/stations.csv` 按下游距离列出叶尖环带的正 Q 峰值、三阶方位幅值和相位。`profiles/summary.csv` 汇总下游 0.125D 至 0.5D 内的结果。改变网格时同步检查时间步和核宽。[对照试验](../../../../_Docs/verification/叶尖涡与变转速反馈.md)给出同一色标下的线、面、盘结果及相位判据。
+
+## 比较叶尖涡的网格差异
+
+在同一台计算节点上沿用上文的目录变量。下例需要支持张量积压力求解的 CUDA 构建，后处理还需要 NumPy 和 SciPy。每直径 108 格时共有 45,349,632 个单元，单帧 11 个双精度分量约 4 GB。三维场只写第三圈末一帧。运行前应留足显存和存储空间。
+
+~~~bash
+tools_dir="$AVWIS_SOURCE/tests/ibm"
+python3 -B "$tools_dir/actuator_convergence.py" --self-test
+for n in 32 48 72 108; do
+    python3 -B "$case_dir/run.py" --exe "$exe" --out "grid$n" --model line \
+        --turns 3 --steps-per-turn 432 --cells-per-diameter "$n" --tip \
+        --kernel-width 3.9375 --subdivisions 3 --advection mc --vortex --final-only \
+        --pressure-solver tensor --max-grid-size 512 || exit 1
+done
+python3 -B "$tools_dir/actuator_convergence.py" --runs grid32 grid48 grid72 grid108 --out grid-report
+~~~
+
+用默认域，每圈步数固定，样条尺度取最粗网格的一个格距。若省去 `--kernel-width`，尺度会随加密缩小。脚本会核对 `inputs.json` 中的几何、翼型、输入和修正表摘要，以及日志、逐步轨迹、每圈均值和末场。比较时必须保留这些文件。按递增顺序提供至少三档网格。若只改时间步，固定网格重跑一次并增加每圈步数，再用 `--axis time --runs 粗时间步目录 细时间步目录 --out time-report`。
+
+[网格验证记录](../../../../_Docs/verification/叶尖涡网格收敛.md)给出采样方法和判据。`changes.csv` 给出相邻两档间的差异，`screens.csv` 对最后两次加密逐项判断，`estimates.csv` 只在三档数据允许时给出表观阶和外推值。实际空间分辨率由原始网格决定。
 
 ## 检查叶尖修正
 
