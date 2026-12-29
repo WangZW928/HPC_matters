@@ -1,5 +1,5 @@
-#ifndef VWIS_FACE_NONLINEAR_H_
-#define VWIS_FACE_NONLINEAR_H_
+#ifndef AVWIS_FACE_NONLINEAR_H_
+#define AVWIS_FACE_NONLINEAR_H_
 
 #include "AVWiSGeneralAdvance.H"
 

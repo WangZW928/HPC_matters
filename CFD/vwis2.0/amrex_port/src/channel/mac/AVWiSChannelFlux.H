@@ -1,5 +1,5 @@
-#ifndef AVWIS_CHANNEL_FLUX_H
-#define AVWIS_CHANNEL_FLUX_H
+#ifndef AVWIS_CHANNEL_FLUX_H_
+#define AVWIS_CHANNEL_FLUX_H_
 
 #include "AVWiSTurbulentChannel.H"
 

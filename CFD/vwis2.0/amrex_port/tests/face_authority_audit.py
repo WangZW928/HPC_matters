@@ -167,7 +167,15 @@ def inspect(v):
 def launch(exe, input_path, work, name, steps, dt, ranks=1, grid=8, extra=(), reject=None,
            mpi_exec='mpiexec', timeout=180):
     path = work/f'{name}.json'
-    cmd = [str(Path(exe).resolve()), str(Path(input_path).resolve()), 'avwis.face_authority_reference=1',
+    # Production solve must reach the checkpoint check without a test-only
+    # reference selector. Keep strict input checking enabled on this path.
+    selectors = ['avwis.face_authority_reference=1']
+    if 'avwis.mode=solve' in extra:
+        text = Path(input_path).read_text()
+        input_path = work / f'{name}.in'
+        input_path.write_text(re.sub(r'(?m)^\s*avwis\.face_authority_reference\s*=.*$', '', text))
+        selectors = []
+    cmd = [str(Path(exe).resolve()), str(Path(input_path).resolve()), *selectors,
            'avwis.state_contract=face_authoritative', 'avwis.pressure_contract=instantaneous_pressure',
            'avwis.mapping.stretch=0 0 0', f'avwis.run_steps={steps}', f'avwis.dt={dt:.17g}',
            f'avwis.metadata_file={path}', f'avwis.max_grid_size={grid}',

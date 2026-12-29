@@ -349,6 +349,8 @@ done
 
 ## 圆柱输入和几何
 
+自备物面时，可用安装目录下的 `bin/avwis_convert_surface model.stl body.ucd`，然后指定 `ibm.surface=body.ucd`。也可以在源码目录运行 `python3 scripts/convert_surface.py model.obj body.ucd`。转换器需要 Python 3.9 或更新版本，接受 ASCII 或二进制 STL 和三角面 OBJ。它保留坐标单位和三角形绕序，检查闭合性与相邻面方向，拒绝覆盖已有文件。转换前请检查自交、外法向和尺度。
+
 [生成器](make_cylinder.py)输出 130 个顶点、256 个三角形，横截面为外接半径 0.5 的正 64 边形。两个端盖在 `z = -2` 和 `z = 2.5`，计算域只截取中间 0.5 的跨度。端盖不参与这两个算例的载荷积分。
 
 | `ibm.` 参数 | 本例取值 | 约定 |

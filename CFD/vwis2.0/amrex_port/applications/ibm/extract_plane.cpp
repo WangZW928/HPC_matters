@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,7 +16,9 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 
 #ifdef AMREX_USE_GPU
 #error "Build this host-side plotfile reader with CPU AMReX."
@@ -23,11 +26,10 @@
 
 namespace {
 
-void extract_plane(std::string const& path)
+void extract_plane(std::string const& path, int k, std::string const& output)
 {
     static_assert(AMREX_SPACEDIM == 3 && std::is_same_v<amrex::Real,double>);
     using namespace amrex;
-    constexpr int nx = 48, ny = 32, k = 1;
     constexpr std::array<char const*,6> names{"u","v","w","p","ib_tag","div"};
 
     PlotFileData plot(path);
@@ -37,10 +39,11 @@ void extract_plane(std::string const& path)
     }
     Box const domain = plot.probDomain(0);
     auto const& boxes = plot.boxArray(0);
-    if (domain.length(0) != nx || domain.length(1) != ny || domain.length(2) != 4 ||
-        k < domain.smallEnd(2) || k > domain.bigEnd(2) || !boxes.ixType().cellCentered() ||
+    auto const nx = static_cast<std::size_t>(domain.length(0));
+    auto const ny = static_cast<std::size_t>(domain.length(1));
+    if (k < domain.smallEnd(2) || k > domain.bigEnd(2) || !boxes.ixType().cellCentered() ||
         !boxes.isDisjoint() || boxes.minimalBox() != domain || boxes.numPts() != domain.numPts()) {
-        throw std::runtime_error("Expected a complete 48x32x4 cell grid with k=1");
+        throw std::runtime_error("Expected a complete cell grid with the requested k in range");
     }
 
     std::array<int,names.size()> components{};
@@ -62,7 +65,10 @@ void extract_plane(std::string const& path)
     Box slice = domain;
     slice.setSmall(2,k).setBig(2,k);
     MultiFab data = plot.get(0);
-    std::array<std::array<double,names.size()>,nx*ny> plane;
+    using Row = std::array<double,names.size()>;
+    std::vector<Row> plane;
+    if (!nx || !ny || ny > plane.max_size()/nx) throw std::runtime_error("Invalid plane size");
+    plane.resize(nx*ny);
     for (MFIter mfi(data); mfi.isValid(); ++mfi) {
         auto const values = data.const_array(mfi);
         for (BoxIterator cell(slice & mfi.validbox()); cell.ok(); ++cell) {
@@ -75,38 +81,54 @@ void extract_plane(std::string const& path)
         }
     }
 
-    std::FILE* out = std::fopen("plane.csv","wx");
-    if (!out) throw std::runtime_error(std::string("Cannot create plane.csv: ")+std::strerror(errno));
+    std::FILE* out = std::fopen(output.c_str(),"wx");
+    if (!out) throw std::runtime_error("Cannot create " + output + ": " + std::strerror(errno));
     bool good = std::fputs("x,y,z,u,v,w,p,ib_tag,div\n",out) >= 0;
     double const z = origin[2]+(k-low[2]+0.5)*h[2];
-    for (int j = 0; j < ny && good; ++j) {
+    for (std::size_t j = 0; j < ny && good; ++j) {
         double const y = origin[1]+(j+0.5)*h[1];
-        for (int i = 0; i < nx && good; ++i) {
+        for (std::size_t i = 0; i < nx && good; ++i) {
             double const x = origin[0]+(i+0.5)*h[0];
             auto const& q = plane[j*nx+i];
             good = std::fprintf(out,"%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g\n",
                                 x,y,z,q[0],q[1],q[2],q[3],q[4],q[5]) >= 0;
         }
     }
-    if (std::fclose(out) != 0 || !good) throw std::runtime_error("Could not write plane.csv");
+    if (std::fclose(out) != 0 || !good) throw std::runtime_error("Could not write " + output);
     std::cout << std::setprecision(17) << "step=" << plot.levelStep(0) << " time=" << plot.time()
-              << " k=" << k << " cells=" << plane.size() << " output=plane.csv\n";
+              << " k=" << k << " cells=" << plane.size() << " output=" << output << '\n';
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 2) {
-        std::cerr << "Usage: extract_plane <IBM plotfile directory>\n";
+    constexpr char usage[] = "Usage: avwis_extract_plane <IBM plotfile> [k=1] [output.csv]\n";
+    if (argc == 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help")) {
+        std::cout << usage;
+        return 0;
+    }
+    if (argc < 2 || argc > 4) {
+        std::cerr << usage;
         return 1;
     }
     std::string const path(argv[1]);
+    int k = 1;
+    if (argc >= 3) {
+        std::string_view const value(argv[2]);
+        auto const end = value.data() + value.size();
+        auto const parsed = std::from_chars(value.data(), end, k);
+        if (parsed.ec != std::errc() || parsed.ptr != end) {
+            std::cerr << "k must be an integer\n";
+            return 1;
+        }
+    }
+    std::string const output = argc == 4 ? argv[3] : "plane.csv";
     amrex::Initialize(argc,argv,false);
     int status = 0;
     try {
         if (amrex::ParallelDescriptor::NProcs() != 1) throw std::runtime_error("Run with one process");
-        extract_plane(path);
+        extract_plane(path, k, output);
     } catch (std::exception const& error) {
         amrex::Print() << error.what() << '\n';
         status = 1;

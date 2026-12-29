@@ -1,3 +1,4 @@
+#include "AVWiSInput.H"
 #include "AVWiSIBMApp.H"
 #include "AVWiSOutputPaths.H"
 
@@ -681,8 +682,7 @@ std::vector<Config> read_bodies()
         if (!paths.insert(c.output).second) throw std::invalid_argument("IBM bodies require distinct outputs");
         result.push_back(std::move(c));
     }
-    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
-    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
+    avwis::input::check_unused(global, {"ibm"});
     check_paths(result);
     return result;
 }

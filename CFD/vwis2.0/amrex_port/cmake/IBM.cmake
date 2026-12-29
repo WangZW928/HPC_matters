@@ -66,6 +66,12 @@ target_include_directories(avwis_actuator_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(avwis_actuator_flow PRIVATE avwis_actuator)
 avwis_enable_cuda(avwis_actuator_flow DEVICE_LINK ${actuator_application})
 
+if (NOT AMReX_CUDA)
+    add_executable(avwis_extract_plane applications/ibm/extract_plane.cpp)
+    target_link_libraries(avwis_extract_plane PRIVATE AMReX::amrex)
+    target_compile_features(avwis_extract_plane PRIVATE cxx_std_17)
+endif()
+
 if (BUILD_TESTING)
     add_custom_target(avwis_ibm_checks DEPENDS avwis_ibm_flow avwis_actuator_flow)
     function(avwis_ibm_test target source)

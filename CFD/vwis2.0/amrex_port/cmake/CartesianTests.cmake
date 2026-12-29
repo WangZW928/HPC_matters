@@ -173,7 +173,7 @@ function(add_avwis_rejection_test test_name input_file expected_text)
     add_test(NAME ${test_name}
              COMMAND ${CMAKE_COMMAND}
                 -Dexe=$<TARGET_FILE:${executable}>
-                -Dinput=${CMAKE_CURRENT_SOURCE_DIR}/inputs/${input_file}
+                -Dinput=${CMAKE_CURRENT_SOURCE_DIR}/tests/inputs/reject/${input_file}
                 -Dexpected=${expected_text}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_failure.cmake)
 endfunction()

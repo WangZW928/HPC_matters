@@ -1,5 +1,5 @@
 # Optional comparisons against the original VWiS PETSc implementations.
-# Compile the unchanged VWiS 2.0 sources only when running the legacy comparison.
+# Compile the VWiS 2.0 sources only when running the legacy comparison.
 option(AVWIS_ENABLE_LEGACY_SNES_COMPARISON "Build the original PETSc momentum comparison fixture" OFF)
 if (AVWIS_ENABLE_LEGACY_SNES_COMPARISON)
     if (AMReX_CUDA)
@@ -12,30 +12,12 @@ if (AVWIS_ENABLE_LEGACY_SNES_COMPARISON)
 
     set(legacy_dir "${CMAKE_CURRENT_SOURCE_DIR}/../vwis2.0")
     set(fixture_dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_snes")
-    # The original no-wall path leaves both WallFunctions buffer pointers
-    # indeterminate. The test uses a build-only copy with null initialization so
-    # that UData can be destroyed after the unchanged momentum solve.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                 "${legacy_dir}/WallFunctions.C")
-    file(READ "${legacy_dir}/WallFunctions.C" legacy_wall_functions)
-    set(wall_constructor "    d_object_name(object_name)
-")
-    string(FIND "${legacy_wall_functions}" "${wall_constructor}" wall_constructor_offset)
-    if (wall_constructor_offset EQUAL -1)
-        message(FATAL_ERROR "The legacy WallFunctions constructor changed; review the compatibility adjustment")
-    endif()
-    string(REPLACE "${wall_constructor}"
-        "    d_object_name(object_name), d_integration_buffer(nullptr), d_integration_buffer_rough(nullptr)
-"
-        legacy_wall_functions "${legacy_wall_functions}")
-    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/legacy_snes_compat/WallFunctions.C"
-                   CONTENT "${legacy_wall_functions}" @ONLY)
     add_executable(avwis_compare_legacy_snes
         "${fixture_dir}/LegacyMomentum.C"
         "${legacy_dir}/Integrator.C" "${legacy_dir}/RHSSolver.C"
         "${legacy_dir}/CurvGrid.C" "${legacy_dir}/UData.C"
         "${legacy_dir}/BcsUtility.C" "${legacy_dir}/WallModel.C"
-        "${CMAKE_CURRENT_BINARY_DIR}/legacy_snes_compat/WallFunctions.C" "${legacy_dir}/LESModel.C"
+        "${legacy_dir}/WallFunctions.C" "${legacy_dir}/LESModel.C"
         "${legacy_dir}/Timer.C" "${legacy_dir}/functions.c")
     set_source_files_properties("${legacy_dir}/functions.c" PROPERTIES LANGUAGE CXX)
     target_include_directories(avwis_compare_legacy_snes PRIVATE

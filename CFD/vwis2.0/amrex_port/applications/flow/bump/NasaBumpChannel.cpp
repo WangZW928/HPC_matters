@@ -1,3 +1,6 @@
+#include "AVWiSGeneralFieldOutput.H"
+#include <iomanip>
+#include "AVWiSInput.H"
 #include "NasaBumpDiagnostics.H"
 #include "NasaBumpWork.H"
 
@@ -190,6 +193,8 @@ std::string read_solver_options(ParmParse const& input, GeneralAdvanceOptions& o
 
 struct ChannelRun {
     std::string grid_file, initial_file, report_file, checkpoint_file, restart_file;
+    std::string vtk_dir;
+    Real inlet_velocity = 1;
     GeneralAdvanceOptions options;
     GeneralTimeMethod time_method = GeneralTimeMethod::CoupledCN;
     int steps = 0, stop_after = -1, box_size = 16, snapshot_interval = 0;
@@ -210,6 +215,10 @@ ChannelRun read_channel_run(ParmParse const& input)
     if (!run.analytic_fixture) input.get("grid", run.grid_file);
     input.query("initial_faces", run.initial_file);
     input.get("report", run.report_file);
+    input.query("vtk_dir", run.vtk_dir);
+    input.query("inlet_velocity", run.inlet_velocity);
+    if (!std::isfinite(run.inlet_velocity) || run.inlet_velocity <= 0)
+        throw std::invalid_argument("inlet_velocity requires a positive finite axial velocity");
     input.get("dt", run.options.dt);
     input.get("viscosity", run.options.viscosity);
     input.get("steps", run.steps);
@@ -263,6 +272,9 @@ ChannelRun read_channel_run(ParmParse const& input)
         throw std::invalid_argument("compact channel diagnostics require a double precision AMReX build");
     }
     run.preconditioner = read_solver_options(input, run.options, run.native());
+    avwis::input::check_unused(input, {""});
+    avwis::check_general_output_paths(run.report_file, {}, run.checkpoint_file, run.vtk_dir,
+                                      {run.grid_file, run.initial_file, run.restart_file});
     return run;
 }
 
@@ -484,7 +496,7 @@ void run(ChannelRun const& controls)
 
     MultiFab inlet(faces[2].boxArray(), dm, 3, 2);
     inlet.setVal(0);
-    inlet.setVal(1, 2, 1, 2);
+    inlet.setVal(controls.inlet_velocity, 2, 1, 2);
     GeneralVelocityBoundaryData velocity_bc;
     velocity_bc.type[2] = GeneralVelocityBoundary::NoSlipWall;
     velocity_bc.type[3] = GeneralVelocityBoundary::NoSlipWall;
@@ -498,10 +510,13 @@ void run(ChannelRun const& controls)
     GeneralPressureBoundaryData pressure_bc;
     if (!vwis_incremental) pressure_bc.type[5] = GeneralPressureBoundary::Dirichlet;
     std::string const fingerprint = legacy ? legacy->fingerprint() : identity.id();
+    std::ostringstream inlet_id;
+    inlet_id << "axial-inlet-" << std::setprecision(std::numeric_limits<Real>::max_digits10)
+             << controls.inlet_velocity << "/derived-neumann";
     GeneralCheckpointIdentity const checkpoint_identity{
         metric.mapping_id(), fingerprint, {cell_counts[0], cell_counts[1], cell_counts[2]}, {1, 0, 0},
         {"periodic", "periodic", "stationary-no-slip/derived-neumann",
-         "stationary-no-slip/derived-neumann", "axial-inlet-1/derived-neumann",
+         "stationary-no-slip/derived-neumann", inlet_id.str(),
          vwis_incremental ? "vwis-type4/zero-correction" : "outflow/dirichlet-0"},
         dt, viscosity, -1, false, false, time_method, vwis_stencil, vwis_incremental,
         vwis_incremental && zero_padded_restart, false, controls.zero_padded_outlet_corners, options.les};
@@ -520,6 +535,7 @@ void run(ChannelRun const& controls)
     } else if (analytic_plug) {
         for (auto& face : faces) face.setVal(0);
         MultiFab::Copy(faces[2], *grid.face_area[2], 2, 0, 1, 0);
+        faces[2].mult(controls.inlet_velocity, 0, 1, 0);
     } else {
         load_faces(controls.initial_file, faces, geometry);
     }
@@ -534,6 +550,7 @@ void run(ChannelRun const& controls)
         report.precision(17);
         report << "{\"shape\":[" << domain.length(0) << ',' << domain.length(1) << ','
                << domain.length(2) << "],\"dt\":" << dt << ",\"viscosity\":" << viscosity
+               << ",\"inlet_velocity\":" << controls.inlet_velocity
                << ",\"time_scheme\":\"" << time_method_name(time_method) << '"'
                << ",\"nonlinear_solver\":\"" << nonlinear_solver_name(options.nonlinear_solver) << '"'
                << ",\"steps\":" << steps << ",\"initial_step\":" << initial_step
@@ -561,13 +578,14 @@ void run(ChannelRun const& controls)
             reconstruct_general_cell_velocity({&faces[0], &faces[1], &faces[2]}, grid.face_area, u);
             restore_channel_halos(state, grid, velocity_bc, nullptr);
         }
-        auto const initial_values = channel->measure(state, metric, viscosity);
+        auto const initial_values = channel->measure(state, metric, viscosity, controls.inlet_velocity);
         if (!fresh && (initial_values.divergence > options.divergence_tolerance ||
                        initial_values.boundary_flux_error > options.absolute_tolerance)) {
             throw std::runtime_error("channel restart violates accepted divergence or boundary flux");
         }
         if (analytic_plug) {
-            bump_channel::verify_analytic_initial_state(initial_values, viscosity, domain.length(1));
+            bump_channel::verify_analytic_initial_state(initial_values, viscosity, domain.length(1),
+                                                        controls.inlet_velocity);
         }
         if (compact_report) {
             if (io) {
@@ -619,7 +637,7 @@ void run(ChannelRun const& controls)
             Real step_seconds = second()-step_start;
             ParallelDescriptor::ReduceRealMax(step_seconds);
             ParallelDescriptor::ReduceRealMax(result.pressure_preconditioner_setup_seconds);
-            auto const values = channel->measure(state, metric, viscosity);
+            auto const values = channel->measure(state, metric, viscosity, controls.inlet_velocity);
             std::optional<bump_channel::DiscreteWork> work;
             if (before) {
                 work = before->evaluate(state, grid, velocity_bc, pressure_bc, options, result,
@@ -659,12 +677,22 @@ void run(ChannelRun const& controls)
                << ",\"accepted_pressure_time\":" << state.pressure_time
                << ",\"status\":\"" << (stop_after == steps ? "COMPLETED" : "CHECKPOINTED") << "\"}\n";
     }
+    if (!controls.vtk_dir.empty())
+        avwis::write_general_vtk(controls.vtk_dir, domain, metric.node_coordinates_nd(), state, nullptr, -1);
     run_report.publish();
 }
 }
 
 int main(int argc, char** argv)
 {
+    constexpr auto usage = R"(Usage: avwis_nasa_bump_channel [inputs] key=value ...
+  grid=FILE initial_faces=FILE (or restart_file=DIR), dt, viscosity, steps, report=FILE
+  time_scheme=coupled_cn|vwis_cn|vwis_bdf2, box_size, checkpoint_file, stop_after
+  inlet_velocity=1 sets the positive axial speed. vtk_dir=DIR writes the final grid and fields.
+  Use compact_report=1 for large runs. Small built-in inlet/outlet example:
+  avwis_nasa_bump_channel analytic_fixture=1 compact_report=1 dt=0.001 viscosity=0.01 steps=2 report=bump.json
+)";
+    if (avwis::input::print_help(argc, argv, usage, "")) return 0;
     amrex::Initialize(argc, argv);
     int status = 0;
     try {

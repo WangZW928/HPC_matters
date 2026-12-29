@@ -23,7 +23,7 @@
 /** Physical staggering of a registered field; fields are never implicitly converted. */
 enum class FieldLocation { Cell, XFace, YFace, ZFace };
 
-struct P3Diagnostics {
+struct BoundaryDiagnostics {
     std::uint64_t valid_epoch = 0;
     std::uint64_t halo_epoch = 0;
     std::uint64_t physical_epoch = 0;
@@ -183,7 +183,7 @@ public:
     /** Coordinate-dispatched constant-coefficient physical Laplacian RHS. */
     void compute_viscous_rhs(amrex::MultiFab& rhs, amrex::Real viscosity);
     /** Globally reduced P3 boundary/divergence/freshness report; diagnostic only, never a RHS. */
-    P3Diagnostics p3_diagnostics(char const* stage, bool require_fresh = true) const;
+    BoundaryDiagnostics boundary_diagnostics(char const* stage, bool require_fresh = true) const;
     /** Collective layout and global pressure diagnostics after initialization
      * or a completed step. All MPI ranks participate; the IO rank prints. */
     void diagnostics() const;

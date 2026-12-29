@@ -1,5 +1,5 @@
-#ifndef VWIS_NASA_BUMP_DIAGNOSTICS_H_
-#define VWIS_NASA_BUMP_DIAGNOSTICS_H_
+#ifndef AVWIS_NASA_BUMP_DIAGNOSTICS_H_
+#define AVWIS_NASA_BUMP_DIAGNOSTICS_H_
 
 #include "AVWiSGeneralRunOptions.H"
 #include "AVWiSMetricData.H"
@@ -42,7 +42,7 @@ class ChannelDiagnostics {
 public:
     explicit ChannelDiagnostics(amrex::Box const& domain);
     StepDiagnostics measure(GeneralAdvanceState const& state, MetricData const& metric,
-                            amrex::Real viscosity);
+                            amrex::Real viscosity, amrex::Real inlet_velocity);
 
 private:
     amrex::Box domain_;
@@ -55,9 +55,9 @@ void write_step(std::ostream& out, GeneralAdvanceState const& state,
                 VWiSIncrementalAdvanceResult const* incremental,
                 amrex::Real dt, amrex::Real step_seconds, DiscreteWork const* work = nullptr);
 
-// Unit channel, unit axial plug velocity, zero initial pressure.
+// Unit channel, axial plug velocity, zero initial pressure.
 void verify_analytic_initial_state(StepDiagnostics const& values, amrex::Real viscosity,
-                                   int wall_normal_cells);
+                                   int wall_normal_cells, amrex::Real inlet_velocity);
 
 }
 

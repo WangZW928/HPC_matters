@@ -1,12 +1,6 @@
-# General-flow channel fixture and offline flow, LES, and channel audits.
+# Offline flow, LES, and channel audits. The inlet/outlet driver is built in Flow.cmake.
 include(cmake/TestHelpers.cmake)
 
-avwis_add_test_executable(avwis_nasa_bump_channel
-    SOURCES
-        tests/curvilinear/NasaBumpChannel.cpp
-        tests/curvilinear/NasaBumpDiagnostics.cpp
-        tests/curvilinear/NasaBumpWork.cpp
-    LIBRARIES avwis_general_run_io avwis_legacy_grid)
 set(AVWIS_CHANNEL_DNS_REFINEMENT_MANIFEST "" CACHE FILEPATH
     "Optional manifest of coarse and fine production channel reports and samples for an offline DNS audit")
 if (avwis_numpy_import_result STREQUAL "0")

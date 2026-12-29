@@ -10,17 +10,31 @@
 #include "PhysicalChannelCase.H"
 #include "MappedChannelReferenceCase.H"
 #include "TaylorGreenMMSCase.H"
+#include "AVWiSInput.H"
+#include "AVWiSOutputPaths.H"
+#include "AVWiSPublish.H"
 #include "AVWiSSolver.H"
 
 #include <AMReX.H>
+#include <AMReX_AsyncOut.H>
+#include <AMReX_ParallelDescriptor.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
+#include <AMReX_Utility.H>
 #include <AMReX_Vector.H>
 
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
+#include <utility>
 
 void AVWiSCaseRunnerAccess::write_c3_pressure_plot(
     AVWiSSolver const& solver, std::string const& path)
@@ -45,6 +59,137 @@ void AVWiSCaseRunnerAccess::write_c3_pressure_plot(
 }
 
 namespace {
+namespace fs = std::filesystem;
+
+fs::path plot_destination(std::string const& path)
+{
+    auto const absolute = fs::absolute(path);
+    return absolute.has_filename() || absolute == absolute.root_path() ? absolute : absolute.parent_path();
+}
+
+void broadcast_plot_text(std::string& text)
+{
+#ifdef AMREX_USE_MPI
+    amrex::BroadcastString(text, amrex::ParallelDescriptor::MyProc(),
+                           amrex::ParallelDescriptor::IOProcessorNumber(),
+                           amrex::ParallelDescriptor::Communicator());
+#else
+    amrex::ignore_unused(text);
+#endif
+}
+
+void check_plot_destination(RunConfiguration const& config)
+{
+    std::string error;
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        try {
+            const auto destination = avwis::resolved_path(config.plot_dir);
+            for (auto const* other : {&config.metadata_file, &config.checkpoint_file,
+                                      &config.restart_file, &config.field_file, &config.plane_file,
+                                      &config.centerline_file, &config.history_file,
+                                      &config.c3_pressure_plot}) {
+                if (!other->empty() && avwis::paths_overlap(destination, avwis::resolved_path(*other))) {
+                    throw std::runtime_error("avwis.plot_dir overlaps another run path: " + *other);
+                }
+            }
+            if (fs::exists(fs::symlink_status(plot_destination(config.plot_dir)))) {
+                throw std::runtime_error("avwis.plot_dir destination already exists: " + config.plot_dir);
+            }
+        } catch (std::exception const& exception) {
+            error = exception.what();
+        }
+    }
+    broadcast_plot_text(error);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
+void write_plot_field_description(fs::path const& directory, bool incremental)
+{
+    std::ofstream out(directory / "AVWiSFields.txt");
+    out << "u, v, w: cell-centered Cartesian velocity\n"
+        << (incremental ? "P: cumulative discrete projection multiplier\n"
+                          "Phi: last accepted projection increment\n"
+                        : "P: accumulated discrete projection correction\n"
+                          "Phi: most recent discrete projection correction\n");
+    out.close();
+    if (!out) throw std::runtime_error("cannot write Cartesian plotfile field descriptions");
+}
+
+} // namespace
+
+void AVWiSCaseRunnerAccess::write_cartesian_plot(
+    AVWiSSolver const& solver, std::string const& path)
+{
+    if (solver.m_step > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Cartesian plotfile step exceeds the AMReX step range");
+    }
+    amrex::MultiFab fields(solver.m_ba, solver.m_dm, 5, 0);
+    amrex::MultiFab::Copy(fields, solver.m_ucat, 0, 0, 3, 0);
+    amrex::MultiFab::Copy(fields, solver.m_p, 0, 3, 1, 0);
+    amrex::MultiFab::Copy(fields, solver.m_phi, 0, 4, 1, 0);
+    if (!fields.is_finite()) throw std::runtime_error("nonfinite Cartesian plot field");
+
+    const bool io = amrex::ParallelDescriptor::IOProcessor();
+    fs::path destination;
+    std::string staging, error;
+    if (io) {
+        try {
+            destination = plot_destination(path);
+            fs::create_directories(destination.parent_path());
+            auto pattern = (destination.parent_path() / ".avwis-plot-XXXXXX").string();
+            if (::mkdtemp(pattern.data()) == nullptr) {
+                throw fs::filesystem_error("cannot create Cartesian plot staging directory", path,
+                                           std::error_code(errno, std::generic_category()));
+            }
+            staging = std::move(pattern);
+        } catch (std::exception const& exception) {
+            error = exception.what();
+        }
+    }
+    broadcast_plot_text(error);
+    if (!error.empty()) throw std::runtime_error(error);
+    broadcast_plot_text(staging);
+
+    // AMReX can queue the plot writes and renames any pre-existing output.
+    // Write inside the private staging directory and publish only after all ranks finish.
+    auto const plot = fs::path(staging) / "Plot";
+    amrex::WriteSingleLevelPlotfile(plot.string(), fields, {"u", "v", "w", "P", "Phi"},
+        solver.m_geom, solver.m_time, static_cast<int>(solver.m_step));
+    amrex::AsyncOut::Finish();
+    amrex::ParallelDescriptor::Barrier();
+    if (io) {
+        try {
+            write_plot_field_description(plot, solver.m_mapping_operator.pressure_contract == "incremental_pressure");
+            avwis::publish_directory(plot, destination);
+        } catch (std::exception const& exception) {
+            error = exception.what();
+        }
+        std::error_code ignored;
+        fs::remove_all(staging, ignored);
+    }
+    broadcast_plot_text(error);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
+namespace {
+constexpr char usage[] = R"(Usage
+  avwis [inputs] avwis.mode=<mode> [name=value ...]
+  avwis [-h | --help]
+
+Modes
+  solve, benchmark_cartesian, benchmark_cartesian_mms,
+  benchmark_physical_channel, benchmark_mapped_channel_reference,
+  case_lid_cavity, case_mapped_pressure_wave, case_nonlinear_taylor_green
+
+Run controls use avwis.* and Cartesian boundaries use avwisbcs.*.
+In Cartesian solve, avwis.prob_lo and avwis.prob_hi set three physical bounds
+per corner (default: 0 0 0 and 1 1 1). Use avwis.run_steps and avwis.dt for time
+advance, avwis.metadata_file for a run manifest, and avwis.checkpoint_file or
+avwis.restart_file for checkpoint output or input.
+Set avwis.plot_dir to a new directory for the final Cartesian state plotfile.
+It contains u, v, w, and the discrete projection fields P and Phi.
+)";
+
 enum class RunMode {
     Solve,
     BenchmarkCartesian,
@@ -97,10 +242,11 @@ void run_solve_loop(AVWiSSolver& solver, RunConfiguration const& config)
     for (int step = 0; step < config.run_steps; ++step) {
         solver.advance_one_step(config.dt, config.viscosity, config.body_force);
     }
-    std::string plot;
-    amrex::ParmParse(avwis_input_namespace()).query("c3_pressure_plot", plot);
-    if (!plot.empty()) {
-        AVWiSCaseRunnerAccess::write_c3_pressure_plot(solver, plot);
+    if (!config.c3_pressure_plot.empty()) {
+        AVWiSCaseRunnerAccess::write_c3_pressure_plot(solver, config.c3_pressure_plot);
+    }
+    if (!config.plot_dir.empty()) {
+        AVWiSCaseRunnerAccess::write_cartesian_plot(solver, config.plot_dir);
     }
     if (!config.checkpoint_file.empty()) {
         solver.write_checkpoint(config.checkpoint_file);
@@ -232,6 +378,10 @@ RunConfiguration read_run_configuration(amrex::ParmParse& pp, RunModePolicy poli
     pp.query("field_file", config.field_file);
     pp.query("centerline_file", config.centerline_file);
     pp.query("history_file", config.history_file);
+    if (policy.solve) {
+        pp.query("c3_pressure_plot", config.c3_pressure_plot);
+        pp.query("plot_dir", config.plot_dir);
+    }
     return config;
 }
 
@@ -309,9 +459,31 @@ static void dispatch_run_mode(AVWiSSolver& solver, RunMode mode, RunConfiguratio
     throw std::runtime_error("unhandled avwis run mode");
 }
 
-void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
-                         char const* face_authoritative_rejection,
-                         std::function<void(AVWiSSolver&)> const& dispatch)
+static amrex::RealBox read_physical_domain(amrex::ParmParse const& pp, bool allow_custom_domain)
+{
+    amrex::Vector<amrex::Real> lo, hi;
+    if (!pp.queryarr("prob_lo", lo)) lo.assign(AMREX_SPACEDIM, 0.0);
+    if (!pp.queryarr("prob_hi", hi)) hi.assign(AMREX_SPACEDIM, 1.0);
+    if (lo.size() != AMREX_SPACEDIM || hi.size() != AMREX_SPACEDIM) {
+        throw std::runtime_error("avwis.prob_lo and avwis.prob_hi require three values each");
+    }
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        const auto length = hi[dir] - lo[dir];
+        if (!std::isfinite(lo[dir]) || !std::isfinite(hi[dir]) ||
+            !std::isfinite(length) || length <= 0) {
+            throw std::runtime_error("avwis.prob_lo and avwis.prob_hi require finite bounds with positive finite lengths");
+        }
+        if (!allow_custom_domain && (lo[dir] != 0 || hi[dir] != 1)) {
+            throw std::runtime_error("a non-unit physical domain requires Cartesian solve with identity mapping and zero initial_condition");
+        }
+    }
+    return amrex::RealBox(lo.data(), hi.data());
+}
+
+static void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
+                                char const* face_authoritative_rejection,
+                                std::optional<RunMode> production_mode,
+                                std::function<void(AVWiSSolver&)> const& dispatch)
 {
     amrex::Vector<int> n_cell(AMREX_SPACEDIM, 16);
     amrex::Vector<int> is_periodic(AMREX_SPACEDIM, 0);
@@ -323,13 +495,24 @@ void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
     pp.query("max_grid_size", max_grid_size);
     pp.query("nghost", nghost);
 
-    amrex::RealBox physical_domain(
-        {AMREX_D_DECL(0.0, 0.0, 0.0)},
-        {AMREX_D_DECL(1.0, 1.0, 1.0)});
     auto boundary = read_cartesian_boundary_config(is_periodic);
     auto mapping_operator = read_mapping_operator_config(pp);
     if (face_authoritative_rejection && mapping_operator.state_contract == "face_authoritative")
         throw std::runtime_error(face_authoritative_rejection);
+    bool const allow_custom_domain = production_mode == RunMode::Solve && !config.periodic_vortex &&
+        mapping_operator.coordinates == CoordinateSystemMode::Cartesian &&
+        mapping_operator.mapping_type == "identity";
+    auto const physical_domain = read_physical_domain(pp, allow_custom_domain);
+    if (production_mode) {
+        avwis::input::check_unused(pp, {"avwis", "avwisbcs", "vwis", "vwisbcs"});
+    }
+    if (!config.plot_dir.empty()) {
+        if (mapping_operator.coordinates != CoordinateSystemMode::Cartesian ||
+            mapping_operator.mapping_type != "identity") {
+            throw std::runtime_error("avwis.plot_dir requires Cartesian solve with identity mapping");
+        }
+        check_plot_destination(config);
+    }
     AVWiSSolver solver(n_cell, max_grid_size, nghost,
                        physical_domain, is_periodic, boundary, mapping_operator);
     if (config.restart_file.empty()) solver.initialize();
@@ -337,6 +520,17 @@ void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
 
     dispatch(solver);
     solver.diagnostics();
+    if (!production_mode) {
+        // Contract callbacks can read additional inputs during dispatch.
+        avwis::input::check_unused(pp, {pp.getPrefix()}, false);
+    }
+}
+
+void run_configured_mode(amrex::ParmParse& pp, RunConfiguration const& config,
+                         char const* face_authoritative_rejection,
+                         std::function<void(AVWiSSolver&)> const& dispatch)
+{
+    run_configured_mode(pp, config, face_authoritative_rejection, std::nullopt, dispatch);
 }
 
 void run_production_mode(amrex::ParmParse& pp, std::string const& name)
@@ -349,13 +543,16 @@ void run_production_mode(amrex::ParmParse& pp, std::string const& name)
         mode == RunMode::CaseMappedPressureWave || mode == RunMode::CaseNonlinearTaylorGreen;
     char const* face_authoritative_rejection = allow_face_authoritative ? nullptr :
         "M2 face_authoritative supports solve, case_mapped_pressure_wave, or case_nonlinear_taylor_green";
-    run_configured_mode(pp, config, face_authoritative_rejection, [&](AVWiSSolver& solver) {
+    run_configured_mode(pp, config, face_authoritative_rejection, mode, [&](AVWiSSolver& solver) {
         dispatch_run_mode(solver, mode, config);
     });
 }
 
 int run_avwis(int argc, char* argv[], void (*run)(amrex::ParmParse&, std::string const&))
 {
+    if (run == run_production_mode && avwis::input::print_help(argc, argv, usage, "avwis")) {
+        return 0;
+    }
     amrex::Initialize(argc, argv);
     int status = 0;
     try {

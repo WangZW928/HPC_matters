@@ -1,6 +1,6 @@
 # AVWiS · VWiS 2.0 的 AMReX 移植
 
-[沿用旧版调用方式](_Docs/04_编译与运行.md#按旧版方式启动) · [算例与计算结果](_Docs/07_算例与计算结果.md) · [程序与参数](amrex_port/README.md) · [开发手册](_Docs/README.md) · [移植清单](_Docs/AMReX移植任务清单.md)
+[首次运行](amrex_port/README.md#构建与首次运行) · [参数索引](amrex_port/PARAMETERS.md) · [沿用旧版调用方式](_Docs/04_编译与运行.md#按旧版方式启动) · [算例与计算结果](_Docs/07_算例与计算结果.md) · [程序与参数](amrex_port/README.md) · [开发手册](_Docs/README.md) · [移植清单](_Docs/AMReX移植任务清单.md)
 
 **现在可以算三维不可压缩流动、湍流通道、浸入物体、刚体流固耦合和风轮尾迹。** [移植版](amrex_port/)使用单层结构网格，流体为单相、常密度。[原版 PETSc 程序](vwis2.0/)保留用于复演。原版的刚体运动已有逐步对照，致动线、面、盘是移植版新增的风轮模型。
 
@@ -10,7 +10,7 @@
 
 | 要算什么 | 程序与输入 | 已有结果和限制 |
 | --- | --- | --- |
-| 曲线网格、开放通道、CN 与 BDF2、LES | [`avwis_general_flow`](amrex_port/README.md#构建与首次运行) | [三维制造解](_Docs/07_算例与计算结果.md#三维曲线网格的精度与守恒)的速度空间阶为 1.996。[凸起通道](_Docs/07_算例与计算结果.md#凸起通道的压力与出口)配对网格压降与 PETSc 相差不超过 $2.03\times10^{-10}$，完整网格仍有分辨率影响 |
+| 曲线网格、开放通道、CN 与 BDF2、LES | [`avwis_general_flow`](amrex_port/README.md#构建与首次运行) 和 [`avwis_nasa_bump_channel`](amrex_port/examples/bump.in) | [三维制造解](_Docs/07_算例与计算结果.md#三维曲线网格的精度与守恒)的速度空间阶为 1.996。[凸起通道](_Docs/07_算例与计算结果.md#凸起通道的压力与出口)配对网格压降与 PETSc 相差不超过 $2.03\times10^{-10}$，完整网格仍有分辨率影响 |
 | 方腔、平板层流、涡和解析基准 | [`avwis`](run_cases/README.md) | [拉伸通道](_Docs/07_算例与计算结果.md#拉伸网格上的平板层流)最后两档的速度阶为 2.000，壁面剪应力阶为 1.302 |
 | 静止和振荡圆柱、受力平移、多体、定轴转子 | [`avwis_ibm_flow`](amrex_port/cases/ibm/README.md) | [静止圆柱复演](_Docs/verification/静止圆柱原版动量.md)四步速度误差 $7.09\times10^{-12}$。[受力圆柱和厚叶片](_Docs/07_算例与计算结果.md#受力圆柱与刚性转子)能算，阻力和整圈轴功仍有差异 |
 | NREL 5 MW 风轮定速、变速、尾迹和叶尖涡 | [`avwis_actuator_flow`](amrex_port/cases/actuator/nrel5mw/README.md) | [每直径 108 格的致动线](_Docs/verification/叶尖涡网格收敛.md)第三圈平均 $C_T=0.872710$、$C_P=0.603374$。可见三条涡带，涡核强度和宽度尚未收敛 |

@@ -1,5 +1,5 @@
-#ifndef AVWIS_PRESSURE_TWOFOLD_H
-#define AVWIS_PRESSURE_TWOFOLD_H
+#ifndef AVWIS_PRESSURE_TWOFOLD_H_
+#define AVWIS_PRESSURE_TWOFOLD_H_
 
 #include <AMReX_GpuQualifiers.H>
 #include <AMReX_REAL.H>

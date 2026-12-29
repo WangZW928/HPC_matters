@@ -1,3 +1,4 @@
+#include "AVWiSInput.H"
 #include "AVWiSIBMApp.H"
 #include "AVWiSIBMCsv.H"
 #include "AVWiSMetricData.H"
@@ -392,19 +393,16 @@ void run()
 
 int main(int argc, char** argv)
 {
-    for (int i = 1; i < argc; ++i) {
-        std::string const option(argv[i]);
-        if (option == "-h" || option == "--help") {
-            std::puts("Usage: avwis_ibm_flow inputs [ibm.name=value ...]\n"
-                      "Generate the surface in a fresh working directory with cases/ibm/make_cylinder.py\n"
-                      "or make_rotor.py. Relative paths use the working directory.\n"
-                      "Examples in cases/ibm: static_cylinder.in, fsi_cylinder.in, tandem.in, rotor.in\n"
-                      "ibm.steps is the final absolute step. ibm.restart reads a checkpoint directory.\n"
-                      "Use new, distinct paths for ibm.output, ibm.checkpoint and plot/surface directories.\n"
-                      "For named bodies use ibm.<name>.output. See cases/ibm/README.md.");
-            return 0;
-        }
-    }
+    constexpr std::string_view usage = R"(Usage: avwis_ibm_flow inputs [ibm.name=value ...]
+  avwis_ibm_flow [-h | --help]
+  Generate ibm.surface in a fresh working directory with cases/ibm/make_cylinder.py
+  or make_rotor.py. Relative paths use the working directory.
+  Examples in cases/ibm: static_cylinder.in, fsi_cylinder.in, tandem.in, rotor.in
+  ibm.steps is the final absolute step. ibm.restart reads a checkpoint directory.
+  Use new, distinct paths for ibm.output, ibm.checkpoint and plot/surface directories.
+  For named bodies use ibm.<name>.output. See cases/ibm/README.md.
+)";
+    if (avwis::input::print_help(argc, argv, usage, "ibm")) return 0;
     amrex::Initialize(argc,argv);
     int status = 0;
     try {

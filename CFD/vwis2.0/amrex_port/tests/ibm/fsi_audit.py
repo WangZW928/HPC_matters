@@ -240,7 +240,7 @@ def audit(command, work):
     angular = dict(rfsi=1, rotdir=0, initial_angle=ANGLE, initial_omega=V0,
                    applied_moment=f"{EXTERNAL} 0 0", str=1)
     solve("startup_rotation", 1, angular, extra={"fsi_startup": "viscous_only"},
-          rotating=True, error="Unrecognized IBM input ibm.fsi_startup")
+          rotating=True, error="unconsumed input parameters: ibm.fsi_startup")
     rotating = solve("angular", 3, angular, rotating=True)
     rotation(rotating)
     stiff = dict(angular, str=24, str_tol=TOL, relaxation=0.7, aitken=1)

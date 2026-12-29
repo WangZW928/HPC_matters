@@ -13,8 +13,8 @@ WallFunctions::WallFunctions(
   
 WallFunctions::~WallFunctions()
 {
-    free(d_integration_buffer);
-    free(d_integration_buffer_rough); 
+    delete[] d_integration_buffer;
+    delete[] d_integration_buffer_rough;
 }
 
 void WallFunctions::wall_function_s(

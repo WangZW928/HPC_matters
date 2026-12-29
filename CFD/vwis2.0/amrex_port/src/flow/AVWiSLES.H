@@ -1,5 +1,5 @@
-#ifndef AVWIS_LES_H
-#define AVWIS_LES_H
+#ifndef AVWIS_LES_H_
+#define AVWIS_LES_H_
 
 #include "AVWiSGeneralVelocityBoundary.H"
 

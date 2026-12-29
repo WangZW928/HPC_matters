@@ -1,3 +1,4 @@
+#include "AVWiSVector3.H"
 #include "AVWiSGeneralVelocityBoundary.H"
 
 #include <AMReX_MFIter.H>
@@ -32,11 +33,7 @@ Vector load(Field const& field, Index const& index)
             field(index[0],index[1],index[2],2)};
 }
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real dot(Vector const& a, Vector const& b)
-{
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-}
+using avwis::vector3::dot;
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Index boundary_face(Index index, int normal, bool high, Domain const& domain)

@@ -125,10 +125,10 @@ void AVWiSContractTestAccess::run_p5_mapped_boundary_contract_checks(
     mark_valid_modified();
     sync_ucont_from_ucat();
 
-    // P3 diagnostics must use the same metric volume as the mapped
+    // Boundary diagnostics must use the same metric volume as the mapped
     // divergence operator. A constant Cartesian volume would break this
     // discrete divergence-theorem identity on stretched grids.
-    auto const mapped_diagnostics = p3_diagnostics("c5.1-mapped-volume", true);
+    auto const mapped_diagnostics = boundary_diagnostics("c5.1-mapped-volume", true);
     if (std::abs(mapped_diagnostics.integrated_divergence -
                  mapped_diagnostics.outward_boundary_flux) > geometric_tolerance) {
         throw std::runtime_error("C5.1 mapped diagnostic volume weighting failed");
@@ -359,7 +359,7 @@ void AVWiSContractTestAccess::run_p5_mapped_boundary_c52_contract_checks(
     sync_ucont_from_ucat();
 
     constexpr amrex::Real tolerance = 4.0e-12;
-    auto const mapped_diagnostics = p3_diagnostics("c5.2-mapped-volume", true);
+    auto const mapped_diagnostics = boundary_diagnostics("c5.2-mapped-volume", true);
     if (std::abs(mapped_diagnostics.integrated_divergence -
                  mapped_diagnostics.outward_boundary_flux) > tolerance) {
         throw std::runtime_error("C5.2 mapped diagnostic volume weighting failed");

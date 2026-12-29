@@ -1,5 +1,5 @@
-#ifndef VWIS_RUN_MODE_H_
-#define VWIS_RUN_MODE_H_
+#ifndef AVWIS_RUN_MODE_H_
+#define AVWIS_RUN_MODE_H_
 
 #include <AMReX_REAL.H>
 #include <AMReX_Array.H>
@@ -36,6 +36,8 @@ struct RunConfiguration {
     std::string field_file;
     std::string centerline_file;
     std::string history_file;
+    std::string c3_pressure_plot;
+    std::string plot_dir;
 };
 
 RunConfiguration read_run_configuration(amrex::ParmParse& pp, RunModePolicy policy);

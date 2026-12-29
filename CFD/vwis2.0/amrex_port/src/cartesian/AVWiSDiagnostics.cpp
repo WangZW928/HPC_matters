@@ -53,11 +53,11 @@ char const* location_name(FieldLocation location)
 
 } // namespace
 
-P3Diagnostics AVWiSSolver::p3_diagnostics(char const* stage, bool require_fresh) const
+BoundaryDiagnostics AVWiSSolver::boundary_diagnostics(char const* stage, bool require_fresh) const
 {
-    if (!m_boundary.enabled) throw std::runtime_error("P3 diagnostics require explicit boundary configuration");
+    if (!m_boundary.enabled) throw std::runtime_error("Boundary diagnostics require explicit boundary configuration");
     if (require_fresh) require_ghosts_fresh(stage);
-    P3Diagnostics result;
+    BoundaryDiagnostics result;
     result.valid_epoch = m_valid_epoch;
     result.halo_epoch = m_halo_epoch;
     result.physical_epoch = m_physical_epoch;
@@ -77,7 +77,7 @@ P3Diagnostics AVWiSSolver::p3_diagnostics(char const* stage, bool require_fresh)
     amrex::ParallelDescriptor::ReduceRealMax(local_max);
     result.integrated_divergence = local_integral;
     result.max_abs_divergence = local_max;
-    amrex::Print() << "P3 stage=" << stage << " freshness=" << result.valid_epoch << "/"
+    amrex::Print() << "Boundary stage=" << stage << " freshness=" << result.valid_epoch << "/"
                    << result.halo_epoch << "/" << result.physical_epoch
                    << " outward_flux=" << result.outward_boundary_flux
                    << " integral_div=" << result.integrated_divergence

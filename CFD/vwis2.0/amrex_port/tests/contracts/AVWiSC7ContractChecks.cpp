@@ -87,7 +87,7 @@ void AVWiSContractTestAccess::run_c7_backend_contract(
     for (int step = 0; step < 3; ++step) advance_one_step(dt, viscosity);
     elapsed = amrex::second()-elapsed;
     amrex::ParallelDescriptor::ReduceRealMax(elapsed);
-    const auto diagnostic = p3_diagnostics("C7 snapshot", true);
+    const auto diagnostic = boundary_diagnostics("C7 snapshot", true);
     if (!(diagnostic.max_abs_divergence < 1.0e-10) ||
         std::abs(diagnostic.integrated_divergence-diagnostic.outward_boundary_flux) > 1.0e-12 ||
         m_step != 3 || m_history_depth != 3) {

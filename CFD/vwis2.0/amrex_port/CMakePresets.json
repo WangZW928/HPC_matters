@@ -1,13 +1,75 @@
 {
-  "version": 3,
-  "configurePresets": [{
-    "name": "amrex-local-26.04",
-    "displayName": "AVWiS P1 local AMReX 26.04",
-    "generator": "Unix Makefiles",
-    "binaryDir": "${sourceDir}/../build/amrex_port",
-    "cacheVariables": {
-      "CMAKE_BUILD_TYPE": "Release",
-      "BUILD_TESTING": "ON"
+  "version": 2,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "cpu",
+      "displayName": "AVWiS serial CPU",
+      "inherits": "release",
+      "cacheVariables": {
+        "AVWIS_EXPECTED_BACKEND": "cpu"
+      }
+    },
+    {
+      "name": "mpi",
+      "displayName": "AVWiS CPU with MPI",
+      "inherits": "release",
+      "cacheVariables": {
+        "AVWIS_EXPECTED_BACKEND": "mpi"
+      }
+    },
+    {
+      "name": "cuda",
+      "displayName": "AVWiS CUDA",
+      "inherits": "release",
+      "cacheVariables": {
+        "AVWIS_EXPECTED_BACKEND": "cuda"
+      }
+    },
+    {
+      "name": "amrex-local-26.04",
+      "displayName": "AVWiS local AMReX 26.04",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/../build/amrex_port"
     }
-  }]
+  ],
+  "buildPresets": [
+    { "name": "cpu", "configurePreset": "cpu" },
+    { "name": "mpi", "configurePreset": "mpi" },
+    { "name": "cuda", "configurePreset": "cuda" }
+  ],
+  "testPresets": [
+    {
+      "name": "cpu",
+      "configurePreset": "cpu",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "mpi",
+      "configurePreset": "mpi",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    }
+  ]
 }

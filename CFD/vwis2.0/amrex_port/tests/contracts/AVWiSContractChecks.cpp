@@ -365,7 +365,7 @@ void AVWiSContractTestAccess::run_p3_boundary_contract_checks()
         (m_boundary.constrain_outlet_flux && std::abs(outlet_outward - m_boundary.inlet_target_flux) > tolerance)) {
         throw std::runtime_error("P3 inlet profile/outlet flux constraint failed");
     }
-    auto const report = p3_diagnostics("p3-contract-final", true);
+    auto const report = boundary_diagnostics("p3-contract-final", true);
     if (m_boundary.constrain_outlet_flux && (std::abs(report.outward_boundary_flux) > tolerance ||
         std::abs(report.integrated_divergence - report.outward_boundary_flux) > tolerance)) {
         throw std::runtime_error("P3 global boundary-flux/divergence identity failed");

@@ -1,0 +1,43 @@
+name: AVWiS CPU
+
+on:
+  push:
+    paths:
+      - 'CFD/vwis2.0/amrex_port/**'
+      - '.github/workflows/avwis-cpu.yml'
+  pull_request:
+    paths:
+      - 'CFD/vwis2.0/amrex_port/**'
+      - '.github/workflows/avwis-cpu.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare Python for the numerical tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/avwis-python"
+          "$RUNNER_TEMP/avwis-python/bin/python" -m pip install numpy
+          echo "$RUNNER_TEMP/avwis-python/bin" >> "$GITHUB_PATH"
+      - name: Build and install from the AMReX lock
+        run: CFD/vwis2.0/amrex_port/scripts/build_cpu.sh --build-root "$RUNNER_TEMP/avwis-cpu" --jobs 2 --warnings
+      - name: Run CPU regressions
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/avwis-cpu/avwis" --output-on-failure --no-tests=error \
+            -R '^avwis_(base_runtime_contract|multi_box|general_pressure_operator_contract|nasa_bump_channel_geometric_mg|les_flow_audit|ibm_cylinder|convert_surface_contract|extract_plane_contract|input_.*|bump_driver|flow_output|flow_data)$'
+      - name: Run installed examples
+        run: |
+          prefix="$RUNNER_TEMP/avwis-cpu/install"
+          run_dir=$(mktemp -d "$RUNNER_TEMP/avwis-examples.XXXXXXXX")
+          cd "$run_dir"
+          "$prefix/bin/avwis_general_flow" "$prefix/share/avwis/examples/channel.in"
+          "$prefix/bin/avwis_nasa_bump_channel" "$prefix/share/avwis/examples/bump.in"
+          test -s flow.json && test -s bump.json

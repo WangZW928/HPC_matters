@@ -1,3 +1,4 @@
+#include "AVWiSPublish.H"
 #include "AVWiSGeneralCheckpoint.H"
 #include "AVWiSMetricData.H"
 
@@ -20,13 +21,6 @@
 #include <system_error>
 #include <vector>
 
-#ifdef __linux__
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
 namespace {
 namespace fs = std::filesystem;
 using amrex::MultiFab;
@@ -37,6 +31,7 @@ constexpr char magic_v1[] = "avwis-general-checkpoint-v1";
 constexpr char magic_v2[] = "avwis-general-checkpoint-v2";
 constexpr char magic_v3[] = "avwis-general-checkpoint-v3";
 constexpr char magic_v4[] = "avwis-general-checkpoint-v4";
+constexpr char magic_v5[] = "avwis-general-checkpoint-v5";
 constexpr char scheme[] = "general-crank-nicolson-full-midpoint-v1";
 constexpr char compatible_scheme[] = "compatible-cell-implicit-midpoint-v1";
 constexpr char const* flux_names[]{"Fx", "Fy", "Fz"};
@@ -47,9 +42,14 @@ bool native(GeneralCheckpointIdentity const& id)
     return id.time_method != GeneralTimeMethod::CoupledCN;
 }
 
+bool forced(GeneralCheckpointIdentity const& id)
+{
+    return id.body_force[0] != 0 || id.body_force[1] != 0 || id.body_force[2] != 0;
+}
+
 bool use_v1(GeneralCheckpointIdentity const& id)
 {
-    return id.les.model == LESModel::None && !native(id) && !id.vwis_stencil &&
+    return !forced(id) && id.les.model == LESModel::None && !native(id) && !id.vwis_stencil &&
            id.stores_pressure_sample;
 }
 
@@ -161,24 +161,13 @@ std::string manifest(fs::path const& root)
     return result.str();
 }
 
-void publish(fs::path const& staged, fs::path const& path)
-{
-    // The staging directory is a sibling so publishing requires one atomic
-    // namespace operation, independent of the MPI write distribution.
-#ifdef __linux__
-    if (syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE))
-        throw std::system_error(errno, std::generic_category(), "cannot publish general checkpoint");
-#else
-    require(!fs::exists(path), "destination already exists");
-    fs::rename(staged, path);
-#endif
-}
 
 std::string contract(GeneralCheckpointIdentity const& id)
 {
     std::ostringstream out;
     char const* version = magic_v2;
-    if (has_opt_in_les_treatment(id.les)) version = magic_v4;
+    if (forced(id)) version = magic_v5;
+    else if (has_opt_in_les_treatment(id.les)) version = magic_v4;
     else if (id.les.model != LESModel::None) version = magic_v3;
     else if (use_v1(id)) version = magic_v1;
     out << std::setprecision(std::numeric_limits<Real>::max_digits10) << version << '\n';
@@ -200,6 +189,10 @@ std::string contract(GeneralCheckpointIdentity const& id)
             out << '\n' << les_time_name(id.les.time_treatment) << ' '
                 << les_wall_name(id.les.wall_treatment);
         }
+    }
+    // Unforced runs preserve their existing checkpoint byte format.
+    if (forced(id)) {
+        out << "\nbody_force " << id.body_force[0] << ' ' << id.body_force[1] << ' ' << id.body_force[2];
     }
     out << '\n' << MetricData::discretization_version << '\n'
         << std::quoted(amrex::Version()) << ' ' << AMREX_SPACEDIM << ' ' << sizeof(Real)
@@ -329,7 +322,7 @@ void write_general_checkpoint(
                     history->previous_time : (state.step-1)*id.dt) << '\n';
             write_text(staging / "Header", header.str());
             write_text(staging / "Manifest", manifest(staging));
-            publish(staging, path);
+            avwis::publish_directory(staging, path);
             return std::string{};
         });
     } catch (...) {

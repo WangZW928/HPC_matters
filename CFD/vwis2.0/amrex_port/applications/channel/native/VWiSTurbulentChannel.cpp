@@ -2,6 +2,7 @@
 #include "AVWiSChannelDiagnostics.H"
 #include "AVWiSGeneralMomentum.H"
 #include "AVWiSGeneralRunOptions.H"
+#include "AVWiSInput.H"
 #include "AVWiSLESWallDistance.H"
 #include "AVWiSMetricData.H"
 #include "VWiSTurbulentChannelCheckpoint.H"
@@ -20,13 +21,11 @@
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
-#include <iostream>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
@@ -36,6 +35,29 @@ namespace native = vwis_channel;
 namespace fs = std::filesystem;
 using Faces = Array<MultiFab,3>;
 using FaceView = Array<MultiFab const*,3>;
+
+constexpr char usage[] = R"(Usage
+  avwis_vwis_turbulent_channel [inputs] [name=value ...]
+  avwis_vwis_turbulent_channel [-h | --help]
+
+Advance a turbulent channel with native VWiS on one rank.
+
+Start from projected MAC velocity
+  avwis_vwis_turbulent_channel initial_checkpoint=<MAC file> dt=<step size> steps=<final step>
+
+Continue a native run
+  avwis_vwis_turbulent_channel restart_file=<checkpoint directory> steps=<final step>
+
+Fresh runs start at step zero with zero pressure. time_scheme defaults to vwis_cn.
+Use time_scheme=vwis_bdf2 for CN startup followed by BDF2. Native restarts retain
+the saved time step, integration scheme, and LES closure.
+wall_damping=van_driest uses fixed A+=26 and y+=d*Re_tau, with friction velocity
+set by the unit channel forcing and unit half-height. wall_damping defaults to none.
+
+Use stop_after=<absolute step> with checkpoint_file=<new directory> to split a run.
+report=<file> saves JSON (default vwis_turbulent_channel.json). sample_interval=<steps>
+sets the profile cadence, and progress_interval=0 turns off progress messages.
+)";
 
 void require(bool condition, char const* message)
 {
@@ -417,6 +439,7 @@ void run()
             std::isfinite(source_options.cs*source_options.cs) && source_options.cs >= 0,
             "invalid physical grid or options in the channel checkpoint");
     auto const controls = read_controls(pp, source_options, resumed ? &contract : nullptr);
+    avwis::input::check_unused(pp, {""});
     auto const& options = controls.options;
     auto const overlaps = [](fs::path const& a, fs::path const& b) {
         auto const first = fs::weakly_canonical(fs::absolute(a));
@@ -666,29 +689,7 @@ void run()
 
 int main(int argc, char** argv)
 {
-    for (int arg = 1; arg < argc; ++arg) {
-        std::string_view const option(argv[arg]);
-        if (option != "-h" && option != "--help") continue;
-        std::cout <<
-            "Advance a turbulent channel with native VWiS on one rank.\n"
-            "\n"
-            "Start from projected MAC velocity\n"
-            "  avwis_vwis_turbulent_channel initial_checkpoint=<MAC file> dt=<step size> steps=<final step>\n"
-            "\n"
-            "Continue a native run\n"
-            "  avwis_vwis_turbulent_channel restart_file=<checkpoint directory> steps=<final step>\n"
-            "\n"
-            "Fresh runs start at step zero with zero pressure. time_scheme defaults to vwis_cn.\n"
-            "Use time_scheme=vwis_bdf2 for CN startup followed by BDF2. Native restarts retain\n"
-            "the saved time step, integration scheme, and LES closure.\n"
-            "wall_damping=van_driest uses fixed A+=26 and y+=d*Re_tau, with friction velocity\n"
-            "set by the unit channel forcing and unit half-height. wall_damping defaults to none.\n"
-            "\n"
-            "Use stop_after=<absolute step> with checkpoint_file=<new directory> to split a run.\n"
-            "report=<file> saves JSON (default vwis_turbulent_channel.json). sample_interval=<steps>\n"
-            "sets the profile cadence, and progress_interval=0 turns off progress messages.\n";
-        return 0;
-    }
+    if (avwis::input::print_help(argc, argv, usage, "")) return 0;
     amrex::Initialize(argc, argv);
     int status = 0;
     try {

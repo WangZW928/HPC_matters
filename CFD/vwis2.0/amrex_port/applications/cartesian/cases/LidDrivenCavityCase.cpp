@@ -1,3 +1,4 @@
+#include "AVWiSJson.H"
 #include "LidDrivenCavityCase.H"
 
 #include "AVWiSCaseRunnerAccess.H"
@@ -255,9 +256,9 @@ void AVWiSCaseRunnerAccess::run_lid_driven_cavity_case_impl(
               "\"ylo\":\"noslip\",\"yhi\":\"moving_wall\",\"z\":\"periodic\"},\n"
            << "  \"centerline_method\": \"linear interpolation between adjacent cell centres to x=0.5 or y=0.5; no smoothing\",\n"
            << "  \"representative_velocity_method\": \"velocity in the cell containing (0.5,0.5,0.5)\",\n"
-           << "  \"raw_outputs\": {\"field\":\"" << std::filesystem::path(field_path).filename().string()
-           << "\",\"centerlines\":\"" << std::filesystem::path(centerline_path).filename().string()
-           << "\",\"history\":\"" << std::filesystem::path(history_path).filename().string() << "\"},\n"
+           << "  \"raw_outputs\": {\"field\":" << avwis::json_string(std::filesystem::path(field_path).filename().string())
+           << ",\"centerlines\":" << avwis::json_string(std::filesystem::path(centerline_path).filename().string())
+           << ",\"history\":" << avwis::json_string(std::filesystem::path(history_path).filename().string()) << "},\n"
            << "  \"sanity\": {\n    \"all_finite\": true,\n"
            << "    \"no_nan_or_inf\": true,\n"
            << "    \"max_post_projection_abs_divergence\": " << max_post_divergence << ",\n"

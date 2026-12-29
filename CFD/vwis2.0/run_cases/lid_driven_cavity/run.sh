@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-case_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-project_dir=$(cd "$case_dir/../.." && pwd)
-exe=${VWIS_AMREX_EXE:-"$project_dir/build/amrex_port_p8/vwis_amrex_skeleton"}
-
-if [[ ! -x "$exe" ]]; then
-  echo "AMReX executable is not available: $exe" >&2
-  exit 1
+case_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+exe=${AVWIS_EXE:-${AVWIS_BUILD:+$AVWIS_BUILD/avwis}}
+if [[ -z "$exe" ]]; then
+    exe=$(command -v avwis || true)
 fi
-
-mkdir -p "$case_dir/raw" "$case_dir/figures"
-mkdir -p /tmp/vwis-lid-matplotlib-cache
-rm -f "$case_dir/raw/summary.json" "$case_dir/raw/final_field.csv" \
-      "$case_dir/raw/centerlines.csv" "$case_dir/raw/history.csv" \
-      "$case_dir/raw/solver.log" "$case_dir/raw/command.txt"
-printf '%q %q\n' "$exe" "$case_dir/inputs.in" > "$case_dir/raw/command.txt"
+if [[ ! -x "$exe" || -d "$exe" ]]; then
+    echo "Set AVWIS_EXE or AVWIS_BUILD, or install avwis on PATH." >&2
+    exit 1
+fi
+exe=$(cd -- "$(dirname -- "$exe")" && pwd -P)/$(basename -- "$exe")
+root=${AVWIS_RUN_ROOT:-${TMPDIR:-/tmp}}
+out=$(mktemp -d "$root/lid.XXXXXXXX")
+printf 'Run directory: %s\n' "$out"
+mkdir "$out/raw"
+cp "$case_dir/inputs.in" "$out/"
 (
-  cd "$case_dir"
-  "$exe" inputs.in 2>&1 | tee raw/solver.log
+    cd "$out/raw"
+    printf '%q %q\n' "$exe" ../inputs.in > command.txt
+    "$exe" ../inputs.in 2>&1 | tee solver.log
 )
-MPLCONFIGDIR=/tmp/vwis-lid-matplotlib-cache python3 "$case_dir/plot_results.py"
+cp "$case_dir/plot_results.py" "$out/"
+MPLBACKEND=Agg MPLCONFIGDIR="$out/mpl" python3 -B "$out/plot_results.py"

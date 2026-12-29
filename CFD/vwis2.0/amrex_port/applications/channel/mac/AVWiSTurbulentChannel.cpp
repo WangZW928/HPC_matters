@@ -3,6 +3,7 @@
 #include "AVWiSChannelFlux.H"
 #include "AVWiSChannelProjection.H"
 #include "AVWiSChannelSlab.H"
+#include "AVWiSInput.H"
 #include "AVWiSOutputPaths.H"
 
 #include <AMReX.H>
@@ -562,6 +563,7 @@ void run_channel()
     }
 #endif
     const Options o = read_options();
+    avwis::input::check_unused(amrex::ParmParse(), {""});
     validate_options(o);
     if (execution.ranks > o.ny) {
         throw std::runtime_error("Channel requires at least one wall-normal cell per MPI rank");
@@ -680,13 +682,7 @@ void run_channel()
 
 int main(int argc, char* argv[])
 {
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view argument(argv[i]);
-        if (argument == "-h" || argument == "--help") {
-            std::cout << avwis::channel::usage;
-            return 0;
-        }
-    }
+    if (avwis::input::print_help(argc, argv, avwis::channel::usage, "")) return 0;
 
     amrex::Initialize(argc,argv);
     int code = 0;

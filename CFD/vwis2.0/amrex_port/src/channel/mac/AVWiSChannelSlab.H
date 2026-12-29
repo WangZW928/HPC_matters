@@ -1,5 +1,5 @@
-#ifndef AVWIS_CHANNEL_SLAB_H
-#define AVWIS_CHANNEL_SLAB_H
+#ifndef AVWIS_CHANNEL_SLAB_H_
+#define AVWIS_CHANNEL_SLAB_H_
 
 #include "AVWiSTurbulentChannel.H"
 
