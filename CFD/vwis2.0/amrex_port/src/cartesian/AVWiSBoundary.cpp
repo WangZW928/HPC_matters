@@ -499,5 +499,5 @@ void AVWiSSolver::apply_boundary_pipeline(char const* stage, bool emit_diagnosti
     // Diagnostics allocate a temporary field and perform global reductions.
     // Keep them available at explicit observation points without placing them
     // unconditionally in every advection/viscosity/projection hot path.
-    if (emit_diagnostics) (void)p3_diagnostics(stage, true);
+    if (emit_diagnostics) (void)boundary_diagnostics(stage, true);
 }

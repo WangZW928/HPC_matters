@@ -1,0 +1,9 @@
+# Built-in inlet/outlet grid. Run with avwis_nasa_bump_channel.
+analytic_fixture = 1
+compact_report = 1
+vwis_stencil = 1
+dt = 0.0002
+viscosity = 0.01
+steps = 3
+box_size = 3
+report = bump.json

@@ -1,3 +1,4 @@
+#include "AVWiSPublish.H"
 #include "VWiSTurbulentChannelCheckpoint.H"
 
 #include <algorithm>
@@ -11,13 +12,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
-
-#ifdef __linux__
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 namespace vwis_channel {
 namespace {
@@ -57,18 +51,6 @@ std::string contract_text(NativeContract const& contract)
     return out.str();
 }
 
-void publish_directory(fs::path const& staging, fs::path const& target)
-{
-#ifdef __linux__
-    if (::syscall(SYS_renameat2, AT_FDCWD, staging.c_str(), AT_FDCWD, target.c_str(),
-                  RENAME_NOREPLACE) != 0) {
-        throw std::system_error(errno, std::generic_category(), "cannot publish native channel checkpoint");
-    }
-#else
-    if (fs::exists(target)) throw std::runtime_error("native channel checkpoint already exists");
-    fs::rename(staging, target);
-#endif
-}
 } // namespace
 
 NativeContract read_native_contract(std::string const& directory)
@@ -194,7 +176,7 @@ void write_native_checkpoint(std::string const& directory, NativeContract const&
         output.open(staging / "Channel");
         output << contract_text(contract) << '\n';
         output.close();
-        publish_directory(staging, fs::path(directory));
+        avwis::publish_directory(staging, fs::path(directory));
     } catch (...) {
         std::error_code ignored;
         fs::remove_all(staging, ignored);

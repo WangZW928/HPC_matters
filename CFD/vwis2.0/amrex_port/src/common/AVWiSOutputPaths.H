@@ -1,5 +1,5 @@
-#ifndef AVWIS_OUTPUT_PATHS_H
-#define AVWIS_OUTPUT_PATHS_H
+#ifndef AVWIS_OUTPUT_PATHS_H_
+#define AVWIS_OUTPUT_PATHS_H_
 
 #include <algorithm>
 #include <filesystem>

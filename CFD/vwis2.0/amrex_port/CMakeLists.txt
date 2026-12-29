@@ -34,11 +34,13 @@ if (DEFINED AMReX_VERSION AND NOT AMReX_VERSION VERSION_EQUAL AVWIS_EXPECTED_VER
     if (AVWIS_ALLOW_VERSION_MISMATCH)
         message(WARNING "AMReX ${AMReX_VERSION} differs from locked ${AVWIS_EXPECTED_VERSION}; exploratory build only.")
     else()
-        message(FATAL_ERROR "Found AMReX ${AMReX_VERSION}, but P0-P4 locks ${AVWIS_EXPECTED_VERSION}. Use the locked package or set AVWIS_ALLOW_VERSION_MISMATCH=ON for an unvalidated exploratory build.")
+        message(FATAL_ERROR "Found AMReX ${AMReX_VERSION}, but AVWiS requires ${AVWIS_EXPECTED_VERSION}. Use the locked package or set AVWIS_ALLOW_VERSION_MISMATCH=ON for an unvalidated exploratory build.")
     endif()
 elseif (NOT DEFINED AMReX_VERSION)
     message(WARNING "AMReX did not export AMReX_VERSION; record its revision before treating a build as evidence.")
 endif()
+
+include(cmake/AMReXBackend.cmake)
 
 # A CUDA AMReX package exports CUDA device annotations in its public headers.
 # Compile this port's kernel-bearing translation units with nvcc, rather than
@@ -81,9 +83,9 @@ set(AVWIS_CASE_SOURCES
     benchmarks/TaylorGreenMMSCase.cpp
     benchmarks/PhysicalChannelCase.cpp
     benchmarks/MappedChannelReferenceCase.cpp
-    cases/MappedPressureWaveCase.cpp
-    cases/NonlinearTaylorGreenCase.cpp
-    cases/LidDrivenCavityCase.cpp)
+    applications/cartesian/cases/MappedPressureWaveCase.cpp
+    applications/cartesian/cases/NonlinearTaylorGreenCase.cpp
+    applications/cartesian/cases/LidDrivenCavityCase.cpp)
 set(AVWIS_DRIVER_SOURCES
     ${AVWIS_PRODUCTION_SOURCES}
     ${AVWIS_CASE_SOURCES}
@@ -95,7 +97,8 @@ target_include_directories(avwis_driver
         ${CMAKE_CURRENT_SOURCE_DIR}/applications/cartesian
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks
-        ${CMAKE_CURRENT_SOURCE_DIR}/cases)
+        ${CMAKE_CURRENT_SOURCE_DIR}/applications/cartesian/cases
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 target_link_libraries(avwis_driver PUBLIC avwis_metric PRIVATE avwis_implicit_momentum)
 target_compile_definitions(avwis_driver PRIVATE
     AVWIS_LOCKED_VERSION="${AVWIS_EXPECTED_VERSION}"
@@ -125,3 +128,8 @@ endif()
 include(cmake/LegacyComparisons.cmake)
 include(cmake/Channel.cmake)
 include(cmake/IBM.cmake)
+
+include(cmake/Deployment.cmake)
+if (BUILD_TESTING)
+    include(cmake/ApplicationTests.cmake)
+endif()

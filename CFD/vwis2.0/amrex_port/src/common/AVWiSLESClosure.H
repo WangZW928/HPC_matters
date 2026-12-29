@@ -1,5 +1,5 @@
-#ifndef AVWIS_LES_CLOSURE_H
-#define AVWIS_LES_CLOSURE_H
+#ifndef AVWIS_LES_CLOSURE_H_
+#define AVWIS_LES_CLOSURE_H_
 
 #include <AMReX_GpuQualifiers.H>
 #include <AMReX_REAL.H>

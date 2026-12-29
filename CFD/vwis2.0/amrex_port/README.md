@@ -1,6 +1,6 @@
 # AVWiS 单层不可压缩流求解器
 
-[项目首页](../README.md) · [算例结果](../_Docs/07_算例与计算结果.md) · [模块索引](../_Docs/01_模块详解.md) · [测试入口](tests/README.md)
+[首次运行](#构建与首次运行) · [参数索引](PARAMETERS.md) · [项目首页](../README.md) · [算例结果](../_Docs/07_算例与计算结果.md) · [模块索引](../_Docs/01_模块详解.md) · [测试入口](tests/README.md)
 
 一般非正交网格从 [avwis_general_flow](applications/flow/AVWiSGeneralFlow.cpp) 开始。默认算例是弯曲的周期通道，沿 x、z 周期，y 两壁静止无滑移。导入外部网格时，按算例指定边界。程序支持单相常密度流动，完整范围见[开发手册](../_Docs/README.md)。
 
@@ -9,7 +9,8 @@
 | 可执行文件 | 输入与用途 | 直接相关的代码 |
 | --- | --- | --- |
 | `avwis_general_flow` | `avwis.*` 参数。一般曲线网格、动量和压力联合推进、CN 与 BDF2、LES | [流动算子](src/flow/)、[几何度量](src/geometry/) |
-| `avwis` | `inputs/*.in`。支持 `solve`、`case_*` 和 `benchmark_*`，用于笛卡尔、正交映射与特定弱剪切算例 | [驱动](applications/cartesian/)、[求解器](src/cartesian/)、[算例](cases/)、[基准](benchmarks/) |
+| `avwis_nasa_bump_channel` | 无前缀参数。低 K 入口、高 K 出口的曲线通道 | [通道驱动](applications/flow/bump/)、[直通道示例](examples/bump.in) |
+| `avwis` | `inputs/*.in`。支持 `solve`、`case_*` 和 `benchmark_*`，用于笛卡尔、正交映射与特定弱剪切算例 | [驱动](applications/cartesian/)、[求解器](src/cartesian/)、[算例实现](applications/cartesian/cases/)、[基准](benchmarks/) |
 | `avwis_ibm_flow` | `ibm.*` 参数。闭合三角面、静止或给定平移、单层笛卡尔投影及升阻力 | [驱动](applications/ibm/)、[算法](src/ibm/)、[圆柱输入和运行说明](cases/ibm/README.md) |
 | `avwis_turbulent_channel` | 平板交错网格、三级 RK 与 Fourier 投影。MPI 按壁法向分层，CUDA 每进程一张卡，支持跨节点 | [驱动](applications/channel/mac/)、[计算与通信](src/channel/mac/)、[full512](cases/full512/) |
 | `avwis_vwis_turbulent_channel` | 使用原 VWiS 面模板和原生增量投影的单进程通道 | [原生通道](applications/channel/native/) |
@@ -19,11 +20,55 @@
 
 ## 构建与首次运行
 
-在远程计算节点使用 C++17、CMake 3.20 或更高版本和[锁定的 AMReX 26.04](amrex_version.lock)。依赖需要 3D、双精度及线性求解器。按[编译与运行](../_Docs/04_编译与运行.md)准备 `AVWIS_SOURCE`、`AVWIS_BUILD` 与 `AMReX_DIR`。每种后端和构建配置单独建目录，输出写入独立运行目录。
+在 Linux 上，准备 C++17 编译器、CMake 3.20 或更新版本、Bash、Git 和 `flock`。在本目录运行以下命令。脚本默认下载 AMReX，核对标签及提交号，构建串行 CPU 版并安装两个小算例。已有串行 CPU 依赖时，可给脚本传入 `--amrex-dir /path/to/lib/cmake/AMReX`，或设置环境变量 `AMReX_DIR`。
+
+```bash
+./scripts/build_cpu.sh --no-tests --jobs 4
+prefix="$PWD/build/cpu-bootstrap/install"
+run=$(mktemp -d)
+cd "$run"
+"$prefix/bin/avwis_general_flow" "$prefix/share/avwis/examples/channel.in"
+"$prefix/bin/avwis_nasa_bump_channel" "$prefix/share/avwis/examples/bump.in"
+printf '结果目录 %s\n' "$run"
+```
+
+[第一个算例](examples/channel.in)从静止起步，沿 x 施加 0.01 的恒定加速度，在扭曲网格上推进四步。查看 `flow.json` 中的 `status` 和末步散度，用 ParaView 打开 **`flow-vtk/flow.pvts`**。索引与同目录的分块文件要一起保留。[第二个算例](examples/bump.in)在内置直通道上验证进出口，推进三步。查看 `bump.json` 中的 `inlet_flux` 和 `outlet_flux`。两个报告完成时均有 `"status":"COMPLETED"`。重跑时换一个空目录，避免与前一次输出冲突。
+
+要算自己的问题，先查[程序与参数对照](PARAMETERS.md)。例如在上面的运行目录中执行以下命令，可以给出均匀初速，再独立保存一组场。
+
+```bash
+"$prefix/bin/avwis_general_flow" "$prefix/share/avwis/examples/channel.in" \
+  avwis.initial_condition=uniform 'avwis.initial_velocity=0.1 0 0' \
+  avwis.report_file=uniform.json avwis.vtk_dir=uniform-vtk
+```
+
+## 单独取出求解器
+
+默认构建所需的源码、测试和示例都在 `amrex_port` 中。要从已提交的版本导出独立源码包，在仓库根目录执行下面的命令。归档使用当前提交，工作区中尚未提交的改动不会进入压缩包。
+
+```bash
+git archive --format=tar.gz --prefix=avwis/ -o avwis.tar.gz HEAD:CFD/vwis2.0/amrex_port
+```
+
+解压后从 `avwis/` 运行上面的构建脚本。可选 PETSc 原程序对照需要相邻的 `vwis2.0/` 源码，开发手册和历史图表留在原仓库。
+
+## 已有依赖与多进程构建
+
+在源码目录用 `cpu`、`mpi` 或 `cuda` 预设匹配已安装的 AMReX。下面以 CPU MPI 为例，启用测试还需要 Python 3 和 NumPy。CUDA 构建按目标设备增设 `-DCMAKE_CUDA_ARCHITECTURES`。安装时可用 `--prefix` 指定位置。
+
+```bash
+cmake --preset mpi -DAMReX_DIR=/path/to/lib/cmake/AMReX
+cmake --build --preset mpi -j 4
+ctest --preset mpi
+cmake --install build/mpi --prefix "$PWD/build/mpi/install"
+```
+
+生产构建默认使用[锁定的 AMReX 26.04](amrex_version.lock)。依赖需要 3D、双精度及线性求解器。按[编译与运行](../_Docs/04_编译与运行.md)准备 `AVWIS_SOURCE`、`AVWIS_BUILD` 与 `AMReX_DIR`。每种后端和构建配置单独建目录，输出写入独立运行目录。
 
 | CMake 选项 | 默认值 | 影响 |
 | --- | --- | --- |
-| `BUILD_TESTING` | ON | 启用 CTest、`avwis_contracts` 及验证驱动，包括 `avwis_nasa_bump_channel`。普通生产构建可关掉 |
+| `BUILD_TESTING` | ON | 启用 CTest、`avwis_contracts` 及验证驱动。关闭后仍提供进出口通道 |
+| `AVWIS_ENABLE_WARNINGS` | OFF | 为生产目标启用编译器告警。自动构建脚本接受 `--warnings` |
 | `AVWIS_BUILD_CHANNEL` | ON | 在双精度 CPU 或 CUDA 构建中提供两种通道程序。设为 OFF 可省去两套专用驱动和它们的运行测试 |
 | `AVWIS_BUILD_IBM` | ON | 构建双精度 CPU 或 CUDA 浸入边界程序。开启测试且 CPU 依赖支持 EB 时，另有独立的 EB 圆柱对照 |
 | `AVWIS_TEST_CHANNEL_GPUS` | 0 | MPI + CUDA 下取 0 关闭分布式通道测试，取 ≥ 2 的整数指定测试卡数。生产运行由 MPI 进程数决定 |
@@ -46,6 +91,8 @@ cd "$run"
 上例完成后打开 `report.json`。应有 `status=COMPLETED`、`initial_step=0`，且 `series` 的最后一项为第 4 步。先核对 `solver_max_divergence` 和 `pressure_residual_l2`，再按[数据流说明](../_Docs/02_数据流与求解流程.md)检查 `time` 和 `pressure_time`。本例请求回滚探测，通过后应有 `rollback_verified=true`。未请求探测或重启后没有推进时，该字段为 `false`。
 
 通用驱动的报告、场和新检查点须使用独立路径，且要与重启目录、网格和拓扑输入分开。启动时会检查同名、符号链接、已有硬链接和上下级目录冲突。直接写入的场文件也拒绝覆盖已有多个硬链接的普通文件。
+
+六个生产程序都接受 `-h` 和 `--help`。程序在推进前检查各自参数范围内未使用的键，默认报错退出。`avwis` 同时检查 `avwisbcs.*`。要沿用混合输入，可在对应前缀下设置 `strict_unused=0`，此时只给出警告。测试程序 `avwis_contracts` 的 `contract_*` 模式允许回调读取参数，结束时默认警告，指定 `avwis.strict_unused=1` 后改为报错。
 
 需要修改实现时，先查[模块表](../_Docs/01_模块详解.md)。[顶层 CMake](CMakeLists.txt) 管理依赖和通用入口，[cmake](cmake/) 按功能组织流动、通道、CUDA 和测试注册。早期阶段的长篇记录可在 [a8fbe70 版使用说明](https://github.com/WangZW928/HPC_matters/blob/a8fbe7089228333de08b20c1240cb67cfdc9f48e/CFD/vwis2.0/amrex_port/README.md)查阅。
 

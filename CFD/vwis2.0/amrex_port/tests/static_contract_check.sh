@@ -19,7 +19,7 @@ required=(
     inputs/p2_boundary_face.in
     inputs/p3_cartesian_boundary.in
     inputs/p3_legacy_supported.in
-    inputs/p3_legacy_rejected.in
+    tests/inputs/reject/p3_legacy_rejected.in
     inputs/p4_periodic_projection.in
     inputs/p4_closed_neumann_projection.in
     inputs/p4_inflow_outflow_projection.in
@@ -31,19 +31,19 @@ required=(
     inputs/p5_boundary_multibox_viscous.in
     inputs/p5_explicit_time.in
     inputs/p0_cartesian_benchmark.in
-    inputs/p5_explicit_cfl_rejected.in
+    tests/inputs/reject/p5_explicit_cfl_rejected.in
     inputs/p8_sampling_statistics.in
     inputs/p10_lid_cavity_sanity.in
-    inputs/unknown_mode.in
+    tests/inputs/reject/unknown_mode.in
     inputs/p5_analytic_orthogonal_projection.in
-    inputs/p5_mapped_cartesian_rejected.in
+    tests/inputs/reject/p5_mapped_cartesian_rejected.in
     inputs/p5_c5_mapped_wall_boundary.in
     inputs/p5_c5_mapped_periodic_boundary.in
     inputs/p5_c52_mapped_inflow_outflow.in
     inputs/p5_c52_mapped_wall_modes.in
-    inputs/p5_c52_mapped_legacy_rejected.in
-    inputs/p5_c52_mapped_moving_normal_rejected.in
-    inputs/p5_c52_nonorthogonal_rejected.in
+    tests/inputs/reject/p5_c52_mapped_legacy_rejected.in
+    tests/inputs/reject/p5_c52_mapped_moving_normal_rejected.in
+    tests/inputs/reject/p5_c52_nonorthogonal_rejected.in
     inputs/c8_mapped_channel_16.in
     inputs/c8_mapped_channel_32.in
     inputs/c8_mapped_channel_64.in
@@ -82,7 +82,7 @@ fi
 
 # Keep the product-name migration guard on source, fixtures and build scripts.
 legacy_name='Vwis'"AmrEx"'|vwis_amrex'"_"
-if grep -nE "$legacy_name" "${production[@]}" inputs/*.in CMakeLists.txt CMakePresets.json **/*.cmake; then
+if grep -nE "$legacy_name" "${production[@]}" inputs/*.in tests/inputs/reject/*.in CMakeLists.txt CMakePresets.json **/*.cmake; then
     fail 'stale legacy product or build identifier'
 else
     [[ $? == 1 ]] || fail 'could not scan project names'

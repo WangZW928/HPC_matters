@@ -8,6 +8,8 @@
 
 *颜色直接取自 32 × 32 个单元，积分流线时才对速度插值。* [原始场](raw/final_field.csv) · [矢量图](figures/velocity_streamlines.svg)
 
+当前单进程 CPU 程序按本页输入重跑 2,000 步，末步动能为 0.03275766，全程最大投影后绝对散度约为 5.44 × 10⁻¹²。相同输入在本次改动前后的程序中得到相同的中心线、终态、时间历史和摘要。下表的 0.0183211 来自更早的归档，两次计算的差异原因尚未确定。请把新结果与同版本程序对照。
+
 ## 设置与离散
 
 单位立方体划分为 32 × 32 × 1 个单元，仅 z 周期，因此流动等效为二维。上壁速度为 $(1,0,0)$，左右壁和底壁静止，无滑移。运动黏度为 0.01。用显式 Euler 预测和 MAC 压力投影推进 2,000 步，步长为 0.005。
@@ -47,21 +49,10 @@ ctest --test-dir "${AVWIS_BUILD:?}" -R '^avwis_lid_driven_cavity_sanity$' \
   --no-tests=error --output-on-failure
 ~~~
 
-要按归档物理参数重新计算，可用当前 `avwis` 的 `case_lid_cavity`，在新目录中运行。对照上表时先检查首步散度及输出格式。该命令采用现行接口，图和表来自旧版输出。
+按归档的雷诺数和网格复算 2,000 步，需要单进程 CPU 版 `avwis`、Python 3、Matplotlib 和 NumPy。[运行脚本](run.sh)在 `AVWIS_RUN_ROOT` 下创建独立目录，未设置时使用系统临时目录。脚本会打印目录名，逐步记录和终态写在新目录的 `raw/`，图片写在 `figures/`。本页图表保留历史计算结果。
 
 ~~~bash
-set -eu
-out=$(mktemp -d "${AVWIS_RUN_ROOT:?}/lid.XXXXXXXX")
-mkdir "$out/raw"
-(
-  cd "$out"
-  "${AVWIS_BUILD:?}/avwis" "${AVWIS_SOURCE:?}/inputs/p10_lid_cavity_sanity.in" \
-    "avwis.n_cell=32 32 1" avwis.max_grid_size=8 avwis.run_steps=2000 \
-    avwis.metadata_file=raw/summary.json avwis.field_file=raw/final_field.csv \
-    avwis.centerline_file=raw/centerlines.csv avwis.history_file=raw/history.csv
-)
-cp "$AVWIS_SOURCE/../run_cases/lid_driven_cavity/plot_results.py" "$out/"
-MPLBACKEND=Agg MPLCONFIGDIR="$out/mpl" python3 -B "$out/plot_results.py"
+AVWIS_BUILD=/path/to/build ./run.sh
 ~~~
 
-[绘图脚本](plot_results.py)需要 Matplotlib 和 NumPy。历史环境为 AMReX 26.04、GNU C++ 13.3.0、CMake 3.28.3、Matplotlib 3.11.1、NumPy 2.5.1。[旧输入](inputs.in)和[旧脚本](run.sh)对应早期 `vwis.*` 接口。旧脚本会清理同目录已有输出，请仅作追溯。完整环境和旧命令见[原版运行记录](https://github.com/WangZW928/HPC_matters/blob/a3a1d388cf14a8609ec9518f509ebc3672d4b995/CFD/vwis2.0/run_cases/lid_driven_cavity/README.md)。
+如果已将 `avwis` 安装到 `PATH`，直接运行 `./run.sh`。也可以只用[输入文件](inputs.in)在空目录运行求解器，再按需调用[绘图脚本](plot_results.py)。复查时先核对首步散度和分盒。历史环境和旧命令见[原版运行记录](https://github.com/WangZW928/HPC_matters/blob/a3a1d388cf14a8609ec9518f509ebc3672d4b995/CFD/vwis2.0/run_cases/lid_driven_cavity/README.md)。

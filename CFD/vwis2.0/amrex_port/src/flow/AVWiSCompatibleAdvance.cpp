@@ -1,3 +1,4 @@
+#include "AVWiSVector3.H"
 #include "AVWiSCompatibleAdvance.H"
 #include "AVWiSGeneralPressureMG.H"
 
@@ -58,11 +59,7 @@ Vector3 vector_at(Field const& f, Index const& i) noexcept
     return {value(f,i,0), value(f,i,1), value(f,i,2)};
 }
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real dot(Vector3 const& u, Vector3 const& v) noexcept
-{
-    return u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
-}
+using avwis::vector3::dot;
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Vector3 trace(Vector3 const& left, Vector3 const& right, Real a) noexcept

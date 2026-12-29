@@ -78,8 +78,8 @@ public:
     void mark_valid_modified() { m_solver.mark_valid_modified(); }
     void sync_ucat_from_ucont() { m_solver.sync_ucat_from_ucont(); }
     void sync_ucont_from_ucat() { m_solver.sync_ucont_from_ucat(); }
-    P3Diagnostics p3_diagnostics(char const* stage, bool require_fresh) const {
-        return m_solver.p3_diagnostics(stage, require_fresh);
+    BoundaryDiagnostics boundary_diagnostics(char const* stage, bool require_fresh) const {
+        return m_solver.boundary_diagnostics(stage, require_fresh);
     }
     void validate_projection_boundary_policy() const {
         m_solver.validate_projection_boundary_policy();

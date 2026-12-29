@@ -1,12 +1,16 @@
+#include "AVWiSRollback.H"
+#include "AVWiSVector3.H"
+#include "AVWiSFlowData.H"
+#include "AVWiSGeneralMomentum.H"
 #include "AVWiSCompatibleAdvance.H"
 #include "AVWiSGeneralCheckpoint.H"
+#include "AVWiSGeneralFieldOutput.H"
+#include "AVWiSInput.H"
 #include "AVWiSLegacyGrid.H"
 #include "AVWiSMetricData.H"
 #include "AVWiSLESWallDistance.H"
-#include "AVWiSOutputPaths.H"
 
 #include <AMReX.H>
-#include <AMReX_Arena.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MFParallelFor.H>
@@ -17,14 +21,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace amrex;
@@ -36,52 +39,6 @@ constexpr Real pi = 3.1415926535897932384626433832795;
 void require(bool condition, char const* message)
 {
     if (!condition) throw std::runtime_error(message);
-}
-
-void check_io(bool good)
-{
-    int ok = good;
-    ParallelDescriptor::ReduceIntMin(ok);
-    require(ok != 0, "cannot write general-flow case output");
-}
-
-void check_output_paths(std::string const& report, std::string const& field,
-                        std::string const& checkpoint, std::string const& restart,
-                        std::string const& grid, std::string const& topology)
-{
-    enum {overlap, ready, linked_field};
-    int result = overlap;
-    if (ParallelDescriptor::IOProcessor()) {
-        try {
-            auto const resolve = [](std::string const& name) {
-                return name.empty() ? std::filesystem::path{} : avwis::resolved_path(name);
-            };
-            const auto field_destination = resolve(field);
-            const std::filesystem::path outputs[]{resolve(report),field_destination,resolve(checkpoint)};
-            const std::filesystem::path inputs[]{resolve(restart),resolve(grid),resolve(topology)};
-            bool distinct = true;
-            for (int i = 0; i < 3 && distinct; ++i) {
-                for (int j = 0; j < i && distinct; ++j) {
-                    distinct = !avwis::paths_overlap(outputs[i],outputs[j]);
-                }
-                for (auto const& input : inputs) {
-                    distinct = distinct && !avwis::paths_overlap(outputs[i],input);
-                }
-            }
-            if (distinct) {
-                // The field writer truncates the file in place.
-                const bool has_hard_links = !field_destination.empty() &&
-                    std::filesystem::is_regular_file(field_destination) &&
-                    std::filesystem::hard_link_count(field_destination) > 1;
-                result = has_hard_links ? linked_field : ready;
-            }
-        } catch (std::exception const&) {
-            result = overlap;
-        }
-    }
-    ParallelDescriptor::Bcast(&result, 1, ParallelDescriptor::IOProcessorNumber());
-    require(result != overlap, "invalid or overlapping general-flow input/output paths");
-    require(result != linked_field, "general-flow field_file cannot overwrite a file with multiple hard links");
 }
 
 class WarpedChannel final : public CoordinateMapping {
@@ -120,17 +77,9 @@ AMREX_GPU_HOST_DEVICE Real edge_integral(int d, int i, int j, int k, Vec const& 
     return .020*h[2]*f*std::sin(x)*std::cos(z);
 }
 
-AMREX_GPU_HOST_DEVICE Vec cross(Vec const& a, Vec const& b) noexcept
-{
-    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
-}
+using avwis::vector3::dot;
 
-AMREX_GPU_HOST_DEVICE Real dot(Vec const& a, Vec const& b) noexcept
-{
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-}
-
-void initialize(Geometry const& geometry, FaceView const& area, Faces& flux, MultiFab& velocity)
+void initialize_vortex(Geometry const& geometry, FaceView const& area, Faces& flux, MultiFab& velocity)
 {
     auto const h=geometry.CellSizeArray();
     auto const ny=geometry.Domain().length(1);
@@ -153,27 +102,7 @@ void initialize(Geometry const& geometry, FaceView const& area, Faces& flux, Mul
         }
         flux[d].OverrideSync(geometry.periodicity());
     }
-    for (MFIter mfi(velocity); mfi.isValid(); ++mfi) {
-        GpuArray<Array4<Real const>,3> const s{
-            area[0]->const_array(mfi),area[1]->const_array(mfi),area[2]->const_array(mfi)};
-        GpuArray<Array4<Real const>,3> const f{
-            flux[0].const_array(mfi),flux[1].const_array(mfi),flux[2].const_array(mfi)};
-        auto const u=velocity.array(mfi);
-        ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-            GpuArray<Vec,3> a{};
-            Vec b{};
-            for (int d=0; d<3; ++d) {
-                auto const ii=i+(d==0), jj=j+(d==1), kk=k+(d==2);
-                for (int c=0; c<3; ++c)
-                    a[d][c]=s[d](i,j,k,c)+s[d](ii,jj,kk,c);
-                b[d]=f[d](i,j,k)+f[d](ii,jj,kk);
-            }
-            auto const ax=cross(a[1],a[2]), ay=cross(a[2],a[0]), az=cross(a[0],a[1]);
-            auto const determinant=dot(a[0],ax);
-            for (int c=0; c<3; ++c)
-                u(i,j,k,c)=(b[0]*ax[c]+b[1]*ay[c]+b[2]*az[c])/determinant;
-        });
-    }
+    reconstruct_general_cell_velocity({&flux[0], &flux[1], &flux[2]}, area, velocity);
 }
 
 Real kinetic_energy(MultiFab const& velocity, MultiFab const& volume)
@@ -266,162 +195,33 @@ void write_measure(std::ostream& out, FlowMeasure const& a)
         << ",\"max_divergence\":" << a.divergence << ",\"max_wall_flux\":" << a.wall_flux << ",\"max_wall_velocity\":" << a.wall_velocity;
 }
 
-void write_fields(std::string const& path, Box const& domain, Faces const& flux,
-                  MultiFab const& velocity, MultiFab const& pressure,
-                  MultiFab const& sampled_pressure, GeneralTimeMethod time_method)
-{
-    MultiFab packed(velocity.boxArray(),velocity.DistributionMap(),9,0);
-    auto const top=domain.bigEnd(1);
-    for (MFIter mfi(packed); mfi.isValid(); ++mfi) {
-        auto const a=packed.array(mfi);
-        auto const u=velocity.const_array(mfi);
-        auto const p=pressure.const_array(mfi), sampled=sampled_pressure.const_array(mfi);
-        auto const fx=flux[0].const_array(mfi), fy=flux[1].const_array(mfi), fz=flux[2].const_array(mfi);
-        ParallelFor(mfi.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-            a(i,j,k,0)=fx(i,j,k);
-            a(i,j,k,1)=fy(i,j,k);
-            a(i,j,k,2)=fz(i,j,k);
-            for (int c=0; c<3; ++c) a(i,j,k,3+c)=u(i,j,k,c);
-            a(i,j,k,6)=p(i,j,k);
-            a(i,j,k,7)=sampled(i,j,k);
-            a(i,j,k,8)=j==top ? fy(i,j+1,k) : 0;
-        });
-    }
-    DistributionMapping io(Vector<int>{ParallelDescriptor::IOProcessorNumber()});
-    MultiFab gathered(BoxArray(domain),io,9,0);
-    gathered.ParallelCopy(packed);
-    Gpu::streamSynchronize();
-    bool ok=true;
-    if (ParallelDescriptor::IOProcessor()) {
-        FArrayBox host(domain,9,The_Pinned_Arena());
-        Gpu::dtoh_memcpy(host.dataPtr(),gathered[0].dataPtr(),host.size()*sizeof(Real));
-        auto const a=host.const_array();
-        std::ofstream out(path);
-        auto const* pressure_name = time_method == GeneralTimeMethod::VWiSBDF2 ? "P_accepted" : "P_half";
-        out << std::setprecision(17) << "i,j,k,Fx,Fy,Fz,u,v,w," << pressure_name << ",P_aligned,Fy_top\n";
-        for (int k=0; k<=domain.bigEnd(2); ++k)
-            for (int j=0; j<=domain.bigEnd(1); ++j)
-                for (int i=0; i<=domain.bigEnd(0); ++i) {
-                    out << i << ',' << j << ',' << k;
-                    for (int c=0; c<9; ++c) out << ',' << a(i,j,k,c);
-                    out << '\n';
-                }
-        out.close();
-        ok=bool(out);
-    }
-    check_io(ok);
-}
+// Parse and validate the complete application contract before allocating solver fields.
+class FlowRun {
+public:
+    explicit FlowRun(ParmParse const& pp);
+    void advance_to_stop() const;
 
-bool unchanged(MultiFab const& current, MultiFab const& original, bool with_halos = true)
-{
-    int const ghosts = with_halos ? current.nGrow() : 0;
-    MultiFab difference(current.boxArray(),current.DistributionMap(),current.nComp(),ghosts);
-    MultiFab::Copy(difference,current,0,0,current.nComp(),ghosts);
-    MultiFab::Subtract(difference,original,0,0,current.nComp(),ghosts);
-    for (int c=0; c<current.nComp(); ++c)
-        if (difference.norm0(c,ghosts)!=0) return false;
-    return true;
-}
-
-MultiFab snapshot(MultiFab const& field, bool with_halos = true)
-{
-    if (!field.isDefined()) return {};
-    MultiFab copy(field.boxArray(),field.DistributionMap(),field.nComp(),field.nGrow());
-    MultiFab::Copy(copy,field,0,0,field.nComp(),with_halos ? field.nGrow() : 0);
-    return copy;
-}
-
-bool same_snapshot_field(MultiFab const& current, MultiFab const& previous, bool with_halos = true)
-{
-    return current.isDefined() == previous.isDefined() &&
-           (!current.isDefined() || (current.boxArray() == previous.boxArray() &&
-           current.DistributionMap() == previous.DistributionMap() &&
-           current.nGrowVect() == previous.nGrowVect() &&
-           current.nComp() == previous.nComp() && unchanged(current, previous, with_halos)));
-}
-
-template<class Step>
-void verify_rollback(GeneralAdvanceState& state, GeneralAdvanceOptions options,
-                     VWiSIncrementalHistory const* history, LESDiagnostics const* les,
-                     Step const& advance)
-{
-    auto const old_p=snapshot(state.pressure), old_u=snapshot(state.velocity);
-    Faces const old_f{snapshot(*state.flux[0]),snapshot(*state.flux[1]),snapshot(*state.flux[2])};
-    auto const time=state.time;
-    auto const step=state.step;
-    auto const pressure_time=state.pressure_time;
-    MultiFab const old_inlet = history ? snapshot(history->previous_velocity) : MultiFab{};
-    Faces old_history;
-    int const previous_step = history ? history->previous_step : -1;
-    Real const previous_time = history ? history->previous_time : 0;
-    Real const previous_dt = history ? history->previous_dt : 0;
-    bool const zero_padding = history && history->zero_padded_restart;
-    bool const zero_padded_outlet_corners = history && history->zero_padded_outlet_corners;
-    if (history) {
-        for (int d = 0; d < 3; ++d) old_history[d] = snapshot(history->previous_flux[d]);
-    }
-    auto const les_fields = [](LESDiagnostics const& output) {
-        return Array<MultiFab const*,9>{&output.cs2, &output.eddy_viscosity, &output.strain_magnitude,
-            &output.stress, &output.traction[0], &output.traction[1], &output.traction[2],
-            &output.lm, &output.mm};
-    };
-    std::optional<Array<MultiFab,9>> old_les;
-    if (les) {
-        old_les.emplace();
-        auto const fields = les_fields(*les);
-        // Only valid LES fields are published. The eddy-viscosity scratch
-        // halo can contain unused exterior cells.
-        for (std::size_t i = 0; i < fields.size(); ++i) (*old_les)[i] = snapshot(*fields[i], false);
-    }
-    options.max_iterations=1;
-    options.absolute_tolerance=1e-30;
-    options.relative_tolerance=1e-30;
-    auto const failed=advance(options);
-    using Status = GeneralAdvanceResult::Status;
-    bool const newton = options.nonlinear_solver == GeneralNonlinearSolver::NewtonGMRES;
-    bool const met_limit = failed.status == Status::IterationLimit && failed.iterations == 1;
-    bool const newton_failure = newton &&
-        (failed.status == Status::LinearFailure || failed.status == Status::LineSearchFailure);
-    Real const offset = options.vwis_time_scheme == VWiSTimeScheme::BDF2 && step > 0 ? 1 : .5;
-    if (failed.converged || failed.les || !(met_limit || newton_failure) ||
-        failed.pressure_time != time+offset*options.dt)
-        throw std::runtime_error("rollback did not reach its nonlinear rejection: "+
-                                 advance_failure_message(step+1,failed));
-    require(state.time==time && state.step==step && state.pressure_time==pressure_time &&
-            unchanged(state.pressure,old_p) && unchanged(state.velocity,old_u),
-            "general-flow failed step changed pressure, velocity, time, or step");
-    for (int d=0; d<3; ++d)
-        require(unchanged(*state.flux[d],old_f[d]), "general-flow failed step changed flux");
-    if (les) {
-        auto const fields = les_fields(*les);
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            require(same_snapshot_field(*fields[i],(*old_les)[i],false), "failed step changed accepted LES fields");
-        }
-    }
-    if (history) {
-        require(same_snapshot_field(history->previous_velocity,old_inlet) &&
-                history->previous_step == previous_step && history->previous_time == previous_time &&
-                history->previous_dt == previous_dt && history->zero_padded_restart == zero_padding &&
-                history->zero_padded_outlet_corners == zero_padded_outlet_corners,
-                "general-flow failed step changed native history");
-        for (int d = 0; d < 3; ++d)
-            require(same_snapshot_field(history->previous_flux[d],old_history[d]),
-                    "general-flow failed step changed flux history");
-    }
-}
-
-void run()
-{
-    ParmParse pp("avwis");
+private:
+    void read_grid(ParmParse const& pp);
     int steps = 8, max_grid_size = 4, stop_after = -1;
-    std::string checkpoint_file, restart_file, grid_file, grid_topology, grid_format = "text";
-    Real characteristic_length = 1;
-    Vector<int> n{6,6,6};
-    std::string report_path="general_flow.json", field_path;
-    Real sample_time=-1, max_initial_projection_energy_loss=1;
-    bool rollback=false, local_conservation=false, zero_padded_restart=false;
-    bool les_statistics = true;
+    std::string checkpoint_file, restart_file, grid_file;
+    std::string report_path = "general_flow.json", field_path, vtk_dir;
+    std::string pressure_preconditioner = "diagonal";
+    Real requested_sample_time = -1, max_initial_projection_energy_loss = 1;
+    bool rollback = false, local_conservation = false, zero_padded_restart = false;
+    bool les_statistics = true, native = false;
     GeneralAdvanceOptions options;
+    GeneralTimeMethod time_method;
+    avwis::FlowData data;
+    std::unique_ptr<CoordinateMapping> mapping;
+    std::string grid_fingerprint = "warped-periodic-channel-v1";
+    std::vector<LegacyGridBlock> imported_blocks;
+    Vector<int> n, boundary_periodicity;
+    Vector<std::string> boundary_sides;
+};
+
+FlowRun::FlowRun(ParmParse const& pp)
+{
     options.dt=.01;
     options.viscosity=.01;
     options.absolute_tolerance=1e-14;
@@ -433,18 +233,15 @@ void run()
     pp.query("stop_after", stop_after);
     pp.query("checkpoint_file", checkpoint_file);
     pp.query("restart_file", restart_file);
-    pp.query("grid_file", grid_file);
-    pp.query("grid_format", grid_format);
-    pp.query("grid_topology", grid_topology);
-    pp.query("characteristic_length", characteristic_length);
+    data = avwis::read_flow_data(pp, !restart_file.empty());
     pp.query("dt",options.dt);
     pp.query("viscosity",options.viscosity);
     pp.query("energy_constraint",options.energy_constraint);
     pp.query("local_conservation",local_conservation);
-    auto const time_method = read_general_time_options(pp, options);
+    time_method = read_general_time_options(pp, options);
     options.les = read_general_les_options(pp);
     pp.query("les_statistics",les_statistics);
-    bool const native = time_method != GeneralTimeMethod::CoupledCN;
+    native = time_method != GeneralTimeMethod::CoupledCN;
     pp.query("vwis_zero_padded_restart",zero_padded_restart);
     require(!zero_padded_restart || native, "vwis_zero_padded_restart requires a native time_scheme");
     bool const projection_energy_limit =
@@ -463,6 +260,8 @@ void run()
     pp.query("pressure_absolute_tolerance",options.pressure.absolute_tolerance);
     pp.query("audit_energy_budget",options.audit_energy_budget);
     pp.query("pressure_max_iterations", options.pressure.max_iterations);
+    require(!data.forced() || !(local_conservation || options.energy_constraint || options.audit_energy_budget),
+            "avwis.body_force requires face evolution without energy_constraint or audit_energy_budget");
     require(options.les.model == LESModel::None ||
             !(local_conservation || options.energy_constraint || options.audit_energy_budget),
             "LES requires face-authoritative flow without the coupled energy constraint or power audit");
@@ -472,7 +271,6 @@ void run()
             "local_conservation supports nonlinear_solver=picard");
     require(!options.energy_constraint || options.nonlinear_solver != GeneralNonlinearSolver::Anderson,
             "anderson requires energy_constraint=0");
-    std::string pressure_preconditioner = "diagonal";
     pp.query("pressure_preconditioner", pressure_preconditioner);
     if (pressure_preconditioner == "normal_ldlt") {
 #ifdef AVWIS_HAVE_NORMAL_LDLT
@@ -493,10 +291,10 @@ void run()
                 "avwis.pressure_preconditioner must be diagonal, normal_ldlt, boomer_amg or geometric_mg");
     }
     pp.query("max_grid_size",max_grid_size);
-    pp.queryarr("n_cell",n);
     pp.query("report_file",report_path);
     pp.query("field_file",field_path);
-    pp.query("pressure_sample_time",sample_time);
+    pp.query("vtk_dir",vtk_dir);
+    pp.query("pressure_sample_time",requested_sample_time);
     pp.query("verify_rollback",rollback);
     if (stop_after == -1) stop_after = steps;
     require(steps > 0 && steps < std::numeric_limits<int>::max() && stop_after > 0 && stop_after <= steps &&
@@ -505,50 +303,49 @@ void run()
             options.pressure.max_iterations > 0 &&
             std::isfinite(options.dt) && options.dt>0 && std::isfinite(steps*options.dt) &&
             std::isfinite(options.viscosity) && options.viscosity>=0 &&
-            std::isfinite(sample_time) && !report_path.empty(),
+            std::isfinite(requested_sample_time) && !report_path.empty(),
             "invalid general-flow run controls");
-    check_output_paths(report_path, field_path, checkpoint_file, restart_file, grid_file, grid_topology);
-    bool const sample_final_pressure = sample_time < 0;
-    if (sample_final_pressure) sample_time = -1;
-    Real const requested_sample_time = sample_time;
-    require(sample_final_pressure || (sample_time>=.5*options.dt && sample_time<=accepted_pressure_time(time_method, steps, options.dt)),
+    if (requested_sample_time < 0) requested_sample_time = -1;
+    require(requested_sample_time < 0 ||
+            (requested_sample_time >= .5*options.dt &&
+             requested_sample_time <= accepted_pressure_time(time_method, steps, options.dt)),
             "requested pressure sample is outside computed pressure times");
+    read_grid(pp);
+}
 
-    std::unique_ptr<CoordinateMapping> mapping;
-    std::string grid_fingerprint = "warped-periodic-channel-v1";
-    std::vector<LegacyGridBlock> imported_blocks;
-    Vector<int> boundary_periodicity{1, 0, 1};
-    Vector<std::string> boundary_sides{"periodic", "periodic", "no_slip", "no_slip",
-                                        "periodic", "periodic"};
-    Vector<int> declared_periodicity;
-    Vector<std::string> declared_sides;
-    bool const has_periodicity = pp.queryarr("periodic", declared_periodicity);
-    bool const has_sides = pp.queryarr("velocity_boundary", declared_sides);
-    if (local_conservation) {
-        if (has_periodicity) boundary_periodicity = declared_periodicity;
-        require(boundary_periodicity.size()==3, "avwis.periodic requires three entries");
-        if (has_sides) {
-            boundary_sides = declared_sides;
-        } else {
-            for (int d=0; d<3; ++d)
-                for (int side=0; side<2; ++side)
-                    boundary_sides[2*d+side] = boundary_periodicity[d] ? "periodic" : "no_slip";
-        }
-        require(boundary_sides.size()==6, "avwis.velocity_boundary requires six entries");
-        for (int d=0; d<3; ++d) {
-            require(boundary_periodicity[d]==0 || boundary_periodicity[d]==1,
-                    "avwis.periodic entries must be 0 or 1");
-            for (int side=0; side<2; ++side) {
-                auto const& kind=boundary_sides[2*d+side];
-                require(boundary_periodicity[d] ? kind=="periodic" : (kind=="slip" || kind=="no_slip"),
-                        "compatible boundaries require periodic axes or stationary slip/no_slip sides");
-            }
-        }
-    } else {
-        require((!has_periodicity || declared_periodicity == boundary_periodicity) &&
-                (!has_sides || declared_sides == boundary_sides),
-                "general flow grid boundary mismatch: driver supports x/z periodic and stationary no-slip y walls");
+void FlowRun::read_grid(ParmParse const& pp)
+{
+    std::string grid_topology, grid_format = "text";
+    Real characteristic_length = 1;
+    pp.query("grid_file", grid_file);
+    pp.query("grid_format", grid_format);
+    pp.query("grid_topology", grid_topology);
+    pp.query("characteristic_length", characteristic_length);
+    if (!pp.queryarr("n_cell", n)) n = {6,6,6};
+    require(n.size() == 3, "avwis.n_cell requires three entries");
+    bool const has_periodicity = pp.queryarr("periodic", boundary_periodicity);
+    bool const has_sides = pp.queryarr("velocity_boundary", boundary_sides);
+    if (!has_periodicity) boundary_periodicity = {1, 0, 1};
+    require(boundary_periodicity.size()==3, "avwis.periodic requires three entries");
+    if (!has_sides) {
+        boundary_sides.resize(6);
+        for (int d=0; d<3; ++d)
+            for (int side=0; side<2; ++side)
+                boundary_sides[2*d+side] = boundary_periodicity[d] ? "periodic" : "no_slip";
     }
+    require(boundary_sides.size()==6, "avwis.velocity_boundary requires six entries");
+    for (int d=0; d<3; ++d) {
+        require(boundary_periodicity[d]==0 || boundary_periodicity[d]==1,
+                "avwis.periodic entries must be 0 or 1");
+        for (int side=0; side<2; ++side) {
+            auto const& kind=boundary_sides[2*d+side];
+            require(boundary_periodicity[d] ? kind=="periodic" : (kind=="slip" || kind=="no_slip"),
+                    "general flow grid boundary mismatch: require periodic axes or stationary slip/no_slip sides");
+        }
+    }
+    avwis::input::check_unused(pp, {"avwis", "avwisbcs"});
+    avwis::check_general_output_paths(report_path, field_path, checkpoint_file, vtk_dir,
+                                      {restart_file, grid_file, grid_topology});
     if (!grid_file.empty()) {
         require(has_periodicity && has_sides,
                 "external grid requires explicit periodic and velocity_boundary declarations");
@@ -571,8 +368,14 @@ void run()
                 "grid_format, grid_topology and characteristic_length require an external grid_file");
         mapping = std::make_unique<WarpedChannel>();
     }
-    require(n.size() == 3 && n[0] >= 3 && n[1] >= 3 && n[2] >= 3,
+    require(n[0] >= 3 && n[1] >= 3 && n[2] >= 3,
             "general flow requires at least three cells in every direction");
+}
+
+void FlowRun::advance_to_stop() const
+{
+    Real sample_time = requested_sample_time;
+    bool const sample_final_pressure = requested_sample_time < 0;
     Box const domain(IntVect(0), IntVect(n[0]-1, n[1]-1, n[2]-1));
     RealBox const unit({0, 0, 0}, {1, 1, 1});
     int const* periodic=boundary_periodicity.data();
@@ -655,16 +458,27 @@ void run()
     VWiSIncrementalHistory native_history;
     native_history.zero_padded_restart = zero_padded_restart;
     auto* history = native ? &native_history : nullptr;
+    Faces acceleration;
+    FaceView source{};
+    if (data.forced()) {
+        avwis::fill_integrated_faces(geometry, areas, data.acceleration, false, acceleration);
+        for (int d=0; d<3; ++d) source[d] = &acceleration[d];
+    }
     GeneralCheckpointIdentity const checkpoint_identity{
         metric.mapping_id(), grid_fingerprint, {n[0], n[1], n[2]}, {periodic[0], periodic[1], periodic[2]},
         boundary_identity, options.dt, options.viscosity, requested_sample_time, options.energy_constraint,
-        local_conservation, time_method, native, false, zero_padded_restart, true, false, options.les};
+        local_conservation, time_method, native, false, zero_padded_restart, true, false, options.les, data.acceleration};
     GeneralPressureSample sample;
     GeneralAdvanceResult projection;
     Real unprojected_energy=0;
     CompatibleAdvanceWorkspace compatible_workspace;
     if (restart_file.empty()) {
-        initialize(geometry, areas, flux, velocity);
+        if (data.initial_condition == "periodic_vortex") {
+            initialize_vortex(geometry, areas, flux, velocity);
+        } else {
+            avwis::fill_integrated_faces(geometry, areas, data.velocity, true, flux);
+            reconstruct_general_cell_velocity({&flux[0], &flux[1], &flux[2]}, areas, velocity);
+        }
         if (local_conservation) {
             unprojected_energy=kinetic_energy(velocity,volume);
             projection=project_compatible_flow(state,grid,velocity_bc,options,compatible_workspace);
@@ -695,10 +509,12 @@ void run()
         {&wall_targets[0], &wall_targets[1], &wall_targets[2]});
     auto const initial=measure(flux,velocity,pressure,volume,areas,geometry,velocity_bc,work,total_volume);
     require(initial.divergence <= (local_conservation || native ? options.divergence_tolerance : 1e-10) &&
-            initial.wall_flux == 0 && initial.energy > 0,
-            "invalid initial vortex fluxes");
+            initial.wall_flux == 0 && std::isfinite(initial.energy) && initial.energy >= 0 &&
+            (data.initial_condition != "periodic_vortex" || initial.energy > 0),
+            "invalid initial fluxes: check divergence and wall-normal initial_velocity");
     Real const projection_energy_loss = projection.converged ? unprojected_energy-initial.energy : 0;
-    Real const relative_projection_energy_loss = projection.converged ? projection_energy_loss/unprojected_energy : 0;
+    Real const relative_projection_energy_loss = projection.converged && unprojected_energy > 0 ?
+        projection_energy_loss/unprojected_energy : 0;
     require(!projection.converged ||
             (std::isfinite(relative_projection_energy_loss) &&
              relative_projection_energy_loss<=max_initial_projection_energy_loss),
@@ -730,6 +546,14 @@ void run()
             << ",\"ranks\":" << ParallelDescriptor::NProcs()
             << ",\"n_cell\":[" << n[0] << ',' << n[1] << ',' << n[2] << ']'
             << ",\"dt\":" << options.dt << ",\"viscosity\":" << options.viscosity
+            << ",\"initial_condition\":\"" << data.initial_condition << '"'
+            << ",\"initial_velocity\":";
+        if (data.initial_condition == "uniform")
+            report << '[' << data.velocity[0] << ',' << data.velocity[1] << ',' << data.velocity[2] << ']';
+        else
+            report << "null";
+        report << ",\"body_force\":[" << data.acceleration[0] << ',' << data.acceleration[1] << ','
+               << data.acceleration[2] << ']'
             << ",\"energy_constraint\":" << (options.energy_constraint ? "true" : "false")
             << ",\"local_conservation\":" << (local_conservation ? "true" : "false")
             << ",\"time_scheme\":\"" << time_method_name(time_method) << '"'
@@ -793,9 +617,9 @@ void run()
             return advance_compatible_flow(state,grid,velocity_bc,controls,compatible_workspace,diagnostics);
         if (history)
             return GeneralAdvanceResult(advance_vwis_incremental_flow(
-                state,grid,velocity_bc,controls,*history,{},&pressure_workspace,nullptr,les_diagnostics));
+                state,grid,velocity_bc,controls,*history,source,&pressure_workspace,nullptr,les_diagnostics));
         return advance_general_flow(state,grid,velocity_bc,pressure_bc,controls,
-                                    {},&pressure_workspace,les_diagnostics);
+                                    source,&pressure_workspace,les_diagnostics);
     };
     for (int nstep = initial_step+1; nstep <= stop_after; ++nstep) {
         CompatibleAdvanceDiagnostics local;
@@ -830,7 +654,7 @@ void run()
             previous_pressure_time=update.pressure_time;
         }
         if (rollback && nstep == initial_step+1) {
-            verify_rollback(state,options,history,les_diagnostics,[&](GeneralAdvanceOptions const& controls) {
+            avwis::verify_rollback(state,options,history,les_diagnostics,[&](GeneralAdvanceOptions const& controls) {
                 return advance(controls,nullptr,les_diagnostics);
             });
             rollback_verified = true;
@@ -894,17 +718,43 @@ void run()
             << ",\"status\":\"" << (stop_after == steps ? "COMPLETED" : "CHECKPOINTED") << "\"}\n";
     }
     if (!field_path.empty())
-        write_fields(field_path,domain,flux,velocity,pressure,sampled_pressure,time_method);
+        avwis::write_general_csv(field_path, domain, state, sampled_pressure, time_method);
+    if (!vtk_dir.empty())
+        avwis::write_general_vtk(vtk_dir, domain, metric.node_coordinates_nd(), state,
+                                 sample.ready ? &sampled_pressure : nullptr, sample_time);
     run_report.publish();
 }
 }
 
 int main(int argc,char** argv)
 {
+    constexpr std::string_view usage = R"(Usage: avwis_general_flow [inputs] [avwis.key=value ...]
+  avwis.n_cell               Cell counts in the three directions
+  avwis.max_grid_size        Maximum box size
+  avwis.steps, avwis.dt      Number of steps and time step
+  avwis.viscosity            Kinematic viscosity
+  avwis.initial_condition    periodic_vortex (default), zero, or uniform
+  avwis.initial_velocity     Three physical components for uniform initial flow
+  avwis.body_force           Three components of constant acceleration
+  avwis.periodic             Three flags, default 1 0 1
+  avwis.velocity_boundary    Six sides in x/y/z low-high pairs: periodic, slip, no_slip
+  avwis.time_scheme          coupled_cn, vwis_cn, or vwis_bdf2
+  avwis.grid_file            Optional external grid
+  avwis.grid_format          External grid format
+  avwis.grid_topology        Topology for a multiblock grid
+  avwis.checkpoint_file      Write an accepted-state checkpoint
+  avwis.restart_file         Resume from a checkpoint
+  avwis.stop_after           Stop at this step and write a checkpoint
+  avwis.report_file          JSON diagnostics
+  avwis.field_file           Optional indexed CSV fields
+  avwis.vtk_dir              Write VTK fields at the accepted state into a new directory
+  avwis.pressure_sample_time Time of the optional aligned pressure sample
+)";
+    if (avwis::input::print_help(argc, argv, usage, "avwis")) return 0;
     amrex::Initialize(argc,argv);
     int result=0;
     try {
-        run();
+        FlowRun(amrex::ParmParse("avwis")).advance_to_stop();
     } catch (std::exception const& error) {
         amrex::Print() << "avwis_general_flow: " << error.what() << '\n';
         result=1;

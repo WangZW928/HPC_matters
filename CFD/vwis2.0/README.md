@@ -1,6 +1,6 @@
 # AVWiS · 基于 AMReX 的三维不可压缩流求解器
 
-[算例与计算结果](_Docs/07_算例与计算结果.md) · [编译与运行](_Docs/04_编译与运行.md) · [程序与参数](amrex_port/README.md) · [开发手册](_Docs/README.md) · [验证与待办](_Docs/AMReX移植任务清单.md)
+[首次运行](amrex_port/README.md#构建与首次运行) · [参数索引](amrex_port/PARAMETERS.md) · [算例与计算结果](_Docs/07_算例与计算结果.md) · [编译与运行](_Docs/04_编译与运行.md) · [程序与参数](amrex_port/README.md) · [开发手册](_Docs/README.md) · [验证与待办](_Docs/AMReX移植任务清单.md)
 
 AVWiS 在单层结构网格上求解单相、常密度不可压缩流动。一般曲线网格由积分面通量连接动量方程和压力投影。平板通道另有两套求解器，用于长时间湍流统计和原 VWiS 离散对照。实现位于 [amrex_port](amrex_port/)，[原 PETSc 代码](vwis2.0/)用于核对算法与复演算例。
 
@@ -13,19 +13,20 @@ AVWiS 在单层结构网格上求解单相、常密度不可压缩流动。一�
 | 想计算什么 | 可执行文件 | 方法和当前边界 |
 | --- | --- | --- |
 | 一般三维非正交网格上的流动 | [`avwis_general_flow`](amrex_port/applications/flow/AVWiSGeneralFlow.cpp) | 内置扭曲通道或导入外部网格。支持全压力联合推进、VWiS 增量投影、CN、CN 启动的 BDF2，以及常系数和动态 LES |
+| 有进出口的贴体通道 | [`avwis_nasa_bump_channel`](amrex_port/applications/flow/bump/) | 低 K 入口、高 K 出口，支持外部网格、入口速度、检查点和 VTK 输出 |
 | 笛卡尔或正交拉伸网格上的基准 | [`avwis`](amrex_port/applications/cartesian/) | 选择 `solve`、`case_*` 或 `benchmark_*`。可用周期边界、部分物理边界和特定弱剪切映射，组合受算例限制 |
 | 静止或给定平移的浸入物体 | [`avwis_ibm_flow`](amrex_port/applications/ibm/AVWiSIBMFlow.cpp) | 单层均匀笛卡尔网格、三角面镜像点插值、压力投影及表面载荷。[静止与振荡圆柱](amrex_port/cases/ibm/README.md) |
 | 从三维扰动计算充分发展的平板湍流 | [`avwis_turbulent_channel`](amrex_port/applications/channel/mac/) | 交错网格（MAC）、三级 Runge–Kutta、周期平面 Fourier 投影。支持 MPI 多卡、跨节点与换卡续算 |
 | 比较原 VWiS 时间积分、闭合和壁面处理 | [`avwis_vwis_turbulent_channel`](amrex_port/applications/channel/native/) | 从已发展的 MAC 场导入初值，再用原生增量投影推进。当前为单进程，可分多个 AMReX 盒 |
 
-通用驱动和专用通道有各自的参数、压力时间层及检查点格式。`avwis_contracts` 和 NASA 凸起通道等验证程序需要 `BUILD_TESTING=ON`。非共形接口、曲线网格浸入边界、双向流固耦合和多层自适应加密仍待移植。详见[支持范围](_Docs/00_整体架构.md#哪些组合可用)。
+通用驱动和专用通道有各自的参数、压力时间层及检查点格式。六个入口在关闭测试时都可构建。`avwis_contracts` 等验证程序需要 `BUILD_TESTING=ON`。非共形接口、曲线网格浸入边界、双向流固耦合和多层自适应加密仍待移植。详见[支持范围](_Docs/00_整体架构.md#哪些组合可用)。
 
 原版 VWiS 和 AVWiS 都能在固定网格上局部加密。整面壁层可沿法向拉伸。若只想加密凸起附近或跟踪移动尾迹，见[正交非均匀网格与 AMR 的图解和单元数对比](_Docs/08_局部加密与AMR.md)。
 
 ## 从一个算例开始
 
 1. 在已分配的远程计算节点，按[构建指南](_Docs/04_编译与运行.md)准备 C++17、CMake 和[锁定的 AMReX 26.04](amrex_port/amrex_version.lock)。依赖为三维双精度，需启用线性求解器。
-2. 首次运行可选[扭曲通道四步示例](amrex_port/README.md#构建与首次运行)，查看 `report.json` 的状态和时间序列。想先看已有数据，可直接打开[方腔流线](run_cases/lid_driven_cavity/README.md)和[层流通道的三档加密](run_cases/mapped_channel_reference/README.md)。
+2. 首次运行可选[扭曲通道四步示例](amrex_port/README.md#构建与首次运行)，查看 `flow.json` 的状态和时间序列，用 ParaView 打开 `flow-vtk/flow.pvts`。想先看已有数据，可直接打开[方腔流线](run_cases/lid_driven_cavity/README.md)和[层流通道的三档加密](run_cases/mapped_channel_reference/README.md)。
 3. 多卡使用 [full512 的 32 步启动与 64 步续算](amrex_port/cases/full512/README.md)。直接运行未覆盖参数的 [inputs](amrex_port/cases/full512/inputs) 会推进到 **192,000 步**。正式计算的流场和长时采样文件另行保存。
 
 ## 已有计算结果

@@ -1,5 +1,5 @@
-#ifndef VWIS_PLOT3D_GRID_H_
-#define VWIS_PLOT3D_GRID_H_
+#ifndef AVWIS_PLOT3D_GRID_H_
+#define AVWIS_PLOT3D_GRID_H_
 
 #include "AVWiSLegacyGrid.H"
 

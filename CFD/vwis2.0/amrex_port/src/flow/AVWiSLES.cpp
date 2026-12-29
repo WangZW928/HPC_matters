@@ -1,3 +1,4 @@
+#include "AVWiSVector3.H"
 #include "AVWiSLES.H"
 #include "AVWiSLESClosure.H"
 
@@ -61,17 +62,9 @@ Vector3 load(Field const& f, Index const& index)
     return {value(f,index,0),value(f,index,1),value(f,index,2)};
 }
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real dot(Vector3 const& a, Vector3 const& b)
-{
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-}
+using avwis::vector3::dot;
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Vector3 cross(Vector3 const& a, Vector3 const& b)
-{
-    return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
-}
+using avwis::vector3::cross;
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Matrix center_cofactors(Fields const& area, Index const& index)

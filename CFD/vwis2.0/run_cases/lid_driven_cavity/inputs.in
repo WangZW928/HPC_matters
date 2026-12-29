@@ -1,21 +1,21 @@
 # Reproducible engineering demonstration: Re=U*L/nu=1*1/0.01=100.
 # The third dimension has one cell and is periodic, yielding a 2D-equivalent run.
-vwis.n_cell = 32 32 1
+avwis.n_cell = 32 32 1
 # AMReX 26.04 thin-periodic-domain projection requires this conservative split;
 # the engineering record documents the observed larger-box failure mode.
-vwis.max_grid_size = 8
-vwis.nghost = 2
-vwis.is_periodic = 0 0 1
-vwis.dt = 5.0e-3
-vwis.run_steps = 2000
-vwis.viscosity = 1.0e-2
-vwis.run_lid_driven_cavity = 1
-vwis.metadata_file = raw/summary.json
-vwis.field_file = raw/final_field.csv
-vwis.centerline_file = raw/centerlines.csv
-vwis.history_file = raw/history.csv
+avwis.max_grid_size = 8
+avwis.nghost = 2
+avwis.is_periodic = 0 0 1
+avwis.dt = 5.0e-3
+avwis.run_steps = 2000
+avwis.viscosity = 1.0e-2
+avwis.mode = case_lid_cavity
+avwis.metadata_file = summary.json
+avwis.field_file = final_field.csv
+avwis.centerline_file = centerlines.csv
+avwis.history_file = history.csv
 
-vwisbcs.enabled = 1
-vwisbcs.lo = noslip noslip ""
-vwisbcs.hi = noslip moving_wall ""
-vwisbcs.moving_wall_velocity = 1.0 0.0 0.0
+avwisbcs.enabled = 1
+avwisbcs.lo = noslip noslip ""
+avwisbcs.hi = noslip moving_wall ""
+avwisbcs.moving_wall_velocity = 1.0 0.0 0.0

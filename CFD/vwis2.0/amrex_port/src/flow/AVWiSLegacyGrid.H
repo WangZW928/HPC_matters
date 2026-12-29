@@ -1,5 +1,5 @@
-#ifndef VWIS_LEGACY_GRID_H_
-#define VWIS_LEGACY_GRID_H_
+#ifndef AVWIS_LEGACY_GRID_H_
+#define AVWIS_LEGACY_GRID_H_
 
 #include "AVWiSCoordinateMapping.H"
 

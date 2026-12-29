@@ -1,5 +1,5 @@
-#ifndef VWIS_NASA_BUMP_WORK_H_
-#define VWIS_NASA_BUMP_WORK_H_
+#ifndef AVWIS_NASA_BUMP_WORK_H_
+#define AVWIS_NASA_BUMP_WORK_H_
 
 #include "AVWiSGeneralAdvance.H"
 

@@ -2,7 +2,7 @@
 
 这里收录计算流体力学、机器学习和论文相关的数值计算项目。主线项目 [AVWiS](CFD/vwis2.0/README.md) 将 VWiS 的三维不可压缩流求解器移植到 AMReX，支持 CPU、MPI 和 CUDA。
 
-[求解器与算例](CFD/vwis2.0/README.md) · [计算结果](CFD/vwis2.0/_Docs/07_算例与计算结果.md) · [编译与运行](CFD/vwis2.0/_Docs/04_编译与运行.md) · [开发手册](CFD/vwis2.0/_Docs/README.md)
+[首次编译与运行](CFD/vwis2.0/amrex_port/README.md#构建与首次运行) · [参数索引](CFD/vwis2.0/amrex_port/PARAMETERS.md) · [求解器与算例](CFD/vwis2.0/README.md) · [计算结果](CFD/vwis2.0/_Docs/07_算例与计算结果.md) · [编译与运行](CFD/vwis2.0/_Docs/04_编译与运行.md) · [开发手册](CFD/vwis2.0/_Docs/README.md)
 
 [![平板湍流通道下半部，正 Q 等值面的颜色表示流向涡量的符号。点击查看同一时刻的旋转视图。](CFD/vwis2.0/_Docs/figures/full512/fields/vortices.png)](CFD/vwis2.0/_Docs/figures/full512/motion/orbit.gif)
 

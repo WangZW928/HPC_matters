@@ -1,5 +1,5 @@
-#ifndef VWIS_GENERAL_PRESSURE_MG_H_
-#define VWIS_GENERAL_PRESSURE_MG_H_
+#ifndef AVWIS_GENERAL_PRESSURE_MG_H_
+#define AVWIS_GENERAL_PRESSURE_MG_H_
 
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>

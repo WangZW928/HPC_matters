@@ -6,6 +6,7 @@
 
 | 检查对象 | 实现 | 可用的 CTest 筛选表达式 |
 | --- | --- | --- |
+| 六个入口、输入拒绝、物理初值和体力、VTK、表面转换和截面 | [ApplicationTests.cmake](../cmake/ApplicationTests.cmake) | `^avwis_(input_\|flow_data\|flow_output\|bump_driver\|convert_surface\|extract_plane)` |
 | 笛卡尔场、边界、投影、C3、时间推进 | [contracts](contracts/)、[CartesianTests.cmake](../cmake/CartesianTests.cmake) | `^avwis_(base_runtime_contract\|p[34568]_\|c3_\|m2_)` |
 | 度量、压力、多重网格、通量与动量 | [curvilinear](curvilinear/)、[CurvilinearTests.cmake](../cmake/CurvilinearTests.cmake) | `^avwis_(p5_metric_\|general_\|compatible_\|vwis_incremental_)` |
 | 实网格、分块和旧版数值对照 | [legacy_grid](legacy_grid/)、[multiblock](multiblock/)、[legacy_replay](legacy_replay/README.md)、[legacy_snes](legacy_snes/) | `^avwis_(legacy_\|multiblock_\|nasa_bump_)` |

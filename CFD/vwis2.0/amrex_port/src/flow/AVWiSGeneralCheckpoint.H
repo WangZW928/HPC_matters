@@ -25,6 +25,7 @@ struct GeneralCheckpointIdentity {
     bool stores_pressure_sample = true;
     bool zero_padded_outlet_corners = false;
     LESOptions les;
+    amrex::GpuArray<amrex::Real,3> body_force{};
 };
 
 struct GeneralPressureSample {

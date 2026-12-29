@@ -83,12 +83,24 @@ def main():
             'fixed-T discrete P refinement and O(dt) last increment')
     old = run(args, 'instantaneous', .0005, 4, True)
     require(old['pressure_contract'] == 'instantaneous_pressure', 'old opt-in pressure contract')
-    comparisons = []
+    # The instantaneous fixture refines its initial projected faces. For a
+    # like-accuracy comparison use the independent startup RHS budget on
+    # the incremental path. Retain the unrefined series and its errors too.
+    controlled = run(args, 'controlled', .0005, 4, startup_control=True)
+    startup = controlled['startup_projection']
+    require(controlled['status'] == 'PASS' and startup['control']
+            and startup['accepted_rhs_linf'] <= startup['rhs_budget'],
+            'incremental startup RHS budget')
+    comparisons, raw_comparisons = [], []
     for n in range(4):
         p = np.asarray(old['fields'][f'step{n}_P'])
         phi = np.asarray(old['fields'][f'step{n}_Phi'])
         require(np.array_equal(p, phi), 'unchanged exact instantaneous P=Phi')
-        error = rms(p-np.asarray(series[0]['series'][n]['P']))
+        raw_error = rms(p-np.asarray(series[0]['series'][n]['P']))
+        require(raw_error <= 1e-6*max(rms(p), 1e-4),
+                'unrefined startup comparison relative to pressure scale')
+        raw_comparisons.append(raw_error)
+        error = rms(p-np.asarray(controlled['series'][n]['P']))
         require(error <= 1e-10, 'incremental cumulative multiplier agrees with instantaneous multiplier')
         comparisons.append(error)
     report = {'status': 'PASS', 'final_time': .002,
@@ -96,6 +108,8 @@ def main():
               'pressure_refinement_ratio': p_ratio, 'final_P_rms': [rms(x) for x in final_p],
               'final_Phi_rms': phi_norms, 'Phi_refinement_ratios': phi_ratios,
               'instantaneous_comparison_rms': comparisons,
+              'unrefined_instantaneous_comparison_rms': raw_comparisons,
+              'startup_projection': startup,
               'physical_pressure_convergence': 'NOT_TESTED',
               'historical_pressure_backend_gate': 'BLOCKED',
               'model': 'face multiplier; explicit Euler old-P predictor, alpha=1'}

@@ -1,3 +1,4 @@
+#include "AVWiSVector3.H"
 #include "AVWiSGeneralMomentum.H"
 #include "AVWiSMetricData.H"
 
@@ -42,17 +43,9 @@ PhysicalVector load(Field const& f, Index const& i)
     return {value(f,i,0),value(f,i,1),value(f,i,2)};
 }
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-PhysicalVector cross(PhysicalVector const& a, PhysicalVector const& b)
-{
-    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
-}
+using avwis::vector3::cross;
 
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real dot(PhysicalVector const& a, PhysicalVector const& b)
-{
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-}
+using avwis::vector3::dot;
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 PhysicalVector cell_area(Field const& area, Index const& i, int d)

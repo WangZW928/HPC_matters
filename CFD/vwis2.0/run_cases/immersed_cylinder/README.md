@@ -31,15 +31,13 @@ python3 -B "$example/plot.py" --raw "$example/raw" --out "$work/cycle.png"
 
 ## 从 Plotfile 重新取样
 
-按[圆柱命令](../../amrex_port/cases/ibm/README.md#在计算节点运行)生成 `out` 目录中的振荡轨迹及 `cycle/plt00016`。以下使用单进程 CPU 版 AMReX 安装前缀 `prefix` 与匹配的 C++17 编译器。[截面工具](extract_plane.cpp)按原文件的分盒和物理坐标提取数据，输出到新的工作目录。
+按[圆柱命令](../../amrex_port/cases/ibm/README.md#在计算节点运行)生成 `out` 目录中的振荡轨迹及 `cycle/plt00016`。在启用 IBM 的 CPU 构建中，[截面工具](../../amrex_port/applications/ibm/extract_plane.cpp)随求解器一起编译和安装。请使用单进程运行。工具从 Plotfile 读取网格尺寸，默认取 `k=1` 并写入 `plane.csv`。要取其他层，可在路径后加上层号和输出名，例如 `avwis_extract_plane cycle/plt00016 2 plane2.csv`。输出文件须不存在。
 
 ~~~bash
 example="$AVWIS_SOURCE/../run_cases/immersed_cylinder"
 work=$(mktemp -d "$AVWIS_RUN_ROOT/ibm-slice.XXXXXXXX")
-g++ -std=c++17 -O2 -I"$prefix/include" "$example/extract_plane.cpp" \
-  "$prefix/lib/libamrex_3d.a" -lpthread -o "$work/extract_plane"
 cd "$work"
-"$work/extract_plane" "$out/cycle/plt00016"
+"$AVWIS_BUILD/avwis_extract_plane" "$out/cycle/plt00016"
 cp "$out/oscillating_cylinder.csv" .
 python3 -B "$example/plot.py" --raw "$work" --out "$work/cycle.png"
 ~~~

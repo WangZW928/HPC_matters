@@ -1,6 +1,7 @@
 #include "AVWiSIBAdvance.H"
 #include "AVWiSIBLoads.H"
 #include "AVWiSIBSurface.H"
+#include "AVWiSInput.H"
 
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
@@ -30,6 +31,17 @@
 namespace {
 
 using namespace avwis::ibm;
+
+constexpr char usage[] = R"(Usage
+  avwis_ibm_flow [inputs] [ibm.name=value ...]
+  avwis_ibm_flow [-h | --help]
+
+Run Cartesian immersed-boundary flow with an AVS UCD surface.
+Required settings are ibm.surface, ibm.output, ibm.prob_lo, ibm.prob_hi,
+ibm.n_cell, ibm.moment_center, ibm.steps, ibm.dt and ibm.reference_area.
+Set ibm.motion_amplitude and ibm.motion_period for sinusoidal motion.
+Set ibm.plot_interval and ibm.plot_dir together to write plotfiles.
+)";
 
 struct Config {
     std::string surface, output, plot_dir;
@@ -121,8 +133,7 @@ Config read_config()
     read_scalar(inputs,"viscosity",config.advance.viscosity,false);
     read_scalar(inputs,"projection_tolerance",config.advance.projection_tolerance,false);
     read_scalar(inputs,"projection_max_iterations",config.advance.projection_max_iterations,false);
-    auto const unused = amrex::ParmParse::getUnusedInputs("ibm");
-    if (!unused.empty()) throw std::runtime_error("Unrecognized IBM input "+unused.front());
+    avwis::input::check_unused(inputs, {"ibm"});
 
     double const inlet = config.advance.inlet_velocity;
     double const force_scale = 0.5*config.reference_area*inlet*inlet;
@@ -270,7 +281,7 @@ private:
         }
     }
 
-    std::unique_ptr<std::FILE,decltype(&std::fclose)> m_file;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> m_file;
     std::string m_path;
 };
 
@@ -357,6 +368,7 @@ void run()
 
 int main(int argc, char** argv)
 {
+    if (avwis::input::print_help(argc, argv, usage, "ibm")) return 0;
     amrex::Initialize(argc,argv);
     int status = 0;
     try {

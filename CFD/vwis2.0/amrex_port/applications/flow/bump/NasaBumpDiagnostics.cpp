@@ -85,7 +85,7 @@ ChannelDiagnostics::ChannelDiagnostics(Box const& domain)
 {}
 
 StepDiagnostics ChannelDiagnostics::measure(GeneralAdvanceState const& state, MetricData const& metric,
-                                            Real viscosity)
+                                            Real viscosity, Real inlet_velocity)
 {
     using Totals = ReduceOps<ReduceOpSum, ReduceOpMax, ReduceOpMax, ReduceOpMax, ReduceOpMax,
                              ReduceOpMin, ReduceOpMin, ReduceOpMin, ReduceOpMin,
@@ -119,7 +119,7 @@ StepDiagnostics ChannelDiagnostics::measure(GeneralAdvanceState const& state, Me
             Real const speed_sq = ux*ux+uy*uy+uz*uz;
             Real const divergence = ((fi(i+1,j,k)-fi(i,j,k))+(fj(i,j+1,k)-fj(i,j,k))+
                                      (fk(i,j,k+1)-fk(i,j,k)))/vol(i,j,k);
-            Real boundary_error = k == low_k ? std::abs(fk(i,j,k)-area_k(i,j,k,2)) : 0;
+            Real boundary_error = k == low_k ? std::abs(fk(i,j,k)-inlet_velocity*area_k(i,j,k,2)) : 0;
             Real trace_sq = 0;
             if (j == low_j || j == high_j) {
                 bool const lower = j == low_j;
@@ -293,21 +293,22 @@ void write_step(std::ostream& out, GeneralAdvanceState const& state,
     out << '}';
 }
 
-void verify_analytic_initial_state(StepDiagnostics const& values, Real viscosity, int wall_normal_cells)
+void verify_analytic_initial_state(StepDiagnostics const& values, Real viscosity, int wall_normal_cells, amrex::Real inlet_velocity)
 {
     auto const close = [](Real a, Real b) { return std::abs(a-b) <= 1e-12*std::max(Real(1),std::abs(b)); };
-    bool expected = close(values.kinetic_energy, 0.5) && close(values.max_speed, 1) &&
+    bool expected = close(values.kinetic_energy, 0.5*inlet_velocity*inlet_velocity) &&
+        close(values.max_speed, inlet_velocity) &&
         close(values.divergence, 0) && close(values.boundary_flux_error, 0) &&
         close(values.wall_trace_linf, 0) && close(values.inlet_pressure, 0) &&
         close(values.outlet_pressure, 0);
-    for (Real flux : values.section_flux) expected = expected && close(flux, 1);
+    for (Real flux : values.section_flux) expected = expected && close(flux, inlet_velocity);
     for (auto const& wall : values.wall) {
         expected = expected && close(wall.area, 1);
         for (int d = 0; d < 3; ++d) {
-            Real const force = d == 2 ? -2*wall_normal_cells*viscosity : 0;
+            Real const force = d == 2 ? -2*wall_normal_cells*viscosity*inlet_velocity : 0;
             expected = expected && close(wall.viscous_force[d], force) && close(wall.shear_force[d], force);
         }
     }
-    if (!expected) throw std::runtime_error("analytic channel diagnostics do not match the unit plug flow");
+    if (!expected) throw std::runtime_error("analytic channel diagnostics do not match the imposed plug flow");
 }
 }

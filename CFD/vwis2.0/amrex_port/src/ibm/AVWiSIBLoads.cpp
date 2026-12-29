@@ -364,39 +364,60 @@ Loads integrate_loads(amrex::Geometry const& geometry, SurfaceSearch const& sear
 
     std::array<double, 13> sums{};
 #ifdef AMREX_USE_GPU
-    amrex::Gpu::DeviceVector<Stencil> device_stencils;
-    amrex::Gpu::DeviceVector<SampleValue> device_values;
-    std::vector<SampleValue> host_values;
+    // Pack one local transfer in MFIter order. The sample plan can change
+    // when a surface moves, so offsets and values live for this call only.
+    std::size_t total = 0;
+    for (auto const& entry : plan) total += entry.second.stencils.size();
+    std::vector<Stencil> packed;
+    packed.reserve(total);
+    for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
+        auto const entry = plan.find(mfi.index());
+        if (entry == plan.end()) continue;
+        auto const& stencils = entry->second.stencils;
+        packed.insert(packed.end(), stencils.begin(), stencils.end());
+    }
+
+    std::vector<SampleValue> host_values(total);
+    if (total != 0) {
+        amrex::Gpu::DeviceVector<Stencil> device_stencils(total);
+        amrex::Gpu::DeviceVector<SampleValue> device_values(total);
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice, packed.begin(), packed.end(),
+                         device_stencils.begin());
+        std::size_t offset = 0;
+        // Each box writes a disjoint range. MFIter synchronizes its streams
+        // on destruction before the single host copy and ordered reduction.
+        for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
+            auto const entry = plan.find(mfi.index());
+            if (entry == plan.end()) continue;
+            auto const tag_data = tags.const_array(mfi);
+            auto const velocity_data = velocity.const_array(mfi);
+            auto const pressure_data = pressure.const_array(mfi);
+            auto const count = entry->second.stencils.size();
+            auto const* stencils = device_stencils.data() + offset;
+            auto* values = device_values.data() + offset;
+            amrex::ParallelFor(static_cast<amrex::Long>(count),
+                               [=] AMREX_GPU_DEVICE(amrex::Long i) noexcept {
+                values[i] = sample_fields(stencils[i], tag_data, velocity_data, pressure_data);
+            });
+            offset += count;
+        }
+        amrex::Gpu::copy(amrex::Gpu::deviceToHost, device_values.begin(),
+                         device_values.end(), host_values.begin());
+    }
+    std::size_t next = 0;
 #endif
     for (amrex::MFIter mfi(tags); mfi.isValid(); ++mfi) {
         auto const entry = plan.find(mfi.index());
-        if (entry == plan.end()) {
-            continue;
-        }
-
+        if (entry == plan.end()) continue;
         auto const& requests = entry->second;
+#ifndef AMREX_USE_GPU
         auto const tag_data = tags.const_array(mfi);
         auto const velocity_data = velocity.const_array(mfi);
         auto const pressure_data = pressure.const_array(mfi);
-        auto const count = requests.stencils.size();
-#ifdef AMREX_USE_GPU
-        device_stencils.resize(count);
-        device_values.resize(count);
-        host_values.resize(count);
-        amrex::Gpu::copy(amrex::Gpu::hostToDevice, requests.stencils.begin(),
-                         requests.stencils.end(), device_stencils.begin());
-        auto const* stencils = device_stencils.data();
-        auto* values = device_values.data();
-        amrex::ParallelFor(static_cast<amrex::Long>(count),
-                           [=] AMREX_GPU_DEVICE(amrex::Long i) noexcept {
-            values[i] = sample_fields(stencils[i], tag_data, velocity_data, pressure_data);
-        });
-        amrex::Gpu::copy(amrex::Gpu::deviceToHost, device_values.begin(),
-                         device_values.end(), host_values.begin());
 #endif
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < requests.stencils.size(); ++i) {
 #ifdef AMREX_USE_GPU
-            auto const& value = host_values[i];
+            auto const& value = host_values[next++];
 #else
             auto const value = sample_fields(requests.stencils[i], tag_data, velocity_data, pressure_data);
 #endif

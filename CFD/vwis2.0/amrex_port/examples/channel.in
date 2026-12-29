@@ -1,0 +1,10 @@
+# Start a warped, periodic channel from rest with a streamwise acceleration.
+avwis.n_cell = 6 6 6
+avwis.max_grid_size = 4
+avwis.initial_condition = zero
+avwis.body_force = 0.01 0 0
+avwis.dt = 0.01
+avwis.viscosity = 0.01
+avwis.steps = 4
+avwis.report_file = flow.json
+avwis.vtk_dir = flow-vtk

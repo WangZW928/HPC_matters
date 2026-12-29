@@ -20,6 +20,13 @@ add_executable(avwis_ibm_flow ${ibm_application})
 target_link_libraries(avwis_ibm_flow PRIVATE avwis_ibm)
 avwis_enable_cuda(avwis_ibm_flow DEVICE_LINK ${ibm_application})
 
+target_include_directories(avwis_ibm_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
+if (NOT AMReX_CUDA)
+    add_executable(avwis_extract_plane applications/ibm/extract_plane.cpp)
+    target_link_libraries(avwis_extract_plane PRIVATE AMReX::amrex)
+    target_compile_features(avwis_extract_plane PRIVATE cxx_std_17)
+endif()
+
 if (BUILD_TESTING)
     function(avwis_ibm_test target source)
         add_executable(${target} ${source})

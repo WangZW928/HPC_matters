@@ -31,11 +31,12 @@ constexpr char checkpoint_magic[] = "AVWIS_CHECKPOINT";
 constexpr char cartesian_checkpoint_magic[] = "AVWIS_CARTESIAN_CHECKPOINT";
 constexpr char legacy_checkpoint_magic[] = "VWIS_AMREX_CARTESIAN_CHECKPOINT";
 
+template<class Field>
 struct Payload {
     std::string name;
     std::string location;
     int components;
-    amrex::MultiFab* data;
+    Field* data;
 };
 
 [[noreturn]] void reject(std::string const& reason)
@@ -210,22 +211,22 @@ void AVWiSSolver::write_checkpoint(std::string const& path) const
         reject("cannot create checkpoint directory: " + path);
     }
 
-    std::vector<Payload> payloads = {
-        {"P", "cell", 1, const_cast<amrex::MultiFab*>(&m_p)},
-        {"Phi", "cell", 1, const_cast<amrex::MultiFab*>(&m_phi)},
-        {"Nvert", "cell", 1, const_cast<amrex::MultiFab*>(&m_nvert)},
-        {"Ucat", "cell", AMREX_SPACEDIM, const_cast<amrex::MultiFab*>(&m_ucat)},
-        {"Ucat_old", "cell", AMREX_SPACEDIM, const_cast<amrex::MultiFab*>(&m_ucat_old)},
-        {"Ucat_older", "cell", AMREX_SPACEDIM, const_cast<amrex::MultiFab*>(&m_ucat_older)}
+    std::vector<Payload<amrex::MultiFab const>> payloads = {
+        {"P", "cell", 1, &m_p},
+        {"Phi", "cell", 1, &m_phi},
+        {"Nvert", "cell", 1, &m_nvert},
+        {"Ucat", "cell", AMREX_SPACEDIM, &m_ucat},
+        {"Ucat_old", "cell", AMREX_SPACEDIM, &m_ucat_old},
+        {"Ucat_older", "cell", AMREX_SPACEDIM, &m_ucat_older}
     };
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         std::string axis(1, static_cast<char>('x' + dir));
         payloads.push_back({"Ucont_" + axis, axis + "-face", 1,
-                            const_cast<amrex::MultiFab*>(&m_ucont[dir])});
+                            &m_ucont[dir]});
         payloads.push_back({"Ucont_" + axis + "_old", axis + "-face", 1,
-                            const_cast<amrex::MultiFab*>(&m_ucont_old[dir])});
+                            &m_ucont_old[dir]});
         payloads.push_back({"Ucont_" + axis + "_older", axis + "-face", 1,
-                            const_cast<amrex::MultiFab*>(&m_ucont_older[dir])});
+                            &m_ucont_older[dir]});
     }
 
     for (auto const& payload : payloads) {
@@ -453,7 +454,7 @@ void AVWiSSolver::read_checkpoint(std::string const& path)
             m_boundary.moving_wall_velocity[2]});
     }
 
-    std::vector<Payload> payloads = {
+    std::vector<Payload<amrex::MultiFab>> payloads = {
         {"P", "cell", 1, &m_p}, {"Phi", "cell", 1, &m_phi},
         {"Nvert", "cell", 1, &m_nvert},
         {"Ucat", "cell", AMREX_SPACEDIM, &m_ucat},

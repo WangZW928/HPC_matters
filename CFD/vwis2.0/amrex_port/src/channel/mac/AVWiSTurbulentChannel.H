@@ -1,5 +1,5 @@
-#ifndef AVWIS_TURBULENT_CHANNEL_H
-#define AVWIS_TURBULENT_CHANNEL_H
+#ifndef AVWIS_TURBULENT_CHANNEL_H_
+#define AVWIS_TURBULENT_CHANNEL_H_
 
 #include <AMReX_Array4.H>
 #include <AMReX_Box.H>

@@ -73,8 +73,6 @@ void AVWiSCaseRunnerAccess::run_physical_channel_benchmark_impl(
     const amrex::Box& domain = solver.m_geom.Domain();
     const int xlo = domain.smallEnd(0);
     const int xhi = domain.bigEnd(0);
-    const amrex::Real cross_section = solver.m_geom.ProbLength(1) * solver.m_geom.ProbLength(2);
-    const amrex::Real inlet_speed = solver.m_boundary.inlet_target_flux / cross_section;
     amrex::Real total_step_seconds = 0.0;
     UniformFlowDiagnostics time_sum{};
     amrex::Real time_sum_section_u_in = 0.0;

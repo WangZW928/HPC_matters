@@ -1,3 +1,4 @@
+#include "AVWiSJson.H"
 #include "MappedChannelReferenceCase.H"
 
 #include "AVWiSCaseRunnerAccess.H"
@@ -373,7 +374,7 @@ void AVWiSCaseRunnerAccess::run_mapped_channel_reference_impl(
                << "  \"wall_shear_exact_magnitude\": " << exact_wall_shear << ",\n"
                << "  \"wall_shear_max_abs_error\": " << wall_shear_error << ",\n"
                << "  \"pressure_datum\": \"zero-mean periodic/all-Neumann correction\",\n"
-               << "  \"profile_file\": \"" << profile_path << "\",\n"
+               << "  \"profile_file\": " << avwis::json_string(profile_path) << ",\n"
                << "  \"legacy_reference\": {\n"
                << "    \"kind\": \"source-traceable physical definition; legacy executable not run\",\n"
                << "    \"profile_source\": \"vwis2.0/BcsUtility.C inletprofile=4: 6*(y-y^2), unit bulk flow\",\n"

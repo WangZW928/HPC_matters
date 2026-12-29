@@ -1,5 +1,5 @@
-#ifndef AVWIS_IMPLICIT_MOMENTUM_H
-#define AVWIS_IMPLICIT_MOMENTUM_H
+#ifndef AVWIS_IMPLICIT_MOMENTUM_H_
+#define AVWIS_IMPLICIT_MOMENTUM_H_
 
 #include <AMReX_Array.H>
 #include <AMReX_Geometry.H>

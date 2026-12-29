@@ -82,8 +82,9 @@ private:
     int d_pre_integrate_flag;
     int d_n_yp;
     int d_interval_yp;
-    double *d_integration_buffer;
-    double *d_integration_buffer_rough;
+    // No-wall runs skip allocation, but the destructor still releases both arrays.
+    double *d_integration_buffer = nullptr;
+    double *d_integration_buffer_rough = nullptr;
     
 
 };

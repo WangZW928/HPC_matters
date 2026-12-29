@@ -1,12 +1,6 @@
 # General-flow channel fixture and offline flow, LES, and channel audits.
 include(cmake/TestHelpers.cmake)
 
-avwis_add_test_executable(avwis_nasa_bump_channel
-    SOURCES
-        tests/curvilinear/NasaBumpChannel.cpp
-        tests/curvilinear/NasaBumpDiagnostics.cpp
-        tests/curvilinear/NasaBumpWork.cpp
-    LIBRARIES avwis_general_run_io avwis_legacy_grid)
 # The Python audit contracts exercise fixtures with the selected interpreter.
 execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"
                 RESULT_VARIABLE avwis_numpy_import_result OUTPUT_QUIET ERROR_QUIET)

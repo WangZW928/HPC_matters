@@ -1,5 +1,5 @@
-#ifndef VWIS_GENERAL_ADVANCE_H_
-#define VWIS_GENERAL_ADVANCE_H_
+#ifndef AVWIS_GENERAL_ADVANCE_H_
+#define AVWIS_GENERAL_ADVANCE_H_
 
 #include "AVWiSLES.H"
 #include "AVWiSGeneralPressureSolve.H"

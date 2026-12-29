@@ -59,7 +59,10 @@ if (Eigen3_FOUND AND NOT AMReX_CUDA)
     target_link_libraries(avwis_general_advance PRIVATE Eigen3::Eigen)
 endif()
 
-set(general_flow_source applications/flow/AVWiSGeneralFlow.cpp)
+set(general_flow_source
+    applications/flow/AVWiSGeneralFlow.cpp
+    applications/flow/AVWiSFlowData.cpp
+    applications/flow/AVWiSRollback.cpp)
 add_executable(avwis_general_flow ${general_flow_source})
 target_include_directories(avwis_general_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 target_link_libraries(avwis_general_flow PRIVATE avwis_general_advance)
@@ -77,8 +80,20 @@ avwis_enable_cuda(avwis_legacy_grid ${legacy_grid_sources})
 
 # Checkpoint and imported geometry I/O for the general-flow driver.
 set(general_run_io_sources src/flow/AVWiSGeneralCheckpoint.cpp src/flow/AVWiSGeneralRunOptions.cpp
-    src/flow/AVWiSLESWallDistance.cpp)
+    src/flow/AVWiSLESWallDistance.cpp applications/flow/AVWiSGeneralFieldOutput.cpp)
 add_library(avwis_general_run_io STATIC ${general_run_io_sources})
+target_include_directories(avwis_general_run_io PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 target_link_libraries(avwis_general_run_io PUBLIC avwis_general_advance)
 target_link_libraries(avwis_general_flow PRIVATE avwis_general_run_io avwis_legacy_grid)
 avwis_enable_cuda(avwis_general_run_io ${general_run_io_sources})
+
+# The inlet/outlet driver uses the same geometry, time integrators and
+# checkpoint contract as avwis_general_flow, including in production builds.
+set(bump_sources
+    applications/flow/bump/NasaBumpChannel.cpp
+    applications/flow/bump/NasaBumpDiagnostics.cpp
+    applications/flow/bump/NasaBumpWork.cpp)
+add_executable(avwis_nasa_bump_channel ${bump_sources})
+target_link_libraries(avwis_nasa_bump_channel PRIVATE avwis_general_run_io avwis_legacy_grid)
+target_include_directories(avwis_nasa_bump_channel PRIVATE src/common applications/flow)
+avwis_enable_cuda(avwis_nasa_bump_channel DEVICE_LINK ${bump_sources})
