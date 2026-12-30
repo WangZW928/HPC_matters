@@ -1,4 +1,5 @@
 #include "execution/Launch.H"
+#include "execution/Collective.H"
 #include "state/FlowState.H"
 
 #include <AMReX_Reduce.H>
@@ -6,8 +7,10 @@
 
 #include <cmath>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -207,6 +210,13 @@ double check_restricted(const avwis::Snapshot& snap, const amrex::Box& patch)
             });
         }
     }
+    const auto& fine = snap.level(1).pressure;
+    for (amrex::MFIter it(fine); it.isValid(); ++it) {
+        const auto a = fine.const_array(it);
+        ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+            return {error(a(i,j,k),1.+4.*(j%2))};
+        });
+    }
     // Check every copy on level 1, even those not used for coarse restriction.
     for (int d = 0; d < 3; ++d) {
         const auto& q = snap.level(1).flux[d];
@@ -293,9 +303,40 @@ void check(const avwis::Inputs& in, std::ostream& out)
         << " parents=" << measured.parents << " rollbacks=" << rollbacks << " trials=" << trials;
 }
 
+void local_failure(const avwis::Inputs&, std::ostream&)
+{
+    if (pd::MyProc() == 1) { throw std::invalid_argument("injected local failure"); }
+    pd::Barrier(); // A catch-time reduction or a lone Finalize would hang here.
+}
+
+int rejection_rank = -1;
+
+void agreed_failure(const avwis::Inputs&, std::ostream&)
+{
+    rejection_rank = pd::MyProc();
+    avwis::reject_if_any(rejection_rank == 1 ? "injected collective rejection" : "");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
+    char option[] = "--check";
+    if (argc > 1) {
+        const std::string_view mode(argv[1]);
+        if (mode == "--local-failure" || mode == "--agreed-failure") {
+            argv[1] = option;
+            if (mode == "--local-failure") {
+                return avwis::launch(argc,argv,"test_local_failure",local_failure);
+            }
+            const int rc = avwis::launch(argc,argv,"test_agreed_failure",agreed_failure);
+            // Only a normal return through Finalize can emit this marker.
+            std::cout << ("returned rank=" + std::to_string(rejection_rank) +
+                          " rc=" + std::to_string(rc) + "\n");
+            // Report the actual launch status in-band. A nonzero probe exit
+            // can make the launcher kill peers before forwarding their output.
+            return rc == 2 ? 0 : 1;
+        }
+    }
     return avwis::launch(argc,argv,"test_mesh_state",check);
 }
