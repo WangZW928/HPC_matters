@@ -71,13 +71,13 @@ struct Reference {
 AMREX_GPU_HOST_DEVICE double flux(V s) noexcept { return s[0]-2.*s[1]+0.5*s[2]; }
 
 AMREX_GPU_HOST_DEVICE
-double check_children(avwis::MetricView m, Faces q, I p, Reference parent) noexcept
+V check_children(avwis::MetricView m, Faces q, I p, Reference parent) noexcept
 {
     double volume = 0.;
     for (int b = 0; b < 8; ++b) {
         volume += m.volume(p+I(b&1,(b>>1)&1,(b>>2)&1));
     }
-    double e = error(volume,parent.volume(p/2));
+    V errors(error(volume,parent.volume(p/2)),0.,0.);
     for (int d = 0; d < 3; ++d) {
         const auto u = I::TheDimensionVector((d+1)%3);
         const auto v = I::TheDimensionVector((d+2)%3);
@@ -91,20 +91,27 @@ double check_children(avwis::MetricView m, Faces q, I p, Reference parent) noexc
                 area += m.area(d,r);
                 flow += q[d](r);
             }
-            e = amrex::max(e,error(area,s),error(flow,flux(s)));
+            errors[1] = amrex::max(errors[1],error(area,s));
+            errors[2] = amrex::max(errors[2],error(flow,flux(s)));
         }
     }
-    return e;
+    return errors;
 }
 
-double check_initial(const avwis::Inputs& in, const avwis::Hierarchy& mesh,
-                     const avwis::FlowState& state)
+struct Measurements {
+    double field, volume, area, flux;
+    amrex::Long parents;
+};
+
+Measurements check_initial(const avwis::Inputs& in, const avwis::Hierarchy& mesh,
+                           const avwis::FlowState& state, bool history = false)
 {
-    amrex::ReduceOps<amrex::ReduceOpMax> ops;
-    amrex::ReduceData<double> data(ops);
+    using Max = amrex::ReduceOpMax;
+    amrex::ReduceOps<Max,Max,Max,Max,amrex::ReduceOpSum> ops;
+    amrex::ReduceData<double,double,double,double,amrex::Long> data(ops);
     using Result = decltype(data)::Type;
     for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
-        const auto& f = state.current().level(lev);
+        const auto& f = (history ? *state.previous() : state.current()).level(lev);
         const auto& velocity = state.velocity(lev);
         const Reference ref{in.grid_format == "analytic", in.grid_format == "grid" ||
                             in.grid_format == "binary", 1<<lev};
@@ -124,7 +131,7 @@ double check_initial(const avwis::Inputs& in, const avwis::Hierarchy& mesh,
                     e = amrex::max(e,error(m.node(r),ref.point(r)));
                 }
                 e = amrex::max(e,error(m.center(p),center),error(m.volume(p),ref.volume(p)));
-                e = amrex::max(e,error(V(u(p,0),u(p,1),u(p,2)),V(1.,-2.,0.5)));
+                if (!history) { e = amrex::max(e,error(V(u(p,0),u(p,1),u(p,2)),V(1.,-2.,0.5))); }
                 for (int d = 0; d < 3; ++d) {
                     for (int side = 0; side < 2; ++side) {
                         const I r = p+I::TheDimensionVector(d)*side;
@@ -133,13 +140,16 @@ double check_initial(const avwis::Inputs& in, const avwis::Hierarchy& mesh,
                     }
                 }
                 if (lev && ((i|j|k)&1) == 0) {
-                    e = amrex::max(e,check_children(m,q,p,Reference{ref.stretched,false,1}));
+                    const auto r = check_children(m,q,p,Reference{ref.stretched,false,1});
+                    return {e,r[0],r[1],r[2],1L};
                 }
-                return {e};
+                return {e,0.,0.,0.,0L};
             });
         }
     }
-    return amrex::get<0>(data.value(ops));
+    const auto values = data.value(ops);
+    return {amrex::get<0>(values),amrex::get<1>(values),amrex::get<2>(values),
+            amrex::get<3>(values),amrex::get<4>(values)};
 }
 
 void require(bool ok)
@@ -210,7 +220,8 @@ double check_restricted(const avwis::Snapshot& snap, const amrex::Box& patch)
     return amrex::get<0>(data.value(ops));
 }
 
-double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis::FlowState& state)
+double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis::FlowState& state,
+                    int& rollbacks)
 {
     require(!state.previous());
     bool caught = false;
@@ -222,7 +233,8 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
     change_trial(state,mesh);
     require(!state.finish_trial(pd::MyProc()!=0));
     require(!state.previous() && state.current().clock().step == 0);
-    double e = check_initial(in,mesh,state);
+    double e = check_initial(in,mesh,state).field;
+    ++rollbacks;
 
     state.begin_trial(0.25,0.125);
     change_trial(state,mesh);
@@ -237,7 +249,11 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
         state.trial(0).pressure.setVal(std::numeric_limits<double>::quiet_NaN(),0,1,0);
     }
     require(!state.finish_trial(true));
-    require(state.previous()->clock().step == 0 && state.current().clock().pressure_time == 0.125);
+    require(state.previous() && state.previous()->clock().step == 0 &&
+            state.current().clock().pressure_time == 0.125);
+    e = std::max(e,check_initial(in,mesh,state,true).field);
+    e = std::max(e,check_restricted(state.current(),mesh.covered()));
+    ++rollbacks;
 
     state.begin_trial(0.5,0.5);
     for (int lev = 0; lev < 2; ++lev) {
@@ -263,11 +279,18 @@ void check(const avwis::Inputs& in, std::ostream& out)
 {
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh,in.velocity,in.pressure);
-    double e = check_initial(in,mesh,state);
+    auto measured = check_initial(in,mesh,state);
     const bool trials = in.refined() && in.grid_format=="analytic";
-    if (trials) { e = std::max(e,check_trials(in,mesh,state)); }
-    pd::ReduceRealMax(e);
-    out << std::setprecision(17) << " field_error=" << e << " trials=" << trials;
+    int rollbacks = 0;
+    double errors[]{measured.field,measured.volume,measured.area,measured.flux,0.};
+    if (trials) { errors[4] = check_trials(in,mesh,state,rollbacks); }
+    pd::ReduceRealMax(errors,5);
+    pd::ReduceLongSum(measured.parents);
+    pd::ReduceIntMin(rollbacks);
+    out << std::setprecision(17) << " field_error=" << errors[0]
+        << " volume_error=" << errors[1] << " area_error=" << errors[2]
+        << " flux_error=" << errors[3] << " state_error=" << errors[4]
+        << " parents=" << measured.parents << " rollbacks=" << rollbacks << " trials=" << trials;
 }
 
 } // namespace

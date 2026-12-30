@@ -1,6 +1,7 @@
 """Exercise the actual launchers and count physical faces independently of AMReX."""
+import json
 from pathlib import Path
-import subprocess
+from process_check import run_checked
 import sys
 
 
@@ -13,11 +14,10 @@ def main():
 
     def run(app, args, reject=None):
         nonlocal checks
-        result = subprocess.run([*launcher, app, *args], text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=120)
+        result = run_checked([*launcher, app, *args], timeout=120)
         reports = [line for line in result.stdout.splitlines() if line.startswith("AVWiS check ")]
         if reject is not None:
-            ok = result.returncode > 0 and not reports and "AVWiS error" in result.stdout and reject in result.stdout
+            ok = result.returncode == 2 and not reports and "AVWiS error" in result.stdout and reject in result.stdout
         else:
             ok = result.returncode == 0 and len(reports) == 1
         if not ok:
@@ -67,7 +67,7 @@ def main():
     if max(errors):
         raise RuntimeError(f"layout count errors: {errors}")
     label = backend if (backend, ranks) in (("serial", "1"), ("mpi", "2")) else f"{backend}_{ranks}"
-    print(f"{label}_checks={checks} {label}_max_error={max(errors)}")
+    print("AVWiS metrics " + json.dumps({f"{label}_checks": checks, f"{label}_max_error": max(errors)}))
 
 
 if __name__ == "__main__":

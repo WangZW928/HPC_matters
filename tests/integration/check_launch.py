@@ -1,13 +1,12 @@
 """Additional failure paths. Do not count a timeout or launcher failure as a rejection."""
-import subprocess
+from process_check import run_checked
 import sys
 
 
 def rejected(command, message):
-    result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=30)
+    result = run_checked(command, timeout=30)
     output = result.stdout
-    if (result.returncode <= 0 or "AVWiS error" not in output or message not in output
+    if (result.returncode != 2 or "AVWiS error" not in output or message not in output
             or "AVWiS check " in output):
         raise RuntimeError(f"{command}: exit {result.returncode}\n{output}")
 
@@ -22,8 +21,7 @@ if not launcher:
         rejected([app, "--check", inputs + ".missing"], "cannot read")
 else:
     # The colon syntax below is for Open MPI / Hydra multi-program launches.
-    version = subprocess.run([launcher[0], "--version"], text=True, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, timeout=10).stdout
+    version = run_checked([launcher[0], "--version"], timeout=10).stdout
     if not any(tag in version for tag in ("Open MPI", "OpenRTE", "HYDRA")):
         print("Unrecognized multi-program launcher")
         sys.exit(77)

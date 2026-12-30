@@ -1,0 +1,96 @@
+"""Build two CPU configurations and judge this run's CTest data, never a saved PASS."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+if __package__:
+    from . import gate
+else:
+    import gate
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def results(xml, backend):
+    cases = {}
+    for case in ET.parse(xml).iter("testcase"):
+        name = case.get("name")
+        gate.require(name and name not in cases, f"missing or duplicate testcase {name}")
+        gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
+                     for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
+        cases[name] = case.findtext("system-out") or ""
+    required = {"startup", "startup_cli", "mesh_state"}
+    if backend == "mpi":
+        required.update(["startup_mpi", "startup_mismatch", "mesh_state_mpi"])
+    gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
+    runs = {}
+    for suite in gate.LIVE:
+        case = suite + ("_mpi" if backend == "mpi" else "")
+        prefix = "AVWiS metrics "
+        lines = [s[len(prefix):] for s in cases[case].splitlines() if s.startswith(prefix)]
+        gate.require(len(lines) == 1, f"{case}: require exactly one measurement")
+        data = json.loads(lines[0], object_pairs_hook=gate.unique_keys)
+        gate.require(isinstance(data, dict) and data and
+                     all(k.startswith(backend+"_") and gate.number(v) and v >= 0
+                         for k, v in data.items()), f"{case}: wrong backend or invalid result")
+        runs[suite] = data
+    return runs
+
+
+def build_and_run(directory, prefix, backend, jobs):
+    directory.mkdir(parents=True, exist_ok=True)
+    xml = directory / "results.xml"
+    xml.unlink(missing_ok=True)
+    config = ["cmake", "-S", str(ROOT), "-B", str(directory), "-DBUILD_TESTING=ON",
+              "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-Werror",
+              "-DCMAKE_CXX_EXTENSIONS=OFF", f"-DAMReX_DIR={prefix}/lib/cmake/AMReX"]
+    with (directory / "regression.log").open("w", encoding="utf-8") as log:
+        for command in (config, ["cmake", "--build", str(directory), "-j", jobs],
+                        ["ctest", "--test-dir", str(directory), "-j", jobs, "-V", "--no-tests=error",
+                         "--test-output-size-passed", "1048576", "--output-junit", str(xml)]):
+            print(" ".join(command), flush=True)
+            test = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            if test.returncode:
+                print((directory/"regression.log").read_text()[-4000:], file=sys.stderr)
+                test.check_returncode()
+    return results(xml, backend)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for backend in ("serial", "mpi"):
+        cli.add_argument("--"+backend, type=Path, required=True, help="AMReX installation prefix")
+    cli.add_argument("--output", type=Path, default=ROOT/"build/regression")
+    cli.add_argument("-j", default="4")
+    args = cli.parse_args()
+    out = args.output.resolve()
+    report = out/"measurements.json"
+    report.unlink(missing_ok=True)
+    runs = {name: {} for name in gate.LIVE}
+    for backend in ("serial", "mpi"):
+        data = build_and_run(out/backend, getattr(args, backend).resolve(), backend, args.j)
+        for name, values in data.items():
+            runs[name].update(values)
+    for name, values in runs.items():
+        plan, checks = gate.contract(ROOT, name)
+        gate.require(plan["stage"] in ("candidate", "supported"), f"unregistered suite {name}")
+        gate.require(values.keys() == gate.daily_checks(checks).keys(), f"{name}: incorrect set of metrics")
+        for key, value in values.items():
+            check = checks[key]
+            gate.require(gate.OPS[check["op"]](value, check["limit"]), f"{key} failed: {value}")
+    gate.require(gate.audit(ROOT, runs=runs), "regression failed")
+    record = dict(revision=gate.git(ROOT, "rev-parse", "HEAD").decode().strip(),
+                  dirty=bool(gate.git(ROOT, "status", "--porcelain")), values=runs,
+                  fingerprints={n: gate.fingerprint(ROOT, n, *gate.contract(ROOT,n)) for n in runs})
+    report.write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
+    print(report)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as error:
+        sys.exit(f"regression: {error}")

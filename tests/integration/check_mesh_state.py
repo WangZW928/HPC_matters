@@ -1,8 +1,9 @@
 """Independent VWiS fixtures, composite coverage and process-level failure checks."""
+import json
 import math
 from pathlib import Path
 import struct
-import subprocess
+from process_check import run_checked
 import sys
 import tempfile
 
@@ -63,16 +64,24 @@ def minimum(stretch, refined):
 
 
 def main(tmp):
-    flow, mesh, probe, sample, backend, ranks, *launcher = sys.argv[1:]
+    args = sys.argv[1:]
+    section = "all"
+    if args[:1] == ["--only"]:
+        section, args = args[1], args[2:]
+        if section not in ("analytic", "files", "smr", "state", "invalid"):
+            raise ValueError(section)
+    flow, mesh, probe, sample, backend, ranks, *launcher = args
     fixtures(tmp)
     errors = []
+    counts = dict(analytic=0, files=0, rejected=0, parents=0, rollbacks=0, special=0)
+    residuals = dict(volume_error=0., area_error=0., flux_error=0., state_error=0.)
 
     def run(app, inputs, *overrides, reject=None):
-        result = subprocess.run([*launcher, app, "--check", inputs, *overrides],
-                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        result = run_checked([*launcher, app, "--check", inputs, *overrides], timeout=60)
         reports = [line for line in result.stdout.splitlines() if line.startswith("AVWiS check ")]
         if reject:
-            if result.returncode > 0 and not reports and "AVWiS error" in result.stdout and reject in result.stdout:
+            if result.returncode == 2 and not reports and "AVWiS error" in result.stdout and reject in result.stdout:
+                counts["rejected"] += 1
                 print(Path(app).name, "rejected", reject, flush=True)
                 return
         elif result.returncode == 0 and len(reports) == 1:
@@ -119,16 +128,30 @@ def main(tmp):
         if int(fields["trials"]) != int(analytic):
             raise ValueError("trial coverage mismatch")
         measure(fields["field_error"])
+        for key in residuals:
+            value = float(fields[key])
+            measure(value)
+            residuals[key] = max(residuals[key], value)
+        counts["analytic" if analytic else "files"] += 1
+        for name, expected in (("parents", 32*refined), ("rollbacks", 2*analytic)):
+            count = int(fields[name])
+            if count != expected:
+                raise ValueError((name, count, expected))
+            counts[name] += count
 
-    check(sample, 4, analytic=True)
-    check(sample, 8, analytic=True)
-    check(tmp/"xyz.in", 4, patch=True)
-    check(tmp/"grid.in", 4)
-    check(tmp/"binary.in", 8)
-    for app in (mesh, flow):
+    if section in ("all", "analytic", "smr", "state"):
+        check(sample, 4, analytic=True)
+        check(sample, 8, analytic=True)
+    if section in ("all", "files", "smr"):
+        check(tmp/"xyz.in", 4, patch=True)
+    if section in ("all", "files"):
+        check(tmp/"grid.in", 4)
+        check(tmp/"binary.in", 8)
+    for app in (mesh, flow) if section in ("all", "files", "invalid") else ():
         result = run(app, tmp/"grid.in", f"avwis.grid_file={tmp/'wave'}",
                      "avwis.reference_length=1", "avwis.periodic=1 1 1")
         measure(result["volume"], 1.)
+        counts["special"] += 1
         measure(result["max_closure"])
         if app == flow:
             measure(result["max_net_flux"])
@@ -138,6 +161,7 @@ def main(tmp):
         unit = ["avwis.reference_length=1", "avwis.n_cell=1 1 1", "avwis.periodic=0 0 0"]
         corner = run(app, tmp/"grid.in", *unit, f"avwis.grid_file={tmp/'corner'}")
         measure(corner["volume"], 1.1)
+        counts["special"] += 1
         measure(corner["min_volume"], 1.1)
         measure(corner["max_closure"])
         if app == flow:
@@ -146,12 +170,15 @@ def main(tmp):
         large = run(app, tmp/"grid.in", "avwis.n_cell=1 1 1", "avwis.reference_length=1e308",
                     f"avwis.grid_file={tmp/'large'}")
         measure(large["volume"], 2.)
-        run(app, tmp/"grid.in", *unit, f"avwis.grid_file={tmp/'collapsed'}", reject="invalid metric")
-        run(app, tmp/"thin.in",
-            "avwis.length=1e-18 1 1", "avwis.shear=1", reject="invalid metric")
+        counts["special"] += 1
         shifted = run(app, tmp/"grid.in", "avwis.n_cell=2 1 1", "avwis.reference_length=1",
                       f"avwis.grid_file={tmp/'shifted'}")
         measure(shifted["volume"], 2.)
+        counts["special"] += 1
+        if section == "files":
+            continue
+        run(app, tmp/"grid.in", *unit, f"avwis.grid_file={tmp/'collapsed'}", reject="invalid metric")
+        run(app, tmp/"thin.in", "avwis.length=1e-18 1 1", "avwis.shear=1", reject="invalid metric")
         for seam in ("checker", "translated", "ulp"):
             run(app, tmp/"grid.in", "avwis.n_cell=2 1 1", "avwis.reference_length=1",
                 f"avwis.grid_file={tmp/seam}", reject="translation mismatch")
@@ -166,8 +193,12 @@ def main(tmp):
 
     if max(errors) > 5e-12:
         raise ValueError(f"mesh/state error {max(errors)}")
-    tag = "mpi1" if backend == "mpi" and ranks == "1" else backend
-    print(f"{tag}_complete=1 {tag}_error={max(errors):.17g}")
+    if section != "all":
+        print(section, counts, residuals, max(errors))
+        return
+    tag = backend if (backend, ranks) in (("serial","1"), ("mpi","2")) else f"{backend}_{ranks}"
+    values = dict(counts, **residuals, error=max(errors), complete=1)
+    print("AVWiS metrics " + json.dumps({f"{tag}_{k}": v for k, v in values.items()}))
 
 
 with tempfile.TemporaryDirectory() as folder:

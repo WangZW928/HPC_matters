@@ -38,6 +38,8 @@
 
 运行 `python3 -m unittest discover -s tests -v` 和 `python3 tools/gate.py --inventory`。对准备交付的能力加跑 `python3 tools/gate.py --require <id>`。比较已提交的改动时用 `python3 tools/gate.py --base <完整基准提交号>`。
 
-[工作流](.github/workflows/dev.yml)检查面向 `dev` 的变更。`--base` 将 `src/`、`applications/`、`cmake/` 和顶层 `CMakeLists.txt` 视为实现范围。这些文件应登记在候选或正式计划内。只有零字节、非可执行的普通 `.gitkeep` 文件可免登记。占位文件不能充当计划要求的实现。检查器拒绝删除计划，也拒绝同一变更同时改动实现与 `oracles/`、`tools/`、`.github/`、`migration.toml` 或本文件。启用新的实现目录时先审查检查范围。
+[工作流](.github/workflows/dev.yml)检查面向 `dev` 的变更。`--base` 将 `src/`、`applications/`、`cmake/` 和顶层 `CMakeLists.txt` 视为实现范围。实现文件应在对应计划中登记。研究计划有实现和数值验证两组判据，且登记了测试文件后，可先提交被测实现。只有零字节、非可执行的普通 `.gitkeep` 文件可免登记。占位文件不能充当计划要求的实现。检查器拒绝删除计划，也拒绝同一变更同时改动实现与 `tests/`、`oracles/`、`tools/`、`.github/`、`migration.toml` 或本文件。启用新的实现目录时先审查检查范围。
 
-当前工具按声明的文件和测量值计算状态，不能鉴别原始证据真伪、确认评审身份或自动发现漏列的依赖。首次正式交付前，应由受信任的执行环境独立产生或复核证据，并在托管端保护判据和必过检查。当前没有数值后端，CPU、MPI、CUDA 的编译和实跑均须按实际接入情况单独报告。
+共享代码或测试有改动时，按[仓库首页](README.md#查看进度)运行 `tools/regress.py`。记录检查里的 `PENDING` 不能作为通过依据。面向 `dev` 的推送或合并请求须把判据、验收测试与实现分批提交，整批变更也会检查。首次推送从已审查基线逐个检查提交。
+
+自动回归只覆盖已接入的组合。正式证据仍须由受信任环境产生或独立复核。托管端需要保护判据和必过工作流，工具不能确认评审身份或自动发现漏报的依赖。

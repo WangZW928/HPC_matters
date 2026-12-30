@@ -67,10 +67,13 @@ tools/            开发与验收工具
 ```bash
 python3 tools/gate.py --inventory
 python3 -m unittest discover -s tests -v
-python3 tools/gate.py
+python3 tools/gate.py --base HEAD
+python3 tools/regress.py --serial "$SERIAL_PREFIX" --mpi "$MPI_PREFIX"
 ```
 
-第一条命令在本地 Git 历史中核对旧版参照文件。只克隆了 `dev` 时，可先执行 `git fetch origin main` 取得对照版本。最后一条命令检查各项记录是否符合当前阶段的要求。它允许尚未解决的研究问题留在清单里。
+只克隆了 `dev` 时，可先用 `git fetch origin main` 取得清单里的旧版提交。`--base HEAD` 检查暂存区，比较整批变更时改用起点提交。记录检查中的 `PENDING` 表示还要运行回归。
+
+最后一条命令需要 CMake 3.24 以上、Open MPI 或 Hydra 和两套三维双精度 AMReX 安装前缀。它编译并运行串行与 MPI 全部 CTest，再按判据核对本次结果。`build/regression/` 保存日志、JUnit 报告和本次测量。改动共享代码后直接重跑，不必逐份更新候选证据。
 
 要判断某项能力能否交付，运行 `python3 tools/gate.py --require laminar_channel`。在试点通过全部必需检查并获准支持前，这条命令应返回非零。规则单测使用合成记录。实际程序由上面的 CTest 用例启动。
 
@@ -79,9 +82,9 @@ python3 tools/gate.py
 [首批清单](migration.toml)按 `2b9d441` 的 7 个求解入口和 3 个辅助入口拆出 23 项工作。清单还会细分，条目数不能作为迁移完成比例。旧程序名用于追溯行为，多个入口可以共用同一实现。原版 PETSc 程序提供功能和数值对照，其源码树、其他研究项目和大文件不随本轮迁入。
 
 1. **确定要保留的行为。** 从清单选一个标识，在 `plans/<id>.toml` 填写[计划](templates/plan.toml)。明确工况、时间层、状态、资源预算和退出条件。评估沿用、适配、重新实现或停止支持的代价。
-2. **独立确定验收条件。** 在 `oracles/<id>.toml` 按[判据模板](templates/oracle.toml)逐项定义参照、测量方法、单位、比较符和限值。将判据变更与求解器实现分开评审。没有可靠参照时保留未决状态。
+2. **独立确定验收条件。** 在 `oracles/<id>.toml` 按[判据模板](templates/oracle.toml)逐项定义参照、测量方法、单位、比较符和限值。将判据和验收测试与求解器实现分开提交和评审。没有可靠参照时保留未决状态。
 3. **在独立工作树验证候选。** 用固定提交运行旧版，在相同输入与物理时刻测量新版。旧版用于比较行为。解析解、独立离散或实验数据用于判断正确性。若旧版存在偏差，先写明预期差异和独立判据，再决定保留何种行为。每次开发自检后，另开只读会话做[独立 AI 审查](DEVELOPMENT.md#独立-ai-审查)，由原会话核实、修复并复测。
-4. **记录实测证据。** 在计划的 `inputs` 逐一列出参与测量的源码、构建设置、算例及比较脚本的仓库相对路径。提交被测版本，在干净工作树运行 `python3 tools/gate.py --fingerprint <id>`。将指纹、完整提交号、环境、原始归档位置和实测值写入 `evidence/<id>.json`，见[记录格式](templates/evidence.json)。`values` 用检查名映射到数值，漏测项留空。更改计算条件、判据或登记的输入后重测。
+4. **按用途保留证据。** 在计划的 `inputs` 登记源码、构建设置、算例及测试脚本。`startup` 和 `mesh_state` 的候选测量由上面的回归命令产生。正式交付和未接入自动回归的候选仍按[记录格式](templates/evidence.json)保留归档索引。对固定提交执行 `python3 tools/gate.py --fingerprint <id>`，记录完整提交号及实测值。工具会取回该提交的计划、判据和输入重算指纹，再核对当前版本。
 5. **逐项切换。** 复核证据、旧版差异、兼容范围和回退方法后，在计划的 `decision` 写明裁决。只有获准支持的范围才切换到 `dev`。其他用户继续使用 `main`。退出时先归档证据、移走失效实现，再保留标为 `retired` 的计划与归档索引。
 
 ### 什么情况下可以通过
@@ -93,7 +96,7 @@ python3 tools/gate.py
 | `supported` | 再通过 `validation`、`performance`，迁移项另需 `compatibility`，并经负责人确认 | 只覆盖已验收的工况、规模和后端 |
 | `retired` | 保留决策并撤出当前证据 | 仅供追溯 |
 
-每组可有多个判据。`NOT_RUN` 表示缺少判据或测量，`FAIL` 表示测量未达标，`STALE` 表示证据与当前登记内容不符。三者均不能代替 `PASS`。迁移对照可以验证预期改进，例如纠正错误的力矩符号。工具类能力可以采用独立的数据格式、几何或单位参照。
+每组可有多个判据。`PENDING` 只表示等待本次运行。`NOT_RUN` 表示缺少判据或测量，`FAIL` 表示测量未达标，`STALE` 表示证据与当前登记内容不符。三者均不能代替 `PASS`。迁移对照可以验证预期改进，例如纠正错误的力矩符号。工具类能力可以采用独立的数据格式、几何或单位参照。
 
 ## 旧版如何保留
 

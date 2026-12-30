@@ -18,6 +18,7 @@ class AdmissionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.git("init", "-q")
         self.index = self.root / "migration.toml"
         self.index.write_text(f'baseline = "{"a"*40}"\nroot = "old"\n[items]\n')
         for folder in ("plans", "oracles", "evidence", "src"):
@@ -53,7 +54,7 @@ class AdmissionTests(unittest.TestCase):
             blocks.append(block)
         self.oracle.write_text("\n".join(blocks))
         digest = gate.fingerprint(self.root, "sample", *gate.contract(self.root, "sample"))
-        self.data = dict(revision="a"*40, fingerprint=digest, environment="test", artifact="test",
+        self.data = dict(revision=self.commit(), fingerprint=digest, environment="test", artifact="test",
                          values={key: 1 for key in gate.GATES})
         self.assertEqual(self.data.keys(), json.loads((TEMPLATES / "evidence.json").read_text()).keys())
         self.save()
@@ -124,6 +125,7 @@ class AdmissionTests(unittest.TestCase):
             f.write('[[checks]]\nname="delta"\ngate="compatibility"\nreference="old"\n'
                     'unit="1"\nop="<="\nlimit=0.01\n')
         self.data["fingerprint"] = gate.fingerprint(self.root, "sample", *gate.contract(self.root, "sample"))
+        self.data["revision"] = self.commit()
         self.data["values"]["delta"] = 0.001
         self.save()
         self.assertTrue(self.check("sample"))
@@ -151,8 +153,116 @@ class AdmissionTests(unittest.TestCase):
     def commit(self):
         self.git("add", "-A")
         self.git("-c", "user.name=Test", "-c", "user.email=dev@example.invalid",
-                 "-c", "commit.gpgsign=false", "commit", "-qm", "test")
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "test")
         return self.git("rev-parse", "HEAD")
+
+    def test_verify_revision_and_snapshot(self):
+        self.setup_measurements()
+        original = self.data["revision"]
+        self.data["revision"] = self.git("rev-parse", "HEAD:src/example.txt")
+        self.save()
+        self.assertFalse(self.check())
+        self.source.write_text("different source")
+        self.data["revision"] = self.commit()
+        self.source.write_text("synthetic input")
+        self.save()
+        self.assertFalse(self.check())
+        self.data["revision"] = original
+        self.save()
+        self.assertTrue(self.check())
+        self.data["revision"] = "0"*40
+        self.save()
+        self.assertFalse(self.check())
+
+    def test_staged_changes_and_initial_push(self):
+        self.setup_measurements("candidate")
+        base = self.commit()
+        (self.root/"tests").mkdir()
+        self.source.write_text("new implementation")
+        (self.root/"tests/probe.py").write_text("changed oracle")
+        self.git("add", "-A")
+        with self.assertRaisesRegex(ValueError, "separate changes"):
+            gate.check_change(self.root, "HEAD")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "mixed policy"):
+            gate.check_initial_push(self.root, base)
+        with self.assertRaisesRegex(ValueError, "empty base"):
+            gate.check_change(self.root, "0"*40)
+
+    def test_research_requires_checks_and_registered_test(self):
+        self.setup_measurements("research")
+        base = self.commit()
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, base)
+        (self.root/"tests").mkdir()
+        (self.root/"tests/test.py").write_text("probe")
+        self.plan.write_text(self.plan.read_text().replace('example.txt"]','example.txt", "tests/test.py"]'))
+        self.commit()
+        gate.check_change(self.root, base)
+        other = self.root/"src/new.cpp"
+        other.write_text("new")
+        self.git("add", "src/new.cpp")
+        self.plan.write_text(self.plan.read_text().replace('example.txt",', 'example.txt", "src/new.cpp",'))
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, "HEAD")
+        self.git("add", "plans")
+        gate.check_change(self.root, "HEAD")
+
+    def test_index_audit_ignores_worktree(self):
+        self.setup_measurements("candidate")
+        self.data["values"].pop("performance")
+        self.save()
+        self.commit()
+        self.setup_plan("supported")
+        self.git("add", "plans")
+        self.setup_plan("candidate")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(gate.audit(self.root,tree=gate.check_change(self.root, "HEAD")))
+            self.git("add", "plans")
+            self.setup_plan("supported")
+            self.assertTrue(gate.audit(self.root,tree=gate.check_change(self.root, "HEAD")))
+
+    def test_initial_push_includes_side_branch(self):
+        self.setup_measurements("candidate")
+        base = self.commit()
+        branch = self.git("branch", "--show-current")
+        self.git("checkout", "-qb", "side")
+        self.source.write_text("new code")
+        original = self.oracle.read_text()
+        self.oracle.write_text(original+"\n")
+        self.commit()
+        self.oracle.write_text(original)
+        self.commit()
+        self.git("checkout", "-q", branch)
+        self.git("-c", "user.name=Test", "-c", "user.email=dev@example.invalid",
+                 "merge", "--no-ff", "-qm", "branch", "side")
+        with self.assertRaisesRegex(ValueError, "mixed policy"):
+            gate.check_initial_push(self.root, base)
+
+    def test_duplicate_matrix_check(self):
+        self.setup_measurements()
+        oracle = self.oracle.read_text()
+        self.oracle.write_text('backends = ["serial","mpi"]\n'+oracle+oracle)
+        with self.assertRaisesRegex(ValueError, "duplicate check"):
+            gate.contract(self.root, "sample")
+
+    def test_live_candidate_can_be_promoted(self):
+        self.setup_measurements("candidate")
+        self.record.unlink()
+        self.addCleanup(gate.LIVE.discard, "sample")
+        gate.LIVE.add("sample")
+        self.assertEqual(gate.evaluate(self.root,"sample")[1]["implementation"], "PENDING")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            gate.evaluate(self.root, "sample", {"sample":{"implementation":1}})
+        checks = gate.daily_checks(gate.contract(self.root,"sample")[1])
+        self.assertEqual(set(checks), {"implementation","verification"})
+        runs = {"sample": {k:1 for k in checks}}
+        self.assertEqual(gate.evaluate(self.root,"sample",runs)[1]["verification"], "PASS")
+        runs["sample"]["verification"] = 2
+        self.assertEqual(gate.evaluate(self.root,"sample",runs)[1]["verification"], "FAIL")
+        self.setup_plan("supported")
+        self.save()
+        self.assertTrue(self.check("sample"))
 
     def test_empty_directory_markers(self):
         self.git("init", "-q")

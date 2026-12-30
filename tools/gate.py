@@ -12,13 +12,22 @@ import subprocess
 import sys
 import tomllib
 
+if __package__:
+    from . import arch_guard
+    from .snapshot import Tree, git
+else:
+    import arch_guard
+    from snapshot import Tree, git
+
 GATES = ("implementation", "verification", "validation", "performance")
 STAGES = ("research", "candidate", "supported", "retired")
 OPS = {"<=": operator.le, ">=": operator.ge, "==": operator.eq}
 PLAN_TEXT = ("question", "scope", "baseline", "reuse", "non_goals",
              "budget", "promote_if", "stop_if", "review_at", "decision")
 ID = re.compile(r"[a-z][a-z0-9_-]*")
-PRODUCT = ("src/", "applications/", "cmake/", "CMakeLists.txt")
+POLICY = ("oracles/", "tools/", "tests/", ".github/", "AGENTS.md", "migration.toml")
+# These candidates are remeasured by tools/regress.py on every change.
+LIVE = {"startup", "mesh_state"}
 
 
 def require(ok, message):
@@ -47,13 +56,15 @@ def unique_keys(pairs):
     return values
 
 
-def toml(path):
+def toml(path, tree=None):
+    if tree:
+        return tomllib.loads(tree.read(path.relative_to(tree.root).as_posix()).decode())
     require(not path.is_symlink(), f"unexpected symlink: {path}")
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
-def inventory(root, verify=False):
-    source = toml(root / "migration.toml")
+def inventory(root, verify=False, tree=None):
+    source = toml(root / "migration.toml", tree)
     fields(source, ("baseline", "root"), ("items",))
     require(re.fullmatch(r"[0-9a-f]{40}", source["baseline"]), "expected pinned baseline")
     require(isinstance(source["items"], dict), "expected inventory table")
@@ -68,9 +79,9 @@ def inventory(root, verify=False):
     return source
 
 
-def contract(root, name):
+def contract(root, name, tree=None):
     require(ID.fullmatch(name), "invalid capability id")
-    plan = toml(root / "plans" / f"{name}.toml")
+    plan = toml(root / "plans" / f"{name}.toml", tree)
     fields(plan, (*PLAN_TEXT, "stage"), ("inputs",))
     require(plan["stage"] in STAGES, "unknown stage")
     files = plan["inputs"]
@@ -78,6 +89,9 @@ def contract(root, name):
             and len(files) == len(set(files)), "inputs must be a list of distinct paths")
     if plan["stage"] != "retired":
         for filename in files:
+            if tree:
+                require(tree.plain(filename), f"missing or non-regular input: {filename}")
+                continue
             path = root / filename
             require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root)
                     and path.resolve().relative_to(root).as_posix() == filename,
@@ -86,24 +100,29 @@ def contract(root, name):
         require(any(f.startswith(("src/", "applications/")) and not f.endswith("/.gitkeep")
                     for f in files),
                 "register implementation files in src/ or applications/")
-    source = inventory(root)
+    source = inventory(root, tree=tree)
     if name in source["items"]:
         plan["migration"] = [source["baseline"], source["root"], source["items"][name]]
     path = root / "oracles" / f"{name}.toml"
-    if not path.exists():
+    exists = f"oracles/{name}.toml" in tree.entries if tree else path.exists()
+    if not exists:
         require(plan["stage"] in ("research", "retired"), "missing oracle")
         return plan, {}
-    oracle = toml(path)
+    oracle = toml(path, tree)
+    backends = oracle.pop("backends", None)
+    require(backends is None or backends == ["serial", "mpi"], "invalid backend matrix")
     fields(oracle, (), ("checks",))
     require(isinstance(oracle["checks"], list) and oracle["checks"], "empty oracle")
     checks = {}
     for check in oracle["checks"]:
         fields(check, ("name", "gate", "reference", "unit", "op"), ("limit",))
         key = check["name"]
-        require(ID.fullmatch(key) and key not in checks, f"invalid or duplicate check: {key}")
+        require(ID.fullmatch(key), f"invalid or duplicate check: {key}")
         require(check["gate"] in groups(plan) and check["op"] in OPS and number(check["limit"]),
                 f"invalid gate, comparison or threshold: {key}")
-        checks[key] = check
+        for prefix in (["serial_", "mpi_"] if backends else [""]):
+            require(prefix + key not in checks, f"duplicate check: {key}")
+            checks[prefix + key] = dict(check, name=prefix + key)
     return plan, checks
 
 
@@ -111,37 +130,82 @@ def groups(plan):
     return GATES + ("compatibility",) if "migration" in plan else GATES
 
 
-def fingerprint(root, name, plan, checks):
+def fingerprint(root, name, plan, checks, tree=None):
     require(plan["inputs"] and checks, "declare inputs and an oracle before measuring")
     hashes = {}
     for filename in plan["inputs"]:
         path = root / filename
-        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+        hashes[filename] = hashlib.sha256(tree.read(filename) if tree else path.read_bytes()).hexdigest()
     # Promotion itself does not change the experiment or invalidate the results.
     spec = {k: v for k, v in plan.items() if k not in ("stage", "decision", "review_at")}
     data = json.dumps([name, spec, checks, hashes], sort_keys=True, allow_nan=False)
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def evaluate(root, name):
-    plan, checks = contract(root, name)
+def verify_record(root, name, record):
+    revision = record["revision"]
+    require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision), "invalid revision")
+    kind = subprocess.run(["git", "cat-file", "-t", revision], cwd=root, capture_output=True)
+    require(kind.returncode == 0 and kind.stdout.strip() == b"commit", "expected an existing commit")
+    require(git(root, "rev-parse", "--verify", revision).decode().strip() == revision,
+            "expected full commit id")
+    require(subprocess.run(["git", "merge-base", "--is-ancestor", revision, "HEAD"],
+                           cwd=root).returncode == 0, "revision outside current history")
+    tree = Tree(root, revision)
+    measured = contract(root, name, tree)
+    require(fingerprint(root, name, *measured, tree) == record["fingerprint"],
+            "fingerprint does not match measured revision")
+
+
+def check_iteration_growth(checks, values):
+    # A sweep must provide both raw counts. Derive the comparison instead
+    # of trusting a reported ratio. Its bound belongs to the specific oracle.
+    keys = ("iterations_32", "iterations_64")
+    for k in keys:
+        require(k in checks and type(values.get(k)) is int and values[k] > 0,
+                "projection requires measured iterations_32 and iterations_64")
+    spec = checks.get("iteration_growth", {})
+    require(spec.get("gate") == "verification" and spec.get("op") == "<=",
+            "register the pressure refinement budget before promotion")
+    values["iteration_growth"] = values[keys[1]] / values[keys[0]]
+
+
+def daily_checks(checks):
+    return {k: c for k, c in checks.items() if c["gate"] in GATES[:2]}
+
+
+def evaluate(root, name, runs=None, tree=None):
+    plan, checks = contract(root, name, tree)
     stage = plan["stage"]
     path = root / "evidence" / f"{name}.json"
+    relative = f"evidence/{name}.json"
+    exists = relative in tree.entries if tree else path.exists()
     if stage == "retired":
-        require(not path.exists(), "archive active evidence before retirement")
+        require(not exists, "archive active evidence before retirement")
         return stage, {}, []
     values = {}
     stale = False
-    if path.exists():
-        require(not path.is_symlink(), "unexpected evidence symlink")
-        record = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+    live = name in LIVE and stage == "candidate"
+    if live:
+        require(not exists, "live candidates use CTest, not a checked-in result")
+        if runs is not None:
+            require(name in runs and runs[name].keys() == daily_checks(checks).keys(),
+                    f"incomplete live metrics for {name}")
+            values = runs[name]
+            require(all(map(number, values.values())), "invalid live measurements")
+    elif exists:
+        require(tree or not path.is_symlink(), "unexpected evidence symlink")
+        data = tree.read(relative) if tree else path.read_bytes()
+        record = json.loads(data, object_pairs_hook=unique_keys)
         fields(record, ("revision", "fingerprint", "environment", "artifact"), ("values",))
-        require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", record["revision"]), "invalid revision")
+        verify_record(root, name, record)
         require(re.fullmatch(r"[a-f0-9]{64}", record["fingerprint"]), "invalid fingerprint")
-        stale = record["fingerprint"] != fingerprint(root, name, plan, checks)
+        stale = record["fingerprint"] != fingerprint(root, name, plan, checks, tree)
         values = record["values"]
         require(isinstance(values, dict) and values.keys() <= checks.keys(), "unexpected metrics")
         require(all(map(number, values.values())), "expected finite numeric measurements")
+    if name == "projection" and stage in ("candidate", "supported"):
+        check_iteration_growth(checks, values)
     states, detail = {}, []
     for gate in groups(plan):
         required = [k for k, c in checks.items() if c["gate"] == gate]
@@ -152,7 +216,9 @@ def evaluate(root, name):
                 failed.append(key)
                 if not stale:
                     detail.append(f"{key}: got {values[key]}, expected {c['op']} {c['limit']} {c['unit']}")
-        if stale:
+        if live and runs is None and required and gate in GATES[:2]:
+            states[gate] = "PENDING"
+        elif stale:
             states[gate] = "STALE"
         elif failed:
             states[gate] = "FAIL"
@@ -163,13 +229,19 @@ def evaluate(root, name):
     return stage, states, detail
 
 
-def audit(root, target=None, verify=False):
-    items = inventory(root, verify)["items"]
-    plans = {p.stem for p in (root / "plans").glob("*.toml")}
+def audit(root, target=None, verify=False, runs=None, tree=None):
+    def names(folder, suffix):
+        if tree:
+            return {Path(p).stem for p in tree.entries
+                    if Path(p).parent.as_posix() == folder and p.endswith(suffix)}
+        return {p.stem for p in (root / folder).glob("*"+suffix)}
+
+    items = inventory(root, verify, tree)["items"]
+    plans = names("plans", ".toml")
     print(f"Migration inventory: {len(items)} items, {len(items.keys() - plans)} without plans.")
-    for folder, pattern in (("oracles", "*.toml"), ("evidence", "*.json")):
-        for p in (root / folder).glob(pattern):
-            require(p.stem in plans, f"missing plan for {p.name}")
+    for folder, suffix in (("oracles", ".toml"), ("evidence", ".json")):
+        for key in names(folder, suffix):
+            require(key in plans, f"missing plan for {key}")
     if target is not None:
         require(target in plans, f"unknown capability: {target}")
     if not plans:
@@ -177,68 +249,91 @@ def audit(root, target=None, verify=False):
     ok = True
     for name in sorted(plans):
         try:
-            stage, states, details = evaluate(root, name)
+            stage, states, details = evaluate(root, name, runs, tree)
             print(name, stage, *(f"{g}={s}" for g, s in states.items()))
             for line in details:
                 print("  " + line)
             mandatory = {"candidate": GATES[:2], "supported": states}.get(stage, ())
-            if any(states[g] != "PASS" for g in mandatory) or (name == target and stage != "supported"):
+            expected = "PENDING" if name in LIVE and stage == "candidate" and runs is None else "PASS"
+            if any(states[g] != expected for g in mandatory) or (name == target and stage != "supported"):
                 print(f"{name}: admission refused", file=sys.stderr)
                 ok = False
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"{name}: {error}", file=sys.stderr)
             ok = False
     return ok
 
 
-def check_change(root, base):
-    require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base), "expected full base commit id")
-
-    def diff(*args):
-        result = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "-z", *args, base, "HEAD", "--"],
-            cwd=root)
-        return set(result.decode().split("\0")) - {""}
-
-    # Compare the committed and staged objects, independently of local edits.
-    empty = subprocess.check_output(["git", "hash-object", "--stdin"], cwd=root, input=b"").decode().strip()
-    marker_entries = {f"100644 blob {empty}", f"100644 {empty} 0"}  # tree and index
-
-    def product_files(*args):
-        listing = subprocess.check_output(["git", *args], cwd=root)
-        files = set()
-        for entry in listing.decode().split("\0"):
-            if not entry:
-                continue
-            metadata, path = entry.split("\t", 1)
-            if path.endswith("/.gitkeep") and metadata in marker_entries:
-                continue
-            if path.startswith(PRODUCT):
-                files.add(path)
-        return files
-
-    changed = diff()
-    removed = diff("--diff-filter=D")
-    require(not any(p.startswith("plans/") for p in removed), "retain the plan as retired")
-    policy = ("oracles/", "tools/", ".github/", "AGENTS.md", "migration.toml")
-    product = product_files("ls-tree", "-rz", "HEAD")
-    implementation = changed & (product | product_files("ls-tree", "-rz", base))
-    require(not (implementation and any(p.startswith(policy) for p in changed)),
-            "review policy and implementation in separate changes")
-    # Reassess the whole tracked tree, including when only a plan was edited.
-    product.update(product_files("ls-files", "--stage", "-z"))
+def coverage(tree):
     covered = set()
-    for path in (root / "plans").glob("*.toml"):
-        plan, _ = contract(root, path.stem)
-        if plan["stage"] in ("candidate", "supported"):
+    for path in tree.entries:
+        if not re.fullmatch(r"plans/[^/]+[.]toml", path):
+            continue
+        plan, checks = contract(tree.root, Path(path).stem, tree)
+        registered = plan["stage"] in ("candidate", "supported")
+        if plan["stage"] == "research":
+            gates = {c["gate"] for c in checks.values()}
+            registered = (set(GATES[:2]) <= gates and
+                          any(p.startswith("tests/") and not p.endswith("/.gitkeep")
+                              for p in plan["inputs"]))
+        if registered:
             covered.update(plan["inputs"])
-    missing = sorted(product - covered)
+    products = tree.products()
+    missing = sorted(products - covered)
     require(not missing, "unregistered implementation files: " + ", ".join(missing))
+    for path in sorted(products):
+        if path.lower().endswith(arch_guard.CPP):
+            arch_guard.inspect(path, tree.read(path).decode())
+
+
+def boundary(old, new):
+    changed = {p for p in old.entries.keys() | new.entries.keys()
+               if old.entries.get(p) != new.entries.get(p)}
+    require(not any(p.startswith("plans/") and p not in new.entries for p in changed),
+            "retain the plan as retired")
+    return bool(changed & (old.products() | new.products())), any(p.startswith(POLICY) for p in changed)
+
+
+def check_change(root, base):
+    # Resolve names locally, freeze both trees. An unstaged plan cannot cover a
+    # staged file, nor can restoring a file in the index hide a change in HEAD.
+    require(base and base.strip("0"), "empty base: select a trusted bootstrap commit")
+    start = git(root, "rev-parse", "--verify", "--end-of-options", base+"^{commit}").decode().strip()
+    head = Tree(root, "HEAD")
+    index = Tree(root, git(root, "write-tree").decode().strip())
+    committed = boundary(Tree(root, start), head)
+    staged = boundary(head, index)
+    require(not ((committed[0] or staged[0]) and (committed[1] or staged[1])),
+            "review policy and implementation in separate changes")
+    coverage(head)
+    if head.entries != index.entries:
+        coverage(index)
+    return index
+
+
+def check_initial_push(root, anchor):
+    # dev has an independent history. Check each new commit since the last
+    # audited pre-policy tree, including the first commit of the new rules.
+    require(subprocess.run(["git", "merge-base", "--is-ancestor", anchor, "HEAD"],
+                           cwd=root).returncode == 0, "unknown initial push history")
+    commits = git(root, "rev-list", "--reverse", "--topo-order", "--parents",
+                  anchor+"..HEAD").decode().splitlines()
+    require(commits, "initial push must extend the reviewed baseline")
+    for row in commits:
+        revision, *parents = row.split()
+        require(parents, "unrelated root in initial push")
+        new = Tree(root, revision)
+        require(not all(boundary(Tree(root, parents[0]), new)),
+                f"mixed policy and implementation at {revision}")
+        coverage(new)
+    return Tree(root, "HEAD")
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--base", help="check committed changes against a full Git commit id")
+    bases = cli.add_mutually_exclusive_group()
+    bases.add_argument("--base", help="check committed and staged changes against a Git commit")
+    bases.add_argument("--initial-from", help="check first push from a reviewed lineage")
     action = cli.add_mutually_exclusive_group()
     action.add_argument("--require", metavar="ID", help="also require a supported capability")
     action.add_argument("--inventory", action="store_true", help="check pinned Git references and list old capabilities")
@@ -246,12 +341,15 @@ def main():
     args = cli.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
-        if args.base:
-            check_change(root, args.base)
+        tree = None
+        if args.initial_from is not None:
+            tree = check_initial_push(root, args.initial_from)
+        if args.base is not None:
+            tree = check_change(root, args.base)
         if args.fingerprint is not None:
-            print(fingerprint(root, args.fingerprint, *contract(root, args.fingerprint)))
+            print(fingerprint(root, args.fingerprint, *contract(root, args.fingerprint, tree), tree))
             return 0
-        return 0 if audit(root, args.require, args.inventory) else 1
+        return 0 if audit(root, args.require, args.inventory, tree=tree) else 1
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"gate: {error}", file=sys.stderr)
         return 1

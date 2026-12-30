@@ -1,31 +1,99 @@
+# 两个后端各自通过全部分项。误差均按 max(1, |参考值|) 归一化。
+# 不将曲线面三角剖分的离散体积与光滑映射的连续积分混用。
+backends = ["serial", "mpi"]
+
 [[checks]]
-name = "serial_complete"
+name = "analytic"
 gate = "implementation"
-reference = "CPU 串行。两个入口均覆盖解析网格、原版输入、分盒、加密和坏网格拒绝。另核对非平凡场更新、历史、失败回滚。缺一项不填值。"
-unit = "完整通过取 1"
+reference = "8×6×4 拉伸斜切网格，最大分盒为 4 和 8，后者使双进程中的一个进程没有本地盒。两个入口和逐点探针均完成才计一组。"
+unit = "组"
+op = "=="
+limit = 2
+
+[[checks]]
+name = "files"
+gate = "implementation"
+reference = "按原版 xyz、单块文本 grid 和原生二进制 grid 各检查一组，参考长度为 2。"
+unit = "组"
+op = "=="
+limit = 3
+
+[[checks]]
+name = "special"
+gate = "implementation"
+reference = "两个入口各检查周期正弦坐标、仅一个顶点移动的六面体、极值坐标和大平移。"
+unit = "次"
+op = "=="
+limit = 8
+
+[[checks]]
+name = "rejected"
+gate = "implementation"
+reference = "两个入口各拒绝 12 例，含折叠、错接、截断及非法加密区。逐例匹配错误原因，超时和启动器故障不计数。"
+unit = "次"
+op = "=="
+limit = 24
+
+[[checks]]
+name = "parents"
+gate = "implementation"
+reference = "两种解析布局和一组 xyz 各检查 32 个粗单元。以细层偶数下标定位父单元，跨进程求和。"
+unit = "粗单元"
+op = "=="
+limit = 96
+
+[[checks]]
+name = "rollbacks"
+gate = "implementation"
+reference = "两种布局各执行一次显式拒绝和一次单进程注入 NaN。核对已接受状态和历史后计数，取最少完成数。"
+unit = "次"
+op = "=="
+limit = 4
+
+[[checks]]
+name = "complete"
+gate = "implementation"
+reference = "全部试验运行结束。还须满足各分项计数和误差。"
+unit = "标记"
 op = "=="
 limit = 1
 
 [[checks]]
-name = "mpi_complete"
-gate = "implementation"
-reference = "双进程重复串行全部试验，另查零本地盒、单进程拒绝引起的全局回滚及跨分区面同步。"
-unit = "完整通过取 1"
-op = "=="
-limit = 1
-
-[[checks]]
-name = "serial_error"
+name = "volume_error"
 gate = "verification"
-reference = "固定小网格上逐点核对非零原点的三轴坐标，核对解析体积、最小体积、面向量和通量、速度与压力、面积闭合和常场净流出量。加密区另查复合域体积、八子单元体积和、四子面有向面积及流率和。对参考值用 max(1, abs(ref)) 归一化，取最大绝对误差。"
+reference = "八子单元体积和与独立计算的粗单元体积 Δx Δy Δz 的最大差。"
 unit = "无量纲"
 op = "<="
 limit = 5e-12
 
 [[checks]]
-name = "mpi_error"
+name = "area_error"
 gate = "verification"
-reference = "MPI 两进程，按串行同一解析参照和归一化核对所有布局。"
+reference = "各向两侧四子面面积向量之和与解析粗面面积向量逐分量的最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "flux_error"
+gate = "verification"
+reference = "四子面流率和与粗面面积向量点乘 (1,-2,0.5) 的最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "state_error"
+gate = "verification"
+reference = "回退初场、按体积加权压力、共享面副本、四面流率回填和缓存重构的最大差。时间戳和历史轮换另作精确检查。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "error"
+gate = "verification"
+reference = "取全部分项、逐点节点及中心、面向量、体积及最小体积、面积闭合、常场净流出量和速度压力的最大差。参考为精确节点与离散几何恒等式。单顶点外移 0.3 按 ac 对角线所得体积为 1.1。限值覆盖 FP64 求和与重构舍入，不表示连续曲面或推进精度。"
 unit = "无量纲"
 op = "<="
 limit = 5e-12

@@ -8,7 +8,7 @@ budget = "16 × 12 × 8 个单元，单盒及多盒。CPU 串行及 MPI 两进�
 promote_if = "两个入口的运行与拒绝行为、单元数与各方向独立面数在 CPU 串行和双进程下均通过。GPU 另列实测范围。"
 stop_if = "任一组合启动失败、忽略未知输入、布局计数有差异或报告未实现的推进时停止。"
 review_at = "接入物理初场、首个时间步或新增层次之前，复核输入命名、资源预算、状态历史和场的有效区。"
-decision = "串行和双进程各 24 项启动检查通过，单元和独立面计数与拓扑公式相符。只登记布局候选，未验收物理计算或性能。"
+decision = "串行和双进程各 24 项启动检查由当前回归重测。只登记布局候选，未验收物理计算或性能。"
 inputs = [
     "CMakeLists.txt",
     "applications/avwis/main.cpp",
@@ -27,6 +27,7 @@ inputs = [
     "src/simulation/Check.cpp",
     "src/state/FlowState.H",
     "src/state/FlowState.cpp",
+    "tests/integration/process_check.py",
     "tests/integration/check_launch.py",
     "tests/integration/check_startup.py",
 ]

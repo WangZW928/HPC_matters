@@ -17,13 +17,68 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Test the admission rules
+      - name: Test admission and measurement checks
         run: python3 -m unittest discover -s tests -v
-      - name: Check plans, evidence and changed files
+      - name: Check registered inputs and review boundaries
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
-            BASE=$(git rev-parse HEAD)
+          set -eu
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            python3 tools/gate.py --initial-from 3a1c6231ca72be00180603a59e32a0ee5631b227 --inventory
+          else
+            python3 tools/gate.py --base "${BASE:?missing base revision}" --inventory
           fi
-          python3 tools/gate.py --base "$BASE" --inventory
+
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AMREX_REV: 9219ba416b7ba2073dd1b12bf19fdce27391f17b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install MPI and identify the toolchain
+        id: compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopenmpi-dev openmpi-bin
+          echo "key=$( (g++ --version; cmake --version; mpiexec --version) | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: amrex
+        with:
+          path: build/prefix
+          key: amrex-ubuntu24-${{ runner.arch }}-${{ env.AMREX_REV }}-${{ steps.compiler.outputs.key }}-${{ hashFiles('tools/build_amrex.sh') }}
+      - uses: actions/checkout@v4
+        if: steps.amrex.outputs.cache-hit != 'true'
+        with:
+          repository: AMReX-Codes/amrex
+          ref: ${{ env.AMREX_REV }}
+          path: build/amrex-src
+          persist-credentials: false
+      - name: Build the two CPU dependencies
+        if: steps.amrex.outputs.cache-hit != 'true'
+        run: bash tools/build_amrex.sh build/amrex-src
+      - name: Build and verify serial and two-rank runs
+        run: python3 tools/regress.py --serial build/prefix/serial --mpi build/prefix/mpi
+      - name: Check host memory and undefined behavior
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B build/sanitize -DCMAKE_PREFIX_PATH="$PWD/build/prefix/serial" \
+            -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_EXTENSIONS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
+            -DCMAKE_EXE_LINKER_FLAGS=-no-pie
+          cmake --build build/sanitize -j 4
+          ctest --test-dir build/sanitize --no-tests=error --output-on-failure --output-junit results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-${{ github.sha }}
+          path: |
+            build/regression/*/regression.log
+            build/regression/*/results.xml
+            build/regression/measurements.json
+            build/sanitize/results.xml
