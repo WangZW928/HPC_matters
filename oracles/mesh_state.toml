@@ -1,0 +1,31 @@
+[[checks]]
+name = "serial_complete"
+gate = "implementation"
+reference = "CPU 串行。两个入口均覆盖解析网格、原版输入、分盒、加密和坏网格拒绝。另核对非平凡场更新、历史、失败回滚。缺一项不填值。"
+unit = "完整通过取 1"
+op = "=="
+limit = 1
+
+[[checks]]
+name = "mpi_complete"
+gate = "implementation"
+reference = "双进程重复串行全部试验，另查零本地盒、单进程拒绝引起的全局回滚及跨分区面同步。"
+unit = "完整通过取 1"
+op = "=="
+limit = 1
+
+[[checks]]
+name = "serial_error"
+gate = "verification"
+reference = "固定小网格上逐点核对非零原点的三轴坐标，核对解析体积、最小体积、面向量和通量、速度与压力、面积闭合和常场净流出量。加密区另查复合域体积、八子单元体积和、四子面有向面积及流率和。对参考值用 max(1, abs(ref)) 归一化，取最大绝对误差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "mpi_error"
+gate = "verification"
+reference = "MPI 两进程，按串行同一解析参照和归一化核对所有布局。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
