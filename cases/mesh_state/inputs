@@ -1,0 +1,12 @@
+# Stretch in y, then shear in x. The refined range uses coarse indices, high end excluded.
+avwis.n_cell = 8 6 4
+avwis.max_grid_size = 4
+avwis.periodic = 1 0 1
+avwis.origin = 1 -2 4
+avwis.length = 2 3 4
+avwis.stretch = 0 0.35 0
+avwis.shear = 0.2
+avwis.refine_lo = 2 1 1
+avwis.refine_hi = 6 5 3
+avwis.velocity = 1 -2 0.5
+avwis.pressure = 7

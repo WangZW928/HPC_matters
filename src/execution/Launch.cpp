@@ -105,7 +105,7 @@ int launch(int argc, char** argv, const char* app, Check& check)
     if (!error.empty() || help) {
         if (!error.empty()) { amrex::Print(std::cerr) << "AVWiS error: " << error << '\n'; }
         amrex::Print() << "Usage: " << app << " --check INPUT [avwis.key=value ...]\n"
-                       << "Check the level-zero layout only. No time steps or file output.\n";
+                       << "Check the static mesh and initial layout. No time steps or file output.\n";
     } else {
         try {
             const auto inputs = read_inputs();

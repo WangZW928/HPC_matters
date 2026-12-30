@@ -1,39 +1,71 @@
 #include "simulation/Check.H"
-#include "mesh/Hierarchy.H"
 #include "state/FlowState.H"
 
+#include <AMReX_Reduce.H>
 #include <AMReX_iMultiFab.H>
 
 namespace avwis {
 
 void check_simulation(const Inputs& inputs, std::ostream& report)
 {
+    using namespace amrex;
+    using I = IntVect;
     Hierarchy mesh(inputs);
     mesh.describe(report);
-    const FlowState state(mesh.boxArray(0), mesh.DistributionMap(0));
-
-    const auto& pressure = state.pressure;
-    if (!pressure.ok() || !pressure.is_cell_centered() || pressure.nComp() != 1
-        || pressure.boxArray() != mesh.boxArray(0)) {
-        amrex::Abort("Invalid pressure layout");
-    }
-    amrex::Long count = 0;
-    for (amrex::MFIter it(pressure); it.isValid(); ++it) {
-        count += it.validbox().numPts();
-    }
-    amrex::ParallelDescriptor::ReduceLongSum(count);
-    report << " pressure_cells=" << count << " faces=";
-    for (int d = 0; d < 3; ++d) {
-        const auto& face = state.flux[d];
-        const auto expected = amrex::convert(pressure.boxArray(), amrex::IntVect::TheDimensionVector(d));
-        if (!face.ok() || face.nComp() != 1 || face.boxArray() != expected) {
-            amrex::Abort("Invalid face flux layout");
+    FlowState state(mesh,inputs.velocity,inputs.pressure);
+    Long counts[4]{};
+    const RealVect expected(inputs.velocity[0],inputs.velocity[1],inputs.velocity[2]);
+    const double p0 = inputs.pressure;
+    ReduceOps<ReduceOpMax,ReduceOpMax,ReduceOpMax> ops;
+    ReduceData<double,double,double> data(ops);
+    using Result = decltype(data)::Type;
+    for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
+        const auto& fields = state.current().level(lev);
+        const auto& pressure = fields.pressure;
+        if (!pressure.ok() || !pressure.is_cell_centered() || pressure.nComp() != 1
+            || pressure.boxArray() != mesh.boxArray(lev)) {
+            amrex::Abort("Invalid pressure layout");
         }
-        // Discard both Box-interface duplicates and repeated periodic endpoints.
-        const auto mask = face.OwnerMask(mesh.Geom(0).periodicity());
-        report << (d == 0 ? "" : ",") << mask->sum(0);
+        for (int d = 0; d < 3; ++d) {
+            const auto& face = fields.flux[d];
+            const auto layout = convert(pressure.boxArray(), I::TheDimensionVector(d));
+            if (!face.ok() || face.nComp() != 1 || face.boxArray() != layout) {
+                amrex::Abort("Invalid face flux layout");
+            }
+            const auto mask = face.OwnerMask(mesh.Geom(lev).periodicity());
+            counts[d+1] += mask->sum(0,0,true);
+        }
+        const auto& velocity = state.velocity(lev);
+        if (!velocity.is_finite()) { throw std::invalid_argument("nonfinite reconstructed velocity"); }
+        for (MFIter it(pressure); it.isValid(); ++it) {
+            counts[0] += it.validbox().numPts();
+            const auto p = pressure.const_array(it);
+            const auto u = velocity.const_array(it);
+            GpuArray<Array4<const double>,3> q;
+            for (int d = 0; d < 3; ++d) { q[d] = fields.flux[d].const_array(it); }
+            ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+                const I cell(i,j,k);
+                double net = 0., err = 0.;
+                for (int d = 0; d < 3; ++d) {
+                    net += q[d](cell+I::TheDimensionVector(d))-q[d](cell);
+                    const double scale = amrex::max(1.,std::abs(expected[d]));
+                    err = amrex::max(err,std::abs(u(cell,d)-expected[d])/scale);
+                }
+                return {std::abs(net),err,std::abs(p(cell)-p0)/amrex::max(1.,std::abs(p0))};
+            });
+        }
     }
-    report << " centering=cell,xface,yface,zface";
+    ParallelDescriptor::ReduceLongSum(counts,4);
+    if (mesh.finestLevel() > 0) {
+        counts[0] -= mesh.covered().numPts();
+        for (int d = 0; d < 3; ++d) { counts[d+1] -= surroundingNodes(mesh.covered(),d).numPts(); }
+    }
+    const auto result = data.value(ops);
+    double maxima[]{amrex::get<0>(result),amrex::get<1>(result),amrex::get<2>(result)};
+    ParallelDescriptor::ReduceRealMax(maxima,3);
+    report << " pressure_cells=" << counts[0] << " faces=" << counts[1] << ',' << counts[2] << ',' << counts[3]
+           << " centering=cell,xface,yface,zface max_net_flux=" << maxima[0]
+           << " max_velocity_error=" << maxima[1] << " max_pressure_error=" << maxima[2];
 }
 
 } // namespace avwis

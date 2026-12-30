@@ -37,6 +37,10 @@ $$
 
 从同一组面节点和一致的求积规则生成共享面积向量。对固定封闭单元，检查 $\sum_f s_{cf}\boldsymbol S_f=\boldsymbol 0$。常向量 $\boldsymbol U$ 给出的 $Q_f=\boldsymbol U\cdot\boldsymbol S_f$ 应有零净流出量。还要在扭曲周期网格上实际推进自由流，检查重构、梯度和时间更新是否引入扰动。
 
+当前单块节点网格沿逻辑面两个切向的正循环次序排列四点 $a,b,c,d$。取 $\boldsymbol S_f=(c-a)\times(d-b)/2$。沿 $ac$ 分成两个三角形，对各面按外法向累加以同一单元顶点为原点的有向四面体体积。中心位置取八个顶点的算术平均。扭曲面上的对角线选择影响体积，同一张面两侧必须一致。
+
+初场重构沿用原版 [UData.C](https://github.com/WangZW928/HPC_matters/blob/2b9d4413c785ee7bb4b8877df02ff2e39795fa28/CFD/vwis2.0/vwis2.0/UData.C#L683-L727) 的相对面通量平均。每个方向用两面同向面积向量的平均值作为矩阵的一行，求解 $\overline{\boldsymbol S}_d\cdot\boldsymbol u_c=\overline Q_d$。这组系数使常速度与给定的面通量相容。重构矩阵的行列式和物理体积用途不同。
+
 坐标映射可在细层重采样。外部离散节点可由几何插值或给定的细层坐标补充。两层表示同一个物理控制体时，应满足
 
 $$

@@ -1,6 +1,6 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以编译两个程序，检查单层网格、分区和混合交错场的存储位置。尚未接入物理时间推进。**
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量和混合交错初场。规则网格可指定一个静态加密区。尚未接入物理时间推进。**
 
 ## 编译和启动
 
@@ -15,6 +15,8 @@ build/check/avwis --check cases/startup/inputs
 ```
 
 [输入示例](cases/startup/inputs)将单位立方体划分为 16 × 12 × 8 个单元，x、z 周期。`avwis_mesh` 应报告 4 个 Box 和 1,536 个单元。`avwis` 还应报告 `pressure_cells=1536 faces=1536,1664,1536`。y 方向两端各有独立边界面。两个入口均只执行启动检查，不生成流场文件。
+
+[局部加密示例](cases/mesh_state/inputs)在拉伸、斜切的网格中加密 32 个粗单元。运行 `build/check/avwis --check cases/mesh_state/inputs` 应得到 416 个有效单元、总体积 24 和 `faces=440,472,464`。原版坐标文件、度量和场的约定见[启动检查](DEVELOPMENT.md#启动检查的范围)。
 
 ## 目录导航
 

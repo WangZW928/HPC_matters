@@ -1,0 +1,90 @@
+#pragma once
+
+#include "config/Inputs.H"
+
+#include <AMReX_MultiFab.H>
+#include <AMReX_RealVect.H>
+#include <AMReX_Geometry.H>
+
+namespace avwis {
+
+// All indices are logical. No periodic wrapping of physical coordinates.
+struct MetricView {
+    using V = amrex::RealVect;
+    using I = amrex::IntVect;
+    using Field = amrex::Array4<const double>;
+    amrex::GpuArray<const double*, 3> axis{};
+    double shear = 0.;
+    Field nodes{}, cells{};
+    amrex::GpuArray<Field, 3> areas{};
+
+    AMREX_GPU_HOST_DEVICE static V vector(Field a, I p) noexcept
+    {
+        return {a(p,0), a(p,1), a(p,2)};
+    }
+
+    AMREX_GPU_HOST_DEVICE V node(I p) const noexcept
+    {
+        if (nodes) { return vector(nodes, p); }
+        const double y = axis[1][p[1]];
+        return {axis[0][p[0]] + shear * (y - axis[1][0]), y, axis[2][p[2]]};
+    }
+
+    AMREX_GPU_HOST_DEVICE V center(I p) const noexcept
+    {
+        if (cells) { return vector(cells, p); }
+        return 0.5 * (node(p) + node(p + 1));
+    }
+
+    AMREX_GPU_HOST_DEVICE double width(int d, I p) const noexcept
+    {
+        return axis[d][p[d]+1] - axis[d][p[d]];
+    }
+
+    AMREX_GPU_HOST_DEVICE double volume(I p) const noexcept
+    {
+        if (cells) { return cells(p,3); }
+        return width(0,p) * width(1,p) * width(2,p);
+    }
+
+    AMREX_GPU_HOST_DEVICE V area(int d, I p) const noexcept
+    {
+        if (nodes) { return vector(areas[d], p); }
+        const double a = width((d+1)%3,p) * width((d+2)%3,p);
+        if (d == 0) { return {a, -shear * a, 0.}; }
+        if (d == 1) { return {0., a, 0.}; }
+        return {0., 0., a};
+    }
+
+    AMREX_GPU_HOST_DEVICE V row(int d, I p) const noexcept
+    {
+        return 0.5 * (area(d,p) + area(d,p + I::TheDimensionVector(d)));
+    }
+};
+
+struct MeshQuality {
+    double volume, min_volume, max_closure, max_aspect, max_nonorthogonality;
+};
+
+// Empty for analytic grids. File input is staged once for all levels.
+amrex::Vector<double> read_coordinates(const Inputs& in);
+
+class Metrics {
+public:
+    Metrics(const Inputs& inputs, const amrex::Vector<double>& coordinates, int level, const amrex::BoxArray& boxes,
+            const amrex::DistributionMapping& owners, const amrex::Geometry& geom,
+            const amrex::Box& covered);
+
+    MetricView view(const amrex::MFIter& it) const;
+    const MeshQuality& quality() const { return quality_; }
+
+private:
+    amrex::Gpu::DeviceVector<double> axes_[3];
+    double shear_ = 0.;
+    amrex::MultiFab nodes_, cells_, areas_[3];
+    MeshQuality quality_{};
+    void initialize(const amrex::BoxArray& boxes, const amrex::DistributionMapping& owners,
+                    const amrex::Geometry& geom, const amrex::Box& covered, int level);
+};
+
+} // namespace avwis

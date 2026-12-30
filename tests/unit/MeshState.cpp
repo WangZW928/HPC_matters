@@ -1,0 +1,278 @@
+#include "execution/Launch.H"
+#include "state/FlowState.H"
+
+#include <AMReX_Reduce.H>
+#include <AMReX_iMultiFab.H>
+
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+using I = amrex::IntVect;
+using V = amrex::RealVect;
+using Faces = amrex::GpuArray<amrex::Array4<const double>,3>;
+namespace pd = amrex::ParallelDescriptor;
+
+AMREX_GPU_HOST_DEVICE double error(double value, double expected) noexcept
+{
+    if (!amrex::Math::isfinite(value)) { return 1.e30; }
+    return std::abs(value-expected)/amrex::max(1.,std::abs(expected));
+}
+
+AMREX_GPU_HOST_DEVICE double error(V value, V expected) noexcept
+{
+    double e = 0.;
+    for (int d = 0; d < 3; ++d) { e = amrex::max(e,error(value[d],expected[d])); }
+    return e;
+}
+
+// Independent exact maps for the fixtures, including a bilinear (warped) x-face.
+struct Reference {
+    bool stretched, warped;
+    int scale;
+
+    AMREX_GPU_HOST_DEVICE V point(I p) const noexcept
+    {
+        const double x = double(p[0])/(8*scale);
+        const double y = double(p[1])/(6*scale);
+        const double z = double(p[2])/(4*scale);
+        constexpr double tau = 6.28318530717958647693;
+        const double h = 3.*(stretched ? y+0.35*std::sin(tau*y)/tau : y);
+        const double shift = stretched ? 0.2*h : (warped ? 0.25*y*z : 0.);
+        return {1.+2.*x+shift, -2.+h, 4.+4.*z};
+    }
+
+    AMREX_GPU_HOST_DEVICE double dy(I p) const noexcept
+    {
+        const V high = point(p+I(0,1,0)), low = point(p);
+        return high[1]-low[1];
+    }
+
+    AMREX_GPU_HOST_DEVICE double volume(I p) const noexcept
+    {
+        return 0.25*dy(p)/(scale*scale);
+    }
+
+    AMREX_GPU_HOST_DEVICE V area(I p, int d) const noexcept
+    {
+        const double dx = 0.25/scale, dz = 1./scale;
+        if (d == 1) { return {0.,dx*dz,0.}; }
+        if (d == 2) { return {0.,0.,dx*dy(p)}; }
+        const double a = dy(p)*dz;
+        const double sy = warped ? 0.25*(p[2]+0.5)/(4*scale*3) : (stretched ? 0.2 : 0.);
+        const double sz = warped ? 0.25*(p[1]+0.5)/(6*scale*4) : 0.;
+        return {a,-a*sy,-a*sz};
+    }
+};
+
+AMREX_GPU_HOST_DEVICE double flux(V s) noexcept { return s[0]-2.*s[1]+0.5*s[2]; }
+
+AMREX_GPU_HOST_DEVICE
+double check_children(avwis::MetricView m, Faces q, I p, Reference parent) noexcept
+{
+    double volume = 0.;
+    for (int b = 0; b < 8; ++b) {
+        volume += m.volume(p+I(b&1,(b>>1)&1,(b>>2)&1));
+    }
+    double e = error(volume,parent.volume(p/2));
+    for (int d = 0; d < 3; ++d) {
+        const auto u = I::TheDimensionVector((d+1)%3);
+        const auto v = I::TheDimensionVector((d+2)%3);
+        for (int side = 0; side <= 2; side += 2) {
+            const I face = p+I::TheDimensionVector(d)*side;
+            const V s = parent.area(face/2,d);
+            V area(0.);
+            double flow = 0.;
+            for (int b = 0; b < 4; ++b) {
+                const auto r = face+u*(b&1)+v*(b>>1);
+                area += m.area(d,r);
+                flow += q[d](r);
+            }
+            e = amrex::max(e,error(area,s),error(flow,flux(s)));
+        }
+    }
+    return e;
+}
+
+double check_initial(const avwis::Inputs& in, const avwis::Hierarchy& mesh,
+                     const avwis::FlowState& state)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
+        const auto& f = state.current().level(lev);
+        const auto& velocity = state.velocity(lev);
+        const Reference ref{in.grid_format == "analytic", in.grid_format == "grid" ||
+                            in.grid_format == "binary", 1<<lev};
+        for (amrex::MFIter it(f.pressure); it.isValid(); ++it) {
+            const auto m = mesh.metrics(lev).view(it);
+            const auto pressure = f.pressure.const_array(it);
+            const auto u = velocity.const_array(it);
+            Faces q;
+            for (int d = 0; d < 3; ++d) { q[d] = f.flux[d].const_array(it); }
+            ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+                const I p(i,j,k);
+                double e = error(pressure(p),7.);
+                V center(0.);
+                for (int b = 0; b < 8; ++b) {
+                    const I r = p+I(b&1,(b>>1)&1,(b>>2)&1);
+                    center += ref.point(r)*0.125;
+                    e = amrex::max(e,error(m.node(r),ref.point(r)));
+                }
+                e = amrex::max(e,error(m.center(p),center),error(m.volume(p),ref.volume(p)));
+                e = amrex::max(e,error(V(u(p,0),u(p,1),u(p,2)),V(1.,-2.,0.5)));
+                for (int d = 0; d < 3; ++d) {
+                    for (int side = 0; side < 2; ++side) {
+                        const I r = p+I::TheDimensionVector(d)*side;
+                        const V s = ref.area(r,d);
+                        e = amrex::max(e,error(m.area(d,r),s),error(q[d](r),flux(s)));
+                    }
+                }
+                if (lev && ((i|j|k)&1) == 0) {
+                    e = amrex::max(e,check_children(m,q,p,Reference{ref.stretched,false,1}));
+                }
+                return {e};
+            });
+        }
+    }
+    return amrex::get<0>(data.value(ops));
+}
+
+void require(bool ok)
+{
+    if (!ok) { throw std::invalid_argument("unexpected trial or history state"); }
+}
+
+void change_trial(avwis::FlowState& state, const avwis::Hierarchy& mesh)
+{
+    for (int lev = 0; lev < 2; ++lev) {
+        auto& f = state.trial(lev);
+        for (amrex::MFIter it(f.pressure); it.isValid(); ++it) {
+            const auto a = f.pressure.array(it);
+            amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                a(i,j,k) = lev ? 1.+4.*(j%2) : -3.;
+            });
+        }
+        for (int d = 0; d < 3; ++d) {
+            auto& q = f.flux[d];
+            const auto mask = q.OwnerMask(mesh.Geom(lev).periodicity());
+            for (amrex::MFIter it(q); it.isValid(); ++it) {
+                const auto owner = mask->const_array(it);
+                const auto a = q.array(it);
+                amrex::ParallelFor(it.validbox(),[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
+                    a(i,j,k) = owner(i,j,k) ? double(lev*(d+1)) : -100.;
+                });
+            }
+        }
+    }
+}
+
+double check_restricted(const avwis::Snapshot& snap, const amrex::Box& patch)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    const auto& f = snap.level(0);
+    for (amrex::MFIter it(f.pressure); it.isValid(); ++it) {
+        const auto a = f.pressure.const_array(it);
+        ops.eval(it.fabbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+            if (j < 0 || j >= 6) { return {0.}; } // physical ghosts
+            const I p(i,j,k);
+            const Reference fine{true,false,2};
+            const double low = fine.dy(p*2), high = fine.dy(p*2+I(0,1,0));
+            const double expected = patch.contains(p) ? 1.+4.*high/(low+high) : -3.;
+            return {error(a(p),expected)};
+        });
+    }
+    for (int d = 0; d < 3; ++d) {
+        const auto faces = amrex::surroundingNodes(patch,d);
+        for (amrex::MFIter it(f.flux[d]); it.isValid(); ++it) {
+            const auto a = f.flux[d].const_array(it);
+            ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+                return {error(a(i,j,k),faces.contains(I(i,j,k)) ? 4.*(d+1) : 0.)};
+            });
+        }
+    }
+    // Check every copy on level 1, even those not used for coarse restriction.
+    for (int d = 0; d < 3; ++d) {
+        const auto& q = snap.level(1).flux[d];
+        for (amrex::MFIter it(q); it.isValid(); ++it) {
+            const auto a = q.const_array(it);
+            ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
+                return {error(a(i,j,k),double(d+1))};
+            });
+        }
+    }
+    return amrex::get<0>(data.value(ops));
+}
+
+double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis::FlowState& state)
+{
+    require(!state.previous());
+    bool caught = false;
+    try { state.begin_trial(pd::MyProc() ? 0.5 : (pd::NProcs()==1 ? 0. : 0.25),0.); }
+    catch (const std::invalid_argument&) { caught = true; }
+    require(caught);
+
+    state.begin_trial(0.25,0.125);
+    change_trial(state,mesh);
+    require(!state.finish_trial(pd::MyProc()!=0));
+    require(!state.previous() && state.current().clock().step == 0);
+    double e = check_initial(in,mesh,state);
+
+    state.begin_trial(0.25,0.125);
+    change_trial(state,mesh);
+    require(state.finish_trial(true));
+    require(state.previous() && state.previous()->clock().time == 0.);
+    e = std::max(e,check_restricted(state.current(),mesh.covered()));
+    state.velocity(0);
+
+    state.begin_trial(0.5,0.5);
+    // Exactly one rank poisons a valid cell, including in the one-box layout.
+    if (pd::MyProc() == mesh.DistributionMap(0)[0]) {
+        state.trial(0).pressure.setVal(std::numeric_limits<double>::quiet_NaN(),0,1,0);
+    }
+    require(!state.finish_trial(true));
+    require(state.previous()->clock().step == 0 && state.current().clock().pressure_time == 0.125);
+
+    state.begin_trial(0.5,0.5);
+    for (int lev = 0; lev < 2; ++lev) {
+        for (auto& q : state.trial(lev).flux) { q.setVal(0.,0,1,0); }
+    }
+    require(state.finish_trial(true));
+    const auto now = state.current().clock();
+    require(now.step==2 && now.time==0.75 && now.dt==0.5 && now.pressure_time==0.5);
+    require(state.previous()->clock().time == 0.25);
+    e = std::max(e,check_restricted(*state.previous(),mesh.covered()));
+    for (int lev = 0; lev < 2; ++lev) {
+        const auto& u = state.velocity(lev);
+        require(u.is_finite());
+        for (int d = 0; d < 3; ++d) { e = std::max(e,u.norm0(d)); }
+    }
+    state.begin_trial(0.25,0.875);
+    require(state.finish_trial(true) && state.previous()->clock().step==2);
+    require(state.current().clock().time==1.);
+    return e;
+}
+
+void check(const avwis::Inputs& in, std::ostream& out)
+{
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh,in.velocity,in.pressure);
+    double e = check_initial(in,mesh,state);
+    const bool trials = in.refined() && in.grid_format=="analytic";
+    if (trials) { e = std::max(e,check_trials(in,mesh,state)); }
+    pd::ReduceRealMax(e);
+    out << std::setprecision(17) << " field_error=" << e << " trials=" << trials;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    return avwis::launch(argc,argv,"test_mesh_state",check);
+}

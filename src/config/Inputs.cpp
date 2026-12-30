@@ -3,50 +3,52 @@
 #include <AMReX_ParmParse.H>
 
 #include <charconv>
+#include <cmath>
 #include <stdexcept>
-#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace avwis {
 namespace {
 
-template <std::size_t N>
-std::array<int, N> integers(const amrex::ParmParse& pp, const char* key)
+template <typename T, std::size_t N>
+void read(const amrex::ParmParse& pp, const char* key, std::array<T, N>& values, bool required = false)
 {
+    if (!required && !pp.contains(key)) { return; }
     std::vector<std::string> words;
     if (!pp.queryarr(key, words) || words.size() != N) {
         throw std::invalid_argument(std::string("avwis.") + key + " requires "
-                                    + std::to_string(N) + " integer(s)");
+                                    + std::to_string(N) + " value(s)");
     }
-    std::array<int, N> values{};
     for (std::size_t d = 0; d < N; ++d) {
         const auto& word = words[d];
-        const char* end = word.data() + word.size();
-        auto result = std::from_chars(word.data(), end, values[d]);
-        if (result.ec != std::errc{} || result.ptr != end) {
-            throw std::invalid_argument(std::string("invalid integer for avwis.") + key);
+        if constexpr (std::is_same_v<T, std::string>) {
+            values[d] = word;
+        } else {
+            const auto end = word.data() + word.size();
+            const auto result = std::from_chars(word.data(), end, values[d]);
+            if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(values[d])) {
+                throw std::invalid_argument(std::string("invalid number for avwis.") + key);
+            }
         }
     }
-    return values;
 }
 
-} // namespace
-
-Inputs read_inputs()
+template <typename T>
+void scalar(const amrex::ParmParse& pp, const char* key, T& value, bool required = false)
 {
-    const amrex::ParmParse pp("avwis");
-    Inputs in{integers<3>(pp, "n_cell"), integers<3>(pp, "periodic"),
-              integers<1>(pp, "max_grid_size")[0]};
-    const auto unused = amrex::ParmParse::getUnusedInputs();
-    if (!unused.empty()) {
-        throw std::invalid_argument("unknown input: " + unused.front());
-    }
+    std::array<T, 1> a{value};
+    read(pp, key, a, required);
+    value = a[0];
+}
 
-    // Bound the allocation made by --check, before constructing AMReX metadata.
+void validate(const Inputs& in, bool refine)
+{
     const int side = in.max_grid_size;
     if (side < 2 || side % 2 != 0) {
         throw std::invalid_argument("avwis.max_grid_size must be even and at least 2");
     }
+    // Divide remaining budgets before multiplying counts. Fine boxes align with coarse cells.
     int cells_left = 1 << 24;
     int boxes_left = 1 << 16;
     for (int d = 0; d < 3; ++d) {
@@ -63,7 +65,64 @@ Inputs read_inputs()
         if (in.periodic[d] != 0 && in.periodic[d] != 1) {
             throw std::invalid_argument("avwis.periodic entries must be 0 or 1");
         }
+        if (!(in.length[d] > 0.) || std::abs(in.stretch[d]) >= 1.) {
+            throw std::invalid_argument("avwis.length must be positive and abs(avwis.stretch) < 1");
+        }
+        if (refine && (in.refine_lo[d] < 1 || in.refine_hi[d] >= n ||
+                       in.refine_lo[d] >= in.refine_hi[d])) {
+            throw std::invalid_argument("avwis.refine_lo/hi must enclose a nonempty interior patch");
+        }
     }
+    if (refine) {
+        long long cells = 8, boxes = 1;
+        for (int d = 0; d < 3; ++d) {
+            int width = in.refine_hi[d] - in.refine_lo[d];
+            cells *= width;
+            boxes *= 1 + (width - 1) / (side / 2);
+        }
+        if (cells > (1 << 24) || boxes > (1 << 16)) {
+            throw std::invalid_argument("avwis.refine_hi exceeds the level budget");
+        }
+    }
+}
+
+} // namespace
+
+Inputs read_inputs()
+{
+    const amrex::ParmParse pp("avwis");
+    Inputs in;
+    read(pp, "n_cell", in.cells, true);
+    read(pp, "periodic", in.periodic, true);
+    scalar(pp, "max_grid_size", in.max_grid_size, true);
+    read(pp, "velocity", in.velocity);
+    scalar(pp, "pressure", in.pressure);
+    const bool refine = pp.contains("refine_lo") || pp.contains("refine_hi");
+    if (refine) {
+        read(pp, "refine_lo", in.refine_lo, true);
+        read(pp, "refine_hi", in.refine_hi, true);
+    }
+    scalar(pp, "grid_format", in.grid_format);
+    if (in.grid_format == "analytic") {
+        read(pp, "origin", in.origin);
+        read(pp, "length", in.length);
+        read(pp, "stretch", in.stretch);
+        scalar(pp, "shear", in.shear);
+    } else if (in.grid_format == "xyz" || in.grid_format == "grid" || in.grid_format == "binary") {
+        scalar(pp, "grid_file", in.grid_file, true);
+        scalar(pp, "reference_length", in.reference_length);
+        if (in.reference_length <= 0.) {
+            throw std::invalid_argument("avwis.reference_length must be positive");
+        }
+        if (refine && in.grid_format != "xyz") {
+            throw std::invalid_argument("avwis.refine_lo/hi requires analytic or xyz coordinates");
+        }
+    } else {
+        throw std::invalid_argument("unknown avwis.grid_format");
+    }
+    const auto unused = amrex::ParmParse::getUnusedInputs();
+    if (!unused.empty()) { throw std::invalid_argument("unknown input: " + unused.front()); }
+    validate(in, refine);
     return in;
 }
 

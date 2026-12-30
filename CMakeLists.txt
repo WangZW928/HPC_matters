@@ -22,6 +22,8 @@ add_library(avwis_core STATIC
     src/config/Inputs.cpp
     src/execution/Launch.cpp
     src/mesh/Hierarchy.cpp
+    src/mesh/Coordinates.cpp
+    src/mesh/Metrics.cpp
     src/state/FlowState.cpp
     src/simulation/Check.cpp)
 target_include_directories(avwis_core PUBLIC src)
@@ -43,8 +45,19 @@ foreach(app IN ITEMS avwis avwis_mesh)
 endforeach()
 install(FILES cases/startup/inputs DESTINATION share/avwis/cases/startup)
 
+install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
+
 if(BUILD_TESTING)
+    add_executable(test_mesh_state tests/unit/MeshState.cpp)
+    target_link_libraries(test_mesh_state PRIVATE avwis_core)
+    if(AMReX_CUDA)
+        setup_target_for_cuda_compilation(test_mesh_state)
+    endif()
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    set(mesh_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_mesh_state.py"
+        $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> $<TARGET_FILE:test_mesh_state>
+        "${CMAKE_CURRENT_SOURCE_DIR}/cases/mesh_state/inputs" ${backend})
+    add_test(NAME mesh_state COMMAND ${mesh_command} 1)
     set(check_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_startup.py"
         $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh>
         "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs" ${backend})
@@ -53,11 +66,13 @@ if(BUILD_TESTING)
         $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs")
     add_test(NAME startup_cli COMMAND ${launch_command})
     if(AMReX_MPI AND NOT AMReX_CUDA)
+        add_test(NAME mesh_state_mpi COMMAND ${mesh_command} 2
+            "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
         add_test(NAME startup_mpi COMMAND ${check_command} 2
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
         add_test(NAME startup_mismatch COMMAND ${launch_command}
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1 ${MPIEXEC_PREFLAGS})
-        set_tests_properties(startup_mpi startup_mismatch PROPERTIES PROCESSORS 2)
+        set_tests_properties(startup_mpi startup_mismatch mesh_state_mpi PROPERTIES PROCESSORS 2)
         set_tests_properties(startup_mismatch PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
