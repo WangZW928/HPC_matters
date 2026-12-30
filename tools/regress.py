@@ -22,10 +22,10 @@ def results(xml, backend):
         gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
-    required = {"startup_cli", *gate.LIVE}
+    required = {"startup_cli", "channel", *gate.LIVE}
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
-        required.add("startup_mismatch")
+        required.update(("startup_mismatch", "channel_mpi", "boundary_four"))
     gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
     runs = {}
     for suite in gate.LIVE:
@@ -34,8 +34,10 @@ def results(xml, backend):
         lines = [s[len(prefix):] for s in cases[case].splitlines() if s.startswith(prefix)]
         gate.require(len(lines) == 1, f"{case}: require exactly one measurement")
         data = json.loads(lines[0], object_pairs_hook=gate.unique_keys)
+        _, checks = gate.contract(ROOT, suite)
         gate.require(isinstance(data, dict) and data and
-                     all(k.startswith(backend+"_") and gate.number(v) and v >= 0
+                     all(k.startswith(backend+"_") and gate.number(v)
+                         and (v >= 0 or checks.get(k, {}).get("signed"))
                          for k, v in data.items()), f"{case}: wrong backend or invalid result")
         runs[suite] = data
     return runs

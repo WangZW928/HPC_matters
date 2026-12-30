@@ -1,6 +1,6 @@
 stage = "candidate"
 question = "改变网格映射、分盒和进程数时，体积与面积守恒、物理速度重构和试算回退能否同时成立？"
-scope = "三维 FP64，单块静止网格。参数生成、原版轴坐标和单块节点文件。规则轴网格可选一个内部 2 倍静态加密区。速度和压力给定常量，主状态为面体积流率和中心压力。"
+scope = "三维 FP64，单块静止网格。参数生成、原版轴坐标和单块节点文件。规则轴网格可选一个 2 倍静态加密区。速度和压力给定常量，主状态为面体积流率和中心压力。"
 baseline = "参考 main 的 AVWiSMetricData.cpp、AVWiSLegacyGrid.cpp 和原版 CurvGrid.C、UData.C。分别复算解析节点、原版文件、粗细层传递、试算历史与坏输入。以离散面三角剖分、轴间距乘积、常场解析通量及已知时间序列为准。"
 reuse = "沿用两个入口、AmrCore、分布式 MultiFab 和启动错误处理。共享几何，扩充原先只分配主场的 FlowState。"
 non_goals = "不提供实际时间积分、压力投影、物理边界外推、动态加密、多块连接或 HDF5 续算。不把启动样本的误差外推到湍流或大规模计算。"
@@ -10,30 +10,9 @@ stop_if = "发现周期错接、翻转、面方向错误、重复计数、接受
 review_at = "接入首批动量或投影算子前，按模板重新核对邻域宽度、层间传递、物理边界与压力时刻。"
 decision = "五组行为分别核对，串行和 MPI 的当前结果由完整回归给出。限于静态层次，尚未验证边界模板、物理推进、续算或性能。"
 inputs = [
-    "CMakeLists.txt",
-    "applications/avwis/main.cpp",
+    "@core",
     "applications/avwis_mesh/main.cpp",
     "cases/mesh_state/inputs",
-    "src/conditions/Boundary.H",
-    "src/conditions/Boundary.cpp",
-    "src/numerics/operators/Halo.H",
-    "src/numerics/operators/Physical.cpp",
-    "src/numerics/operators/Prolong.cpp",
-    "src/config/Inputs.H",
-    "src/config/Inputs.cpp",
-    "src/execution/Collective.H",
-    "src/execution/Launch.H",
-    "src/execution/Launch.cpp",
-    "src/mesh/Coordinates.cpp",
-    "src/mesh/Hierarchy.H",
-    "src/mesh/Hierarchy.cpp",
-    "src/mesh/Metrics.H",
-    "src/mesh/Metrics.cpp",
-    "src/simulation/Check.H",
-    "src/simulation/Check.cpp",
-    "src/state/FlowState.H",
-    "src/state/FlowState.cpp",
-    "tests/integration/process_check.py",
     "tests/integration/check_mesh_state.py",
     "tests/unit/MeshState.cpp",
 ]

@@ -183,7 +183,7 @@ void require(bool ok)
 void change_trial(avwis::FlowState& state, const avwis::Hierarchy& mesh)
 {
     for (int lev = 0; lev < 2; ++lev) {
-        auto& f = state.trial(lev);
+        auto& f = state.edit_trial(lev);
         for (amrex::MFIter it(f.pressure); it.isValid(); ++it) {
             const auto a = f.pressure.array(it);
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
@@ -283,9 +283,10 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
     state.velocity(0);
 
     state.begin_trial(0.5, 0.5);
+    require(state.refresh_trial());
     // Exactly one rank poisons a valid cell, including in the one-box layout.
     if (pd::MyProc() == mesh.DistributionMap(0)[0]) {
-        state.trial(0).pressure.setVal(std::numeric_limits<double>::quiet_NaN(), 0, 1, 0);
+        state.edit_trial(0).pressure.setVal(std::numeric_limits<double>::quiet_NaN(), 0, 1, 0);
     }
     require(!state.finish_trial(true));
     require(state.previous() && state.previous()->clock().step == 0
@@ -296,7 +297,7 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
 
     state.begin_trial(0.5, 0.5);
     for (int lev = 0; lev < 2; ++lev) {
-        for (auto& q : state.trial(lev).flux) {
+        for (auto& q : state.edit_trial(lev).flux) {
             q.setVal(0.0, 0, 1, 0);
         }
     }

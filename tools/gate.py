@@ -87,6 +87,15 @@ def contract(root, name, tree=None):
     files = plan["inputs"]
     require(isinstance(files, list) and all(isinstance(p, str) for p in files)
             and len(files) == len(set(files)), "inputs must be a list of distinct paths")
+    if "@core" in files:
+        manifest = "plans/inputs/core.toml"
+        shared = toml(root / manifest, tree)
+        fields(shared, (), ("inputs",))
+        common = shared["inputs"]
+        require(isinstance(common, list) and common and all(isinstance(p, str) for p in common),
+                "invalid shared inputs")
+        files = plan["inputs"] = [manifest, *common, *(p for p in files if p != "@core")]
+        require(len(files) == len(set(files)), "duplicate shared input")
     if plan["stage"] != "retired":
         for filename in files:
             if tree:
@@ -115,7 +124,10 @@ def contract(root, name, tree=None):
     require(isinstance(oracle["checks"], list) and oracle["checks"], "empty oracle")
     checks = {}
     for check in oracle["checks"]:
-        fields(check, ("name", "gate", "reference", "unit", "op"), ("limit",))
+        if "signed" in check:
+            require(check["signed"] is True, "signed must be true when specified")
+        extra = ("limit", "signed") if "signed" in check else ("limit",)
+        fields(check, ("name", "gate", "reference", "unit", "op"), extra)
         key = check["name"]
         require(ID.fullmatch(key), f"invalid or duplicate check: {key}")
         require(check["gate"] in groups(plan) and check["op"] in OPS and number(check["limit"]),
@@ -204,6 +216,8 @@ def evaluate(root, name, runs=None, tree=None):
         values = record["values"]
         require(isinstance(values, dict) and values.keys() <= checks.keys(), "unexpected metrics")
         require(all(map(number, values.values())), "expected finite numeric measurements")
+    require(all(v >= 0 or checks[k].get("signed") for k, v in values.items()),
+            "negative measurement without signed declaration")
     if name == "projection" and stage in ("candidate", "supported"):
         check_iteration_growth(checks, values)
     states, detail = {}, []

@@ -66,6 +66,16 @@ avwis.bc.xhi.pressure=2
     grid.write_text("1 9 7 5\n"+" ".join(str(v) for col in zip(*nodes) for v in col))
     mapped = tmp/"mapped"
     mapped.write_text(config+f"avwis.grid_format=grid\navwis.grid_file={grid}\n")
+    # The lower wall and its first interior face have different physical areas.
+    wedge = tmp/"wedge"
+    nodes = [((1.+.1*j)*i+.5*j, float(j), float(k))
+             for k in range(5) for j in range(7) for i in range(9)]
+    wedge.write_text("1 9 7 5\n"+" ".join(str(v) for col in zip(*nodes) for v in col))
+    corner = run(probe, mapped, f"avwis.grid_file={wedge}", "avwis.periodic=0 0 1",
+                 "avwis.bc.ylo=wall")
+    if int(corner["exterior"]) < 4:
+        raise ValueError("missing slip-wall intersection")
+    measure("flux", corner["flux"])
     reverse = tmp/"reverse"
     reverse.write_text("""avwis.n_cell=8 6 4
 avwis.max_grid_size=4

@@ -60,7 +60,7 @@ void seed(const avwis::Hierarchy& mesh, avwis::FlowState& state)
 {
     state.begin_trial(0.5, 0.25);
     for (int lev = 0; lev <= 1; ++lev) {
-        auto& fields = state.trial(lev);
+        auto& fields = state.edit_trial(lev);
         auto& pressure = fields.pressure;
         pressure.setBndry(std::numeric_limits<double>::quiet_NaN());
         for (amrex::MFIter it(pressure); it.isValid(); ++it) {
@@ -81,7 +81,9 @@ void seed(const avwis::Hierarchy& mesh, avwis::FlowState& state)
                                                                        int k) noexcept {
                     const IntVect p(i, j, k);
                     const auto x = m.node(p);
-                    double u = d == 0 ? 0.25 + 0.5 * x[0] : (d == 1 ? 0.5 + 0.125 * x[1] : 0.75);
+                    const auto center = d == 2 ? m.center(IntVect(i, j, 0)) : amrex::RealVect(0.0);
+                    double u = d == 0 ? 0.25 + 0.5 * x[0]
+                                      : (d == 1 ? 0.5 + 0.125 * x[1] : 0.75 + center[1]);
                     // Four different outlet donors, one in backflow.
                     if (!lev && !d && i == 7) {
                         u = k ? 0.25 * k : -1.0;
@@ -129,7 +131,9 @@ double ux(int i, int k, int r)
     // At the fine patch high edge the first exterior x-face lies halfway
     // between coarse faces 6 and 7. The latter has the nonuniform donor.
     if (r == 2 && i == 13) {
-        return 0.5 * (1.0 + ux(7, k / 2, 1));
+        const int c = k / 2, a = (c + 3) % 4, b = (c + 1) % 4;
+        const double slope = (ux(7, b, 1) - ux(7, a, 1)) / 2.0;
+        return 0.5 * (1.0 + ux(7, c, 1) + (k % 2 ? 0.25 : -0.25) * slope);
     }
     return 0.25 + 0.125 * i / r;
 }
@@ -165,7 +169,7 @@ void channel_cells(const avwis::FlowState& state, int lev, Errors& errors)
         const auto i = std::clamp(p[0], 0, 8 * r - 1), j = std::clamp(p[1], 0, 6 * r - 1);
         const int k = (p[2] + 4 * r) % (4 * r);
         double x = 0.5 * (ux(i, k, r) + ux(i + 1, k, r)), v = 0.5 * (uy(j, r) + uy(j + 1, r)),
-               z = 0.75;
+               z = 0.75 + 0.5 * (y(j, r) + y(j + 1, r));
         if (p[0] < 0) {
             x = 2.0 - x;
             v = -v;
@@ -175,7 +179,7 @@ void channel_cells(const avwis::FlowState& state, int lev, Errors& errors)
             v = -v;
         }
         if (p[1] >= 6 * r) {
-            x = 1.0 - x;
+            x = p[0] < 0 ? 2.0 - x : 1.0 - x;
             v = -v;
             z = -z;
         }
@@ -203,7 +207,7 @@ void channel_faces(const avwis::FlowState& state, int lev, Errors& errors)
                     v = 2.0 * v - ux(7, k, r);
                 }
                 if (p[1] >= 6 * r) {
-                    v = 1.0 - v;
+                    v = p[0] < 0 ? ux(1, k, r) : (p[0] > 8 * r ? ux(7, k, r) : 1.0 - v);
                 }
                 v *= (y(j + 1, r) - y(j, r)) / r;
             } else if (d == 1) {
@@ -219,7 +223,7 @@ void channel_faces(const avwis::FlowState& state, int lev, Errors& errors)
                 }
                 v *= 0.25 / (r * r);
             } else {
-                v = 0.75 * 0.25 * (y(j + 1, r) - y(j, r)) / r;
+                v = (0.75 + 0.5 * (y(j, r) + y(j + 1, r))) * 0.25 * (y(j + 1, r) - y(j, r)) / r;
                 if (p[0] < 0) {
                     v = -v;
                 }
@@ -278,7 +282,14 @@ void skew(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Errors& errors)
             const double slopes[]{0.5, 0.0, 0.5, 1.0, 1.0, 0.0};
             const double s = in.grid_format == "grid" ? slopes[(p[1] + 6) % 6] : 0.5;
             const double x = 0.5 * (1.0 - s) * (p[0] < 0 ? -1.0 : (p[0] == 0 ? 0.0 : 1.0));
-            Errors::compare(errors.flux, data(p), d == 0 ? x : (d == 1 ? 0.25 : 0.0625));
+            const auto reflected_y = [&](int j) {
+                const double slope = in.grid_format == "grid" ? slopes[(j + 6) % 6] : 0.5;
+                return 1.0 + slope * (1.0 - slope) / (1.0 + slope * slope);
+            };
+            const double y_velocity =
+                p[0] < 0 ? 0.5 * (reflected_y(p[1] - 1) + reflected_y(p[1])) : 1.0;
+            Errors::compare(
+                errors.flux, data(p), d == 0 ? x : (d == 1 ? 0.25 * y_velocity : 0.0625));
         });
     }
 }
@@ -286,6 +297,121 @@ void skew(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Errors& errors)
 avwis::BoundaryValue moving_wall(int, const avwis::BoundarySide&, double t, double) noexcept
 {
     return {{0.0, t >= 1.0 ? 1.0e308 : t, 0.0}, 0.0};
+}
+
+void clipped_outlet(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Errors& errors)
+{
+    auto config = in;
+    config.boundary[0].value.velocity[0] = 0.1;
+    avwis::FlowState state(mesh, config);
+    seed(mesh, state);
+    const auto budget = state.current().budget();
+    Errors::compare(errors.balance, budget.inflow, 1.2);
+    Errors::compare(errors.balance, budget.outflow, 1.2);
+    // Extrapolated velocities [0,.25,.5,.75]. Only the last two
+    // remain active. Their mean over the entire outlet must be .1.
+    Errors::compare(errors.balance, budget.correction, -0.425);
+    inspect(state.current().level(0).flux[0], [&](IntVect p, auto data) {
+        if (p[0] != 8 || p[1] < 0 || p[1] >= 6)
+            return;
+        const double speed = std::max(0.0, 0.25 * ((p[2] + 4) % 4) - 0.425);
+        Errors::compare(errors.balance, data(p), speed * (y(p[1] + 1, 1) - y(p[1], 1)));
+        require(data(p) >= 0.0);
+    });
+}
+
+void wall_band(avwis::Inputs in, Errors& errors, double length, double speed)
+{
+    for (auto& v : in.length)
+        v *= length;
+    in.periodic = {1, 0, 1};
+    in.refine_lo = {0, 0, 0};
+    in.refine_hi = {8, 3, 4};
+    in.boundary = {};
+    in.boundary[2].kind = in.boundary[3].kind = avwis::BoundaryKind::wall;
+    in.velocity = {};
+    in.pressure = std::numeric_limits<double>::denorm_min();
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh, in);
+    state.begin_trial(0.1, 0.05);
+    for (int level = 0; level < 2; ++level) {
+        auto& flux = state.edit_trial(level).flux[0];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            auto q = flux.array(it);
+            const auto m = mesh.metrics(level).view(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect face(i, j, k);
+                const auto area = m.area(0, face);
+                q(face) = area[0] * speed * (0.5 * (m.axis[1][j] + m.axis[1][j + 1]) / length);
+            });
+        }
+    }
+    require(state.finish_trial(true));
+    for (int lev = 0; lev < 2; ++lev) {
+        inspect(state.current().level(lev).pressure, [&](IntVect p, auto data) {
+            require(data(p) == in.pressure);
+        });
+    }
+    inspect(state.velocity(1), [&](IntVect p, auto data) {
+        const int j = p[1];
+        const double center = j < 0 ? -0.5 * y(1, 2) : 0.5 * (y(j, 2) + y(j + 1, 2));
+        Errors::compare(errors.velocity, data(p, 0) / speed, center);
+        Errors::compare(errors.velocity, data(p, 1), 0.0);
+        Errors::compare(errors.velocity, data(p, 2), 0.0);
+    });
+    inspect(state.current().level(1).flux[0], [&](IntVect p, auto data) {
+        const int j = p[1];
+        const double a = j < 0 ? -y(1, 2) : y(j, 2), b = y(j + 1, 2);
+        Errors::compare(errors.flux, data(p) / (length * length * speed), 0.25 * (b * b - a * a));
+    });
+}
+
+void wall_flux(const avwis::FlowState& wall, Errors& errors)
+{
+    inspect(wall.current().level(0).flux[1], [&](IntVect p, auto data) {
+        if (p[0] == -1 && p[1] == 0) {
+            ++errors.exterior;
+            Errors::compare(errors.flux, data(p), 0.0);
+            Errors::compare(errors.flux, data(p - IntVect(0, 1, 0)), -data(p + IntVect(0, 1, 0)));
+        }
+    });
+}
+
+void corners(avwis::Inputs in, Errors& errors)
+{
+    in.refine_lo = {};
+    in.refine_hi = {};
+    in.boundary = {};
+    in.boundary[0] = {avwis::BoundaryKind::pressure, {{}, 2.0}};
+    in.boundary[2] = {avwis::BoundaryKind::pressure, {{}, 5.0}};
+    in.shear = 0.5;
+    in.velocity = {1, 1, 0};
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState pressure(mesh, in);
+    inspect(pressure.current().level(0).pressure, [&](IntVect p, auto data) {
+        if (p[0] == -1 && p[1] == -1)
+            Errors::compare(errors.pressure, data(p), 7.0);
+    });
+    in.boundary[0].kind = avwis::BoundaryKind::slip;
+    in.boundary[2].kind = avwis::BoundaryKind::wall;
+    avwis::FlowState wall(mesh, in);
+    inspect(wall.velocity(0), [&](IntVect p, auto data) {
+        if (p[0] == -1 && p[1] == -1) {
+            Errors::compare(errors.velocity, data(p, 0), -0.1);
+            Errors::compare(errors.velocity, data(p, 1), -0.7);
+        }
+    });
+    wall_flux(wall, errors);
+    in.boundary[2].kind = avwis::BoundaryKind::slip;
+    avwis::FlowState slip(mesh, in);
+    // At the low-low corner u=(.5,.5,0). The two Householder products
+    // average to (2*(nx.ny)^2-1) times the in-plane identity.
+    inspect(slip.velocity(0), [&](IntVect p, auto data) {
+        if (p[0] == -1 && p[1] == -1) {
+            Errors::compare(errors.velocity, data(p, 0), -0.3);
+            Errors::compare(errors.velocity, data(p, 1), -0.3);
+        }
+    });
 }
 
 void check(const avwis::Inputs& in, std::ostream& out)
@@ -296,6 +422,10 @@ void check(const avwis::Inputs& in, std::ostream& out)
         avwis::FlowState state(mesh, in, profile);
         Errors::compare(errors.balance, state.current().budget().inflow, 6.0);
         seed(mesh, state);
+        clipped_outlet(in, mesh, errors);
+        wall_band(in, errors, 1.0, 1.0);
+        wall_band(in, errors, 1.e100, 1.e20);
+        corners(in, errors);
         for (int lev = 0; lev < 2; ++lev) {
             channel_cells(state, lev, errors);
             channel_faces(state, lev, errors);
@@ -304,6 +434,9 @@ void check(const avwis::Inputs& in, std::ostream& out)
         Errors::compare(errors.balance, b.correction, 0.625);
         Errors::compare(errors.balance, b.inflow, 12.0);
         Errors::compare(errors.balance, b.outflow, 12.0);
+    } else if (in.grid_format == "grid" && in.boundary[2].kind == avwis::BoundaryKind::wall) {
+        avwis::FlowState state(mesh, in);
+        wall_flux(state, errors);
     } else if (in.boundary[0].kind == avwis::BoundaryKind::wall) {
         avwis::FlowState state(mesh, in, moving_wall);
         state.begin_trial(0.5, 0.25);

@@ -17,6 +17,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check C++ formatting
+        run: |
+          python3 -m venv build/format
+          build/format/bin/pip install clang-format==23.1.1
+          git ls-files -z -- '*.cpp' '*.H' '*.h' '*.hpp' '*.cu' '*.cuh' |
+            xargs -0 build/format/bin/clang-format --style=file --dry-run --Werror
       - name: Test admission and measurement checks
         run: python3 -m unittest discover -s tests -v
       - name: Check registered inputs and review boundaries
@@ -61,18 +67,23 @@ jobs:
       - name: Build the two CPU dependencies
         if: steps.amrex.outputs.cache-hit != 'true'
         run: bash tools/build_amrex.sh build/amrex-src
-      - name: Build and verify serial and two-rank runs
+      - name: Build and verify serial and MPI runs
         run: python3 tools/regress.py --serial build/prefix/serial --mpi build/prefix/mpi
       - name: Check host memory and undefined behavior
         env:
           UBSAN_OPTIONS: halt_on_error=1
         run: |
-          cmake -S . -B build/sanitize -DCMAKE_PREFIX_PATH="$PWD/build/prefix/serial" \
-            -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_EXTENSIONS=OFF \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
-            -DCMAKE_EXE_LINKER_FLAGS=-no-pie
-          cmake --build build/sanitize -j 4
-          ctest --test-dir build/sanitize --no-tests=error --output-on-failure --output-junit results.xml
+          for backend in serial mpi; do
+            dir=build/sanitize/$backend
+            cmake -S . -B "$dir" -DCMAKE_PREFIX_PATH="$PWD/build/prefix/$backend" \
+              -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_EXTENSIONS=OFF \
+              -DCMAKE_CXX_FLAGS="-DAMREX_USE_ASSERTION -DAMREX_BOUND_CHECK -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
+              -DCMAKE_EXE_LINKER_FLAGS=-no-pie
+            cmake --build "$dir" -j 4
+            # Open MPI keeps global allocations until process exit.
+            if [ "$backend" = mpi ]; then export ASAN_OPTIONS=detect_leaks=0; fi
+            ctest --test-dir "$dir" -j 4 --no-tests=error --output-on-failure --output-junit results.xml
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -81,4 +92,4 @@ jobs:
             build/regression/*/regression.log
             build/regression/*/results.xml
             build/regression/measurements.json
-            build/sanitize/results.xml
+            build/sanitize/*/results.xml

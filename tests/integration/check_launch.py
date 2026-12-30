@@ -15,11 +15,20 @@ def rejected(command, message):
 
 flow, mesh, inputs, *launcher = sys.argv[1:]
 if not launcher:
+    boundary = str(Path(inputs).parents[1]/"boundary"/"inputs")
     for app in (flow, mesh):
-        result = run_checked([app, "--check", inputs, "amr.max_level=0", "mlmg.verbose=0",
-                                 "tiny_profiler.verbose=0", "fab.verbose=0"], timeout=30)
-        if result.returncode != 0 or result.stdout.count("AVWiS check ") != 1:
-            raise RuntimeError(result.stdout)
+        for option in ("avwis.pressure=+1.0", "avwis.length=1e80 1e80 1e80",
+                       "avwis.length=1e-85 1e-85 1e-85"):
+            result = run_checked([app, "--check", inputs, "amrex.verbose=0", option], timeout=30)
+            if result.returncode != 0 or result.stdout.count("AVWiS check ") != 1:
+                raise RuntimeError(result.stdout)
+        for option in ("amr.max_level=2", "amr.max_grid_size=4", "amr.totally_fake_typo=999",
+                       "geometry.typo=0", "mlmg.verbose=0", "particles.typo=0", "eb2.typo=0",
+                       "sensei.typo=0", "fab.not_used=1"):
+            rejected([app, "--check", inputs, option], "unknown input")
+        rejected([app, "--check", inputs, "avwis.pressure=+-1"], "invalid number")
+        rejected([app, "--check", boundary, "avwis.periodic=2 0 1"], "periodic entries")
+        rejected([app, "--check", boundary, "avwis.bc.yhi.velocity=0 1 0"], "tangential")
         rejected([app, "--check", inputs, "avwsi.max_grid_size=4"], "unknown input: avwsi.max_grid_size")
         rejected([app, "--check", inputs, "n_cell=1.5"], "unknown input: n_cell")
         rejected([app, "--check", inputs, "avwis.typo=1"], "unknown input: avwis.typo")
@@ -28,6 +37,17 @@ if not launcher:
         rejected([app, "--check", inputs, "avwis.max_grid_size=8 #comment", "avwis.steps=1"],
                  "expected key=value")
         rejected([app, "--check", inputs + ".missing"], "cannot read")
+    rejected([flow, "--check", boundary, "avwis.bc.xlo.velocity=-1 0 0",
+              "avwis.velocity=1e13 0 0"], "negative balance target")
+    for length, pressure in (("1e80", "1e80"), ("1e-85", "1e-70"), ("1", "4.9406564584124654e-324")):
+        result = run_checked([flow, "--check", boundary, f"avwis.pressure={pressure}",
+                              "avwis.length="+" ".join([length]*3)], timeout=30)
+        lines = [s for s in result.stdout.splitlines() if s.startswith("AVWiS check ")]
+        if result.returncode or len(lines) != 1:
+            raise RuntimeError(result.stdout)
+        report = dict(item.split("=", 1) for item in lines[0].split()[2:])
+        if not 0 <= float(report["max_pressure_error"]) <= 5.e-12*min(1.,float(pressure)):
+            raise ValueError(report)
 else:
     # The colon syntax below is for Open MPI / Hydra multi-program launches.
     probe = Path(flow).with_name("test_mesh_state" + Path(flow).suffix)

@@ -62,6 +62,33 @@ class AdmissionTests(unittest.TestCase):
     def save(self):
         self.record.write_text(json.dumps(self.data))
 
+    def test_archived_signed_measurement(self):
+        self.setup_measurements()
+        self.data["values"]["verification"] = -1
+        self.save()
+        self.assertFalse(self.check())
+        self.oracle.write_text(self.oracle.read_text().replace(
+            'name = "verification"', 'name = "verification"\nsigned = true'))
+        self.data["revision"] = self.commit()
+        self.data["fingerprint"] = gate.fingerprint(self.root, "sample", *gate.contract(self.root, "sample"))
+        self.save()
+        self.assertTrue(self.check())
+
+    def test_shared_manifest_is_checked_in_both_trees(self):
+        self.setup_plan()
+        folder = self.root / "plans/inputs"
+        folder.mkdir()
+        manifest = folder / "core.toml"
+        manifest.write_text('inputs = ["src/example.txt"]')
+        self.plan.write_text(self.plan.read_text().replace('src/example.txt', '@core'))
+        tree = gate.Tree(self.root, self.commit())
+        plan, _ = gate.contract(self.root, "sample", tree)
+        self.assertIn("src/example.txt", plan["inputs"])
+        manifest.write_text('inputs = ["src/missing.txt"]')
+        with self.assertRaisesRegex(ValueError, "plain repository file"):
+            gate.contract(self.root, "sample")
+        self.assertEqual(plan, gate.contract(self.root, "sample", tree)[0])
+
     def test_empty_is_not_a_release(self):
         self.assertTrue(self.check())
         with self.assertRaisesRegex(ValueError, "unknown capability"):

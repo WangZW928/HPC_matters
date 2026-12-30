@@ -5,8 +5,11 @@ import sys
 
 CPP = (".cpp", ".cc", ".cxx", ".cu", ".h", ".hpp", ".cuh")
 NONCODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'', re.S)
-ROUTINE = re.compile(r'\b(\w+)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{')
-HOT = re.compile(r'advance|projection|project|transfer|^step$|^spread$|^sample$', re.I)
+ROUTINE = re.compile(
+    r'\b(\w+)\s*\([^;{}]*?\)\s*(?:(?:const|noexcept|override|final)\b\s*)*'
+    r'(?::\s*(?:[\w:<>]+\s*(?:\([^;{}]*?\)|\{[^;{}]*\})\s*,?\s*)+)?\{')
+HOT = re.compile(r'advance|project|transfer|^(step|spread|sample|synchronize|impose|measure|'
+                 r'prolong_ghosts|reconstruct|momentum|predict|refresh_trial|fill_physical|fill_velocity)$', re.I)
 
 
 def inspect(path, source):
@@ -36,5 +39,7 @@ def inspect(path, source):
         if HOT.search(name) or HOT.search(PurePosixPath(path).stem) or "/projection/" in path:
             if re.search(r"\bBoxIterator\b", body):
                 raise ValueError(f"{where}: host grid iteration in a hot path")
-            if re.search(r"\b(new|DeviceVector|cudaMalloc|malloc)\b", body):
+            if re.search(r"\b(new|DeviceVector|cudaMalloc|malloc|ReduceData)\b", body):
                 print(f"review {where}: possible hot allocation", file=sys.stderr)
+            if re.search(r"\b(is_finite|streamSynchronizeAll)\s*\(", body):
+                print(f"review {where}: scan or device fence", file=sys.stderr)
