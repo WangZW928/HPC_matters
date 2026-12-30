@@ -33,7 +33,7 @@
 
 ## 仓库目录
 
-从[总体架构](ARCHITECTURE.md#程序与模块)确定功能归属。两个入口共享网格、几何和文件读写。所有流动算例共用时间循环、状态管理和求解接口。目录标明后续实现的责任范围，当前还没有可编译的求解器。
+从[总体架构](ARCHITECTURE.md#程序与模块)确定功能归属。两个入口已经共用参数解析、运行环境和单层网格。`avwis` 还分配并检查压力和面通量。下表也包含后续模块的职责，空目录表示该部分尚待实现。
 
 ### 程序入口和共享模块
 
@@ -100,7 +100,37 @@
 
 ### 构建与后端选择
 
-接入构建时检查维数、精度、MPI、执行后端和 HDF5 的可用组合。目录与编译目标不必一一对应。
+顶层 [CMakeLists.txt](CMakeLists.txt) 构建共享静态库 `avwis_core` 和两个可执行文件。需要带 AmrCore 的三维 FP64 AMReX。首轮使用 26.04，后端跟随安装包，尚不依赖 HDF5 或线性求解组件。以下命令从已有 AMReX 源码构建独立的 CPU 依赖。将 `AMREX_SRC` 指向源码目录，串行取 `OFF`，MPI 取 `ON`。
+
+```bash
+for mpi in OFF ON; do
+    prefix="$PWD/build/amrex-$mpi"
+    cmake -S "$AMREX_SRC" -B "build/deps-$mpi" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$prefix" -DAMReX_SPACEDIM=3 -DAMReX_PRECISION=DOUBLE \
+        -DAMReX_MPI="$mpi" -DAMReX_FORTRAN=OFF -DAMReX_AMRLEVEL=OFF \
+        -DAMReX_PARTICLES=OFF -DAMReX_LINEAR_SOLVERS=OFF
+    cmake --build "build/deps-$mpi" --target install --parallel 4
+    cmake -S . -B "build/check-$mpi" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "build/check-$mpi" --parallel 4
+    ctest --test-dir "build/check-$mpi" -V --no-tests=error
+done
+```
+
+运行 CTest 需要 Python 3.7 以上版本。各构建都执行 `startup` 和 `startup_cli`。CPU MPI 构建另执行双进程 `startup_mpi`。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，默认测试只用单卡。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
+
+### 启动检查的范围
+
+两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。这组键只用于当前检查，尚不接受推进步数或加密层参数。
+
+| 参数 | 当前含义 |
+|---|---|
+| `avwis.n_cell` | x、y、z 三向正整数单元数。启动检查限制总数不超过 $2^{24}$。 |
+| `avwis.periodic` | 三向周期标记。1 表示首尾相接，0 表示两端分开。 |
+| `avwis.max_grid_size` | 每个 Box 各向单元数的上限，取至少为 2 的偶数。启动检查最多允许 $2^{16}$ 个 Box。 |
+
+检查使用第 0 层均匀网格，固定分盒后再分配给各进程。即使有进程未分到 Box，也要参加全域计数。压力位于单元中心，各向积分通量位于相应的面上。面数通过 AMReX 的所有权掩码归约，去掉分盒和周期端点上的重复面。[独立测试](tests/integration/check_startup.py)按拓扑公式重算。这些计数不验证压力、速度、通量的物理值或时间推进精度。
+
+### 后续模块的依赖
 
 优先使用 AMReX 的 MultiFab、BoxArray、DistributionMapping、ParallelFor、通信、内存分配及适用的 MLMG 算子。先说明目标离散与已有接口是否相容。若为 FFT、几何搜索或其他热点引入专用实现，记录受益平台、规模、额外内存、依赖、回退方法和撤回条件。`main` 锁定的 [AMReX 26.04](https://github.com/WangZW928/HPC_matters/blob/2b9d4413c785ee7bb4b8877df02ff2e39795fa28/CFD/vwis2.0/amrex_port/amrex_version.lock) 供旧版复测。新分支的版本范围及构建矩阵仍需实测确认。
 
@@ -170,7 +200,7 @@ $$
 
 `research` 可保留失败和空缺。进入 `candidate` 要通过实现及数值验证。正式 `supported` 要满足所有适用判据并经负责人裁决。`retired` 保留计划和决定，撤出当前证据并归档。`NOT_RUN`、`FAIL`、`STALE` 均不能作通过处理。
 
-**当前检查的边界。** 脚本核对登记文件、指纹和声明的测量值，并限制同一变更同时修改实现与判据、工具、工作流等。它无法证明原始数据真实、依赖完整或签署人独立。数值后端尚未接入，规则测试通过不代表流场通过验证。
+**当前检查的边界。** 脚本核对登记文件、指纹和声明的测量值，并限制同一变更同时修改实现与判据、工具、工作流等。它无法证明原始数据真实、依赖完整或签署人独立。启动检查只覆盖布局，规则测试通过不代表流场通过验证。
 
 后续接入实现时，建议依风险分层执行以下检查。具体运行资源、检查名、预算和分支保护仍待确定。
 

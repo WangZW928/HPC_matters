@@ -1,6 +1,20 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前已有架构设计、目录骨架和开发验收框架，尚无求解器实现。**
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以编译两个程序，检查单层网格、分区和混合交错场的存储位置。尚未接入物理时间推进。**
+
+## 编译和启动
+
+使用 C++17 和已安装的三维双精度 AMReX。将 `AMREX_PREFIX` 指向安装前缀。CMake 至少为 3.20，且须满足所选 AMReX 包的要求。串行、MPI 或 CUDA 由该安装决定。不同后端使用独立构建目录，详见[构建与测试](DEVELOPMENT.md#构建与后端选择)。
+
+```bash
+cmake -S . -B build/check -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$AMREX_PREFIX"
+cmake --build build/check --parallel 4
+ctest --test-dir build/check --output-on-failure --no-tests=error
+build/check/avwis_mesh --check cases/startup/inputs
+build/check/avwis --check cases/startup/inputs
+```
+
+[输入示例](cases/startup/inputs)将单位立方体划分为 16 × 12 × 8 个单元，x、z 周期。`avwis_mesh` 应报告 4 个 Box 和 1,536 个单元。`avwis` 还应报告 `pressure_cells=1536 faces=1536,1664,1536`。y 方向两端各有独立边界面。两个入口均只执行启动检查，不生成流场文件。
 
 ## 目录导航
 
@@ -56,7 +70,7 @@ python3 tools/gate.py
 
 第一条命令在本地 Git 历史中核对旧版参照文件。只克隆了 `dev` 时，可先执行 `git fetch origin main` 取得对照版本。最后一条命令检查各项记录是否符合当前阶段的要求。它允许尚未解决的研究问题留在清单里。
 
-要判断某项能力能否交付，运行 `python3 tools/gate.py --require laminar_channel`。在试点通过全部必需检查并获准支持前，这条命令应返回非零。当前测试使用合成记录，仅验证这套判定逻辑。
+要判断某项能力能否交付，运行 `python3 tools/gate.py --require laminar_channel`。在试点通过全部必需检查并获准支持前，这条命令应返回非零。规则单测使用合成记录。实际程序由上面的 CTest 用例启动。
 
 ## 如何从 main 接回一项能力
 

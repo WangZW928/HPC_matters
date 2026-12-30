@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.20)
+project(AVWiS LANGUAGES C CXX)
+
+include(CTest)
+find_package(AMReX CONFIG REQUIRED COMPONENTS 3D DOUBLE)
+if(AMReX_CUDA)
+    enable_language(CUDA)
+    include(AMReXTargetHelpers)
+    set(backend cuda)
+elseif(AMReX_GPU_BACKEND STREQUAL "NONE")
+    if(AMReX_MPI)
+        set(backend mpi)
+    else()
+        set(backend serial)
+    endif()
+else()
+    message(FATAL_ERROR "Unsupported AMReX GPU backend: ${AMReX_GPU_BACKEND}")
+endif()
+message(STATUS "AVWiS: 3D FP64 ${backend}, MPI=${AMReX_MPI}, OpenMP=${AMReX_OMP}")
+
+add_library(avwis_core STATIC
+    src/config/Inputs.cpp
+    src/execution/Launch.cpp
+    src/mesh/Hierarchy.cpp
+    src/state/FlowState.cpp
+    src/simulation/Check.cpp)
+target_include_directories(avwis_core PUBLIC src)
+target_link_libraries(avwis_core PUBLIC AMReX::amrex_3d)
+target_compile_features(avwis_core PUBLIC cxx_std_17)
+target_compile_options(avwis_core PRIVATE
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>)
+if(AMReX_CUDA)
+    setup_target_for_cuda_compilation(avwis_core)
+endif()
+
+foreach(app IN ITEMS avwis avwis_mesh)
+    add_executable(${app} applications/${app}/main.cpp)
+    target_link_libraries(${app} PRIVATE avwis_core)
+    if(AMReX_CUDA)
+        setup_target_for_cuda_compilation(${app})
+    endif()
+    install(TARGETS ${app} RUNTIME DESTINATION bin)
+endforeach()
+install(FILES cases/startup/inputs DESTINATION share/avwis/cases/startup)
+
+if(BUILD_TESTING)
+    find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    set(check_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_startup.py"
+        $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh>
+        "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs" ${backend})
+    add_test(NAME startup COMMAND ${check_command} 1)
+    set(launch_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_launch.py"
+        $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs")
+    add_test(NAME startup_cli COMMAND ${launch_command})
+    if(AMReX_MPI AND NOT AMReX_CUDA)
+        add_test(NAME startup_mpi COMMAND ${check_command} 2
+            "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+        add_test(NAME startup_mismatch COMMAND ${launch_command}
+            "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1 ${MPIEXEC_PREFLAGS})
+        set_tests_properties(startup_mpi startup_mismatch PROPERTIES PROCESSORS 2)
+        set_tests_properties(startup_mismatch PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()
