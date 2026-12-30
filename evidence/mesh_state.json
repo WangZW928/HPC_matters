@@ -1,0 +1,12 @@
+{
+  "revision": "b85ded6d4086eadc8dde0ffe15d95e8446216f96",
+  "fingerprint": "2e647822c39de7c1e2957e7377f0331af7933889aef6dc76df39ec8a09a652b1",
+  "environment": "Linux x86_64，GCC 13.3.0，CMake 3.28.3，Open MPI 4.1.6，AMReX 26.04 (9219ba416b7ba2073dd1b12bf19fdce27391f17b) 三维 FP64，MPI OFF / ON、OpenMP OFF，依赖 -O1，程序 Release -Werror。ctest -j 6 --test-dir build/serial -V 和 ctest -j 6 --test-dir build/mpi -V，按 tests/integration/check_mesh_state.py 分别取串行与双进程结果。",
+  "artifact": "本地工作区 runs/mesh-state/b85ded6d4086eadc8dde0ffe15d95e8446216f96/，含 serial.log、mpi.log、files.sha256、mesh_state.fingerprint 及构建配置。",
+  "values": {
+    "serial_complete": 1,
+    "serial_error": 5.921189464667501e-16,
+    "mpi_complete": 1,
+    "mpi_error": 5.921189464667501e-16
+  }
+}

@@ -1,4 +1,4 @@
-stage = "research"
+stage = "candidate"
 question = "改变网格映射、分盒和进程数时，体积与面积守恒、物理速度重构和试算回退能否同时成立？"
 scope = "三维 FP64，单块静止网格。参数生成、原版轴坐标和单块节点文件。规则轴网格可选一个内部 2 倍静态加密区。速度和压力给定常量，主状态为面体积流率和中心压力。"
 baseline = "参考 main 的 AVWiSMetricData.cpp、AVWiSLegacyGrid.cpp 和原版 CurvGrid.C、UData.C。以独立的解析节点、几何积分、面向量、常场重构及已知时间序列验收。"
@@ -8,7 +8,7 @@ budget = "CPU 串行和 MPI 双进程，至少两种分盒。网格测试不超�
 promote_if = "串行和双进程分别通过几何与流场检查、非法输入拒绝及独立的试算状态测试。按各报告的原始数据重新核对。"
 stop_if = "发现周期错接、翻转、面方向错误、重复计数、接受失败导致已接受场变化或失去历史时停止。"
 review_at = "接入首批动量或投影算子前，按模板重新核对邻域宽度、层间传递、物理边界与压力时刻。"
-decision = "待实测。"
+decision = "串行和双进程通过小网格几何、初场与试算检查。另测单卡 CUDA。限于静态层次，尚未验证边界模板、物理推进、续算或性能。"
 inputs = [
     "CMakeLists.txt",
     "applications/avwis/main.cpp",
