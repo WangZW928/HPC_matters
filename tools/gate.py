@@ -83,7 +83,8 @@ def contract(root, name):
                     and path.resolve().relative_to(root).as_posix() == filename,
                     f"expected a plain repository file: {filename}")
     if plan["stage"] in ("candidate", "supported"):
-        require(any(f.startswith(("src/", "applications/")) for f in files),
+        require(any(f.startswith(("src/", "applications/")) and not f.endswith("/.gitkeep")
+                    for f in files),
                 "register implementation files in src/ or applications/")
     source = inventory(root)
     if name in source["items"]:
@@ -199,16 +200,33 @@ def check_change(root, base):
             cwd=root)
         return set(result.decode().split("\0")) - {""}
 
+    # Compare the committed and staged objects, independently of local edits.
+    empty = subprocess.check_output(["git", "hash-object", "--stdin"], cwd=root, input=b"").decode().strip()
+    marker_entries = {f"100644 blob {empty}", f"100644 {empty} 0"}  # tree and index
+
+    def product_files(*args):
+        listing = subprocess.check_output(["git", *args], cwd=root)
+        files = set()
+        for entry in listing.decode().split("\0"):
+            if not entry:
+                continue
+            metadata, path = entry.split("\t", 1)
+            if path.endswith("/.gitkeep") and metadata in marker_entries:
+                continue
+            if path.startswith(PRODUCT):
+                files.add(path)
+        return files
+
     changed = diff()
     removed = diff("--diff-filter=D")
     require(not any(p.startswith("plans/") for p in removed), "retain the plan as retired")
     policy = ("oracles/", "tools/", ".github/", "AGENTS.md", "migration.toml")
-    implementation = any(p.startswith(PRODUCT) for p in changed)
+    product = product_files("ls-tree", "-rz", "HEAD")
+    implementation = changed & (product | product_files("ls-tree", "-rz", base))
     require(not (implementation and any(p.startswith(policy) for p in changed)),
             "review policy and implementation in separate changes")
     # Reassess the whole tracked tree, including when only a plan was edited.
-    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
-    product = {p for p in tracked if p.startswith(PRODUCT)}
+    product.update(product_files("ls-files", "--stage", "-z"))
     covered = set()
     for path in (root / "plans").glob("*.toml"):
         plan, _ = contract(root, path.stem)

@@ -145,33 +145,76 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(self.check())
         self.assertFalse(self.check("sample"))
 
-    def test_change_is_checked_against_history(self):
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
 
-        def commit():
-            git("add", "-A")
-            git("-c", "user.name=Test", "-c", "user.email=dev@example.invalid",
-                "-c", "commit.gpgsign=false", "commit", "-qm", "test")
-            return git("rev-parse", "HEAD")
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Test", "-c", "user.email=dev@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "test")
+        return self.git("rev-parse", "HEAD")
 
-        git("init", "-q")
+    def test_empty_directory_markers(self):
+        self.git("init", "-q")
+        base = self.commit()
+        for folder in ("src/numerics/time", "applications/avwis", "cmake"):
+            path = self.root / folder
+            path.mkdir(parents=True)
+            (path / ".gitkeep").touch()
+        self.index.write_text(self.index.read_text() + "\n")
+        markers = self.commit()
+        gate.check_change(self.root, base)
+
+        marker = self.root / "cmake/.gitkeep"
+        marker.write_text("\n")
+        nonempty = self.commit()
+        marker.write_bytes(b"")
+        self.git("add", "cmake/.gitkeep")  # An empty index entry cannot hide nonempty HEAD.
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, markers)
+        self.index.write_text(self.index.read_text() + "\n")
+        restored = self.commit()
+        with self.assertRaisesRegex(ValueError, "separate changes"):
+            gate.check_change(self.root, nonempty)
+        self.git("update-index", "--chmod=+x", "cmake/.gitkeep")
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, restored)
+        marker.unlink()
+        marker.symlink_to("../applications/avwis/.gitkeep")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, restored)
+        marker.unlink()
+        (self.root / "src/empty.cpp").touch()
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            gate.check_change(self.root, restored)
+
+    def test_marker_cannot_qualify_as_implementation(self):
         self.setup_measurements("candidate")
-        base = commit()
+        (self.root / "src/.gitkeep").touch()
+        self.plan.write_text(self.plan.read_text().replace("src/example.txt", "src/.gitkeep"))
+        with self.assertRaisesRegex(ValueError, "register implementation"):
+            gate.contract(self.root, "sample")
+
+    def test_change_is_checked_against_history(self):
+        self.git("init", "-q")
+        self.setup_measurements("candidate")
+        base = self.commit()
         self.source.write_text("v2")
-        v2 = commit()
+        v2 = self.commit()
         gate.check_change(self.root, base)
         self.oracle.write_text(self.oracle.read_text() + "\n")
-        rules = commit()
+        rules = self.commit()
         with self.assertRaisesRegex(ValueError, "separate changes"):
             gate.check_change(self.root, base)
         gate.check_change(self.root, v2)
         (self.root / "src/other.txt").write_text("unregistered")
-        commit()
+        self.commit()
         with self.assertRaisesRegex(ValueError, "unregistered"):
             gate.check_change(self.root, rules)
         self.plan.unlink()
-        commit()
+        self.commit()
         with self.assertRaisesRegex(ValueError, "retain"):
             gate.check_change(self.root, rules)
 
