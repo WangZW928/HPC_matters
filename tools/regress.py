@@ -22,9 +22,10 @@ def results(xml, backend):
         gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
-    required = {"startup", "startup_cli", "mesh_state"}
+    required = {"startup_cli", *gate.LIVE}
     if backend == "mpi":
-        required.update(["startup_mpi", "startup_mismatch", "mesh_state_mpi"])
+        required.update(name+"_mpi" for name in gate.LIVE)
+        required.add("startup_mismatch")
     gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
     runs = {}
     for suite in gate.LIVE:

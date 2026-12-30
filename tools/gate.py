@@ -27,7 +27,7 @@ PLAN_TEXT = ("question", "scope", "baseline", "reuse", "non_goals",
 ID = re.compile(r"[a-z][a-z0-9_-]*")
 POLICY = ("oracles/", "tools/", "tests/", ".github/", "AGENTS.md", "migration.toml")
 # These candidates are remeasured by tools/regress.py on every change.
-LIVE = {"startup", "mesh_state"}
+LIVE = {"startup", "mesh_state", "boundary"}
 
 
 def require(ok, message):

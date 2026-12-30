@@ -16,12 +16,14 @@ class Checks(unittest.TestCase):
 <testcase status="run" name="startup_cli"/>
 <testcase status="run" name="startup"><system-out>AVWiS metrics {"serial_checks":24}</system-out></testcase>
 <testcase status="run" name="mesh_state"><system-out>AVWiS metrics {"serial_complete":1}</system-out></testcase>
+<testcase status="run" name="boundary"><system-out>AVWiS metrics {"serial_channels":2}</system-out></testcase>
 </testsuite>"""
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)/"tests.xml"
             path.write_text(xml)
             self.assertEqual(regress.results(path,"serial")["startup"]["serial_checks"],24)
-            for change in (('name="startup"', 'name="other"'), ('status="run"', 'status="disabled"'),
+            for change in (('name="boundary"', 'name="other"'),
+                           ('name="startup"', 'name="other"'), ('status="run"', 'status="disabled"'),
                            ('serial_checks', 'mpi_checks'), ('24', 'true'), ('24', 'NaN'),
                            ('24', '24,"serial_checks":24'), ('AVWiS metrics', 'no result')):
                 path.write_text(xml.replace(*change))
