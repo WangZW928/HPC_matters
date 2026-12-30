@@ -1,6 +1,37 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前已有架构设计和开发验收框架，尚无求解器实现。**
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前已有架构设计、目录骨架和开发验收框架，尚无求解器实现。**
+
+## 目录导航
+
+新增算例、修改算法或准备验收时，可按目录查找对应模块。具体分工和示例见[各目录的职责与边界](DEVELOPMENT.md#仓库目录)。
+
+```text
+applications/     avwis 和 avwis_mesh 两个程序入口
+src/              求解器与网格工具的共享模块
+  config/         参数解析与组合检查
+  simulation/     时间步控制、接受与回退
+  mesh/           背景网格、度量和加密层次
+  geometry/       物体几何与坐标变换
+  state/          场、历史、缓存和工作区
+  execution/      并行交换、归约与资源管理
+  conditions/     初始条件和外边界条件
+  numerics/       离散算子、时间积分、投影和线性求解
+  physics/        LES、壁面、多物体、IBM 和致动模型
+  coupling/       流固耦合与外部结构接口
+  io/             格式转换、快照与续算
+  diagnostics/    物理收支、统计和性能核算
+cmake/            构建与依赖配置
+cases/            可复现的算例输入
+tests/            规则、单元、集成和性能测试
+experiments/      隔离的研究试验
+plans/            能力范围和迁移决定
+oracles/          独立参照与验收阈值
+evidence/         测量结果和原始数据索引
+templates/        计划、判据和证据的模板
+tools/            开发与验收工具
+.github/workflows/ 持续集成
+```
 
 ## 设计文档
 
