@@ -1,12 +1,12 @@
 #pragma once
 
+#include "conditions/Boundary.H"
 #include <array>
 #include <string>
 
 namespace avwis {
 
 using Index = std::array<int, 3>;
-using Point = std::array<double, 3>;
 
 struct Inputs {
     Index cells{};
@@ -23,6 +23,7 @@ struct Inputs {
     bool refined() const { return refine_hi != Index{}; }
     Point velocity{};
     double pressure = 0.;
+    Boundary boundary{};
 };
 
 Inputs read_inputs();

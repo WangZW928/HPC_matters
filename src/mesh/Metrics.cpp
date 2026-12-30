@@ -66,7 +66,7 @@ void build_mapped(const amrex::MultiFab& nodes_, amrex::MultiFab& cells_,
     for (int d = 0; d < 3; ++d) {
         auto& field = areas_[d];
         field.define(amrex::convert(cells_.boxArray(), I::TheDimensionVector(d)),
-                     cells_.DistributionMap(), 3, 0);
+                     cells_.DistributionMap(), 3, 1);
         for (amrex::MFIter it(field); it.isValid(); ++it) {
             const auto nodes = nodes_.const_array(it);
             const auto out = field.array(it);
@@ -76,6 +76,7 @@ void build_mapped(const amrex::MultiFab& nodes_, amrex::MultiFab& cells_,
             });
         }
         field.OverrideSync(geom.periodicity());
+        field.FillBoundary(geom.periodicity());
     }
     for (amrex::MFIter it(cells_); it.isValid(); ++it) {
         const auto nodes = nodes_.const_array(it);

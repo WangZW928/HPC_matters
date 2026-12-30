@@ -44,6 +44,47 @@ void scalar(const amrex::ParmParse& pp, const char* key, T& value, bool required
     value = a[0];
 }
 
+void read_boundary(const amrex::ParmParse& pp, Inputs& in)
+{
+    int balanced = 0, free = 0;
+    const char* names[]{"xlo","xhi","ylo","yhi","zlo","zhi"};
+    for (int b = 0; b < 6; ++b) {
+        const std::string key = std::string("bc.") + names[b];
+        if (in.periodic[b/2]) {
+            if (pp.contains(key.c_str())) {
+                throw std::invalid_argument("avwis." + key + " conflicts with periodic axis");
+            }
+            continue;
+        }
+        std::string type = "extrapolate";
+        scalar(pp,key.c_str(),type);
+        auto& side = in.boundary[b];
+        if (type == "wall" || type == "inlet") {
+            side.kind = type == "wall" ? BoundaryKind::wall : BoundaryKind::inlet;
+            read(pp,(key+".velocity").c_str(),side.value.velocity,type == "inlet");
+        } else if (type == "slip") {
+            side.kind = BoundaryKind::slip;
+        } else if (type == "balance") {
+            side.kind = BoundaryKind::balance;
+            ++balanced;
+            if (in.cells[b/2] < 2) {
+                throw std::invalid_argument("avwis." + key + " balance requires an interior face");
+            }
+        } else if (type == "pressure") {
+            side.kind = BoundaryKind::pressure;
+            scalar(pp,(key+".pressure").c_str(),side.value.pressure,true);
+            ++free;
+        } else if (type == "extrapolate") {
+            ++free;
+        } else {
+            throw std::invalid_argument("unknown avwis." + key + " type: " + type);
+        }
+    }
+    if (balanced > 1 || (balanced && free)) {
+        throw std::invalid_argument("balance requires one outlet and prescribed flux on all other physical sides");
+    }
+}
+
 void validate(const Inputs& in, bool refine)
 {
     const int side = in.max_grid_size;
@@ -122,6 +163,7 @@ Inputs read_inputs()
     } else {
         throw std::invalid_argument("unknown avwis.grid_format");
     }
+    read_boundary(pp,in);
     // ParmParse returns "name = values". AMReX subsystems may consume their
     // own names after this phase, including after the mesh is constructed.
     // Reserve the AMReX namespaces we delegate to. Unknown prefixes must

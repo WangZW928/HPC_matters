@@ -1,6 +1,5 @@
 #include "simulation/Check.H"
 #include "state/FlowState.H"
-#include "execution/Collective.H"
 
 #include <AMReX_Reduce.H>
 #include <AMReX_iMultiFab.H>
@@ -13,7 +12,7 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
     using I = IntVect;
     Hierarchy mesh(inputs);
     mesh.describe(report);
-    FlowState state(mesh,inputs.velocity,inputs.pressure);
+    FlowState state(mesh,inputs);
     Long counts[4]{};
     const RealVect expected(inputs.velocity[0],inputs.velocity[1],inputs.velocity[2]);
     const double p0 = inputs.pressure;
@@ -37,7 +36,6 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
             counts[d+1] += mask->sum(0,0,true);
         }
         const auto& velocity = state.velocity(lev);
-        if (!velocity.is_finite()) { throw CollectiveError("nonfinite reconstructed velocity"); }
         for (MFIter it(pressure); it.isValid(); ++it) {
             counts[0] += it.validbox().numPts();
             const auto p = pressure.const_array(it);
@@ -64,7 +62,11 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
     const auto result = data.value(ops);
     double maxima[]{amrex::get<0>(result),amrex::get<1>(result),amrex::get<2>(result)};
     ParallelDescriptor::ReduceRealMax(maxima,3);
-    report << " pressure_cells=" << counts[0] << " faces=" << counts[1] << ',' << counts[2] << ',' << counts[3]
+    const auto& budget = state.current().budget();
+    report << " ghost_width=1 inflow=" << budget.inflow << " outflow=" << budget.outflow
+           << " boundary_net=" << budget.outflow-budget.inflow
+           << " outlet_correction=" << budget.correction
+           << " pressure_cells=" << counts[0] << " faces=" << counts[1] << ',' << counts[2] << ',' << counts[3]
            << " centering=cell,xface,yface,zface max_net_flux=" << maxima[0]
            << " max_velocity_error=" << maxima[1] << " max_pressure_error=" << maxima[2];
 }

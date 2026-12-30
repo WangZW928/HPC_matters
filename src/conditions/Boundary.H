@@ -1,0 +1,37 @@
+#pragma once
+
+#include <array>
+
+namespace avwis {
+
+using Point = std::array<double, 3>;
+enum class BoundaryKind { extrapolate, wall, slip, inlet, balance, pressure };
+
+struct BoundaryValue {
+    Point velocity{};
+    double pressure = 0.;
+};
+
+struct BoundarySide {
+    BoundaryKind kind = BoundaryKind::extrapolate;
+    BoundaryValue value{};
+};
+
+using Boundary = std::array<BoundarySide,6>; // xlo, xhi, ylo, yhi, zlo, zhi
+
+// Pure, uniform-in-space user data. Called on the IO rank for prescribed sides.
+// The side kind and periodic topology are immutable across trials.
+using BoundaryFunction = BoundaryValue (*)(int side, const BoundarySide& base, double time,
+                                          double pressure_time) noexcept;
+
+struct FluxBudget {
+    double inflow = 0., outflow = 0., correction = 0.;
+};
+
+struct LevelFields;
+class Hierarchy;
+
+// All ranks participate. A null diagnostic denotes a compatible boundary.
+const char* impose(const Hierarchy&, LevelFields&, const Boundary&, FluxBudget&);
+
+} // namespace avwis
