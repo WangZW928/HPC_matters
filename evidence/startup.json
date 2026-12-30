@@ -1,0 +1,12 @@
+{
+  "revision": "59c736f9498e3f699134dbc25e2b20306ddbd636",
+  "fingerprint": "72dec0e66bfe677a24f656ebd33d56111d2e24ee102157580d949c05bd7046d6",
+  "environment": "Linux x86_64，GCC 13.3.0，CMake 3.28.3，Open MPI 4.1.6，AMReX 26.04 (9219ba416b7ba2073dd1b12bf19fdce27391f17b) 三维 FP64，MPI OFF / ON、OpenMP OFF，依赖 -O1，程序 Release -Werror。ctest --test-dir build/serial -V 和 ctest --test-dir build/mpi -V，按 tests/integration/check_startup.py 取串行和双进程各五种布局及七个拒绝工况，两个入口分别检查。",
+  "artifact": "本地工作区 runs/startup/59c736f9498e3f699134dbc25e2b20306ddbd636/，含 serial.log、mpi.log、files.sha256、fingerprint 及构建记录。",
+  "values": {
+    "serial_checks": 24,
+    "serial_max_error": 0,
+    "mpi_checks": 24,
+    "mpi_max_error": 0
+  }
+}
