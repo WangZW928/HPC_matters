@@ -34,6 +34,8 @@ struct LevelFields;
 class Hierarchy;
 
 // All ranks participate. A null diagnostic denotes a compatible boundary.
+bool valid_walls(const Hierarchy&, const Boundary&);
+void impose_fine_walls(const Hierarchy&, LevelFields&, const Boundary&);
 const char* impose(const Hierarchy&, LevelFields&, const Boundary&, FluxBudget&);
 
 } // namespace avwis

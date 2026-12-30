@@ -64,6 +64,12 @@ install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
 install(FILES cases/boundary/inputs DESTINATION share/avwis/cases/boundary)
 
 if(BUILD_TESTING)
+    add_executable(test_channel
+        experiments/laminar_channel/Advance.cpp
+        experiments/laminar_channel/Projection.cpp
+        experiments/laminar_channel/Pilot.cpp)
+    target_link_libraries(test_channel PRIVATE avwis_core)
+    avwis_compile_options(test_channel)
     add_executable(test_boundary tests/unit/Boundary.cpp)
     target_link_libraries(test_boundary PRIVATE avwis_core)
     avwis_compile_options(test_boundary)
@@ -71,6 +77,9 @@ if(BUILD_TESTING)
     target_link_libraries(test_mesh_state PRIVATE avwis_core)
     avwis_compile_options(test_mesh_state)
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    set(channel_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_channel.py"
+        $<TARGET_FILE:test_channel> "${CMAKE_CURRENT_SOURCE_DIR}/cases/laminar_channel" ${backend})
+    add_test(NAME channel COMMAND ${channel_command} 1)
     set(boundary_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_boundary.py"
         $<TARGET_FILE:avwis> $<TARGET_FILE:test_boundary>
         "${CMAKE_CURRENT_SOURCE_DIR}/cases/boundary/inputs" ${backend})
@@ -91,6 +100,13 @@ if(BUILD_TESTING)
         $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs")
     add_test(NAME startup_cli COMMAND ${launch_command})
     if(AMReX_MPI)
+        add_test(NAME channel_mpi COMMAND ${channel_command} 2
+            "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+        if(NOT AMReX_CUDA)
+            add_test(NAME boundary_four COMMAND ${boundary_command} 4
+                "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4 ${MPIEXEC_PREFLAGS})
+            set_tests_properties(boundary_four PROPERTIES PROCESSORS 4 ENVIRONMENT "OMPI_MCA_rmaps_base_oversubscribe=1")
+        endif()
         add_test(NAME boundary_mpi COMMAND ${boundary_command} 2
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
         add_test(NAME mesh_state_mpi COMMAND ${mesh_command} 2
@@ -99,7 +115,7 @@ if(BUILD_TESTING)
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
         add_test(NAME startup_mismatch COMMAND ${launch_command}
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1 ${MPIEXEC_PREFLAGS})
-        set_tests_properties(startup_mpi startup_mismatch mesh_state_mpi boundary_mpi PROPERTIES PROCESSORS 2)
+        set_tests_properties(startup_mpi startup_mismatch mesh_state_mpi boundary_mpi channel_mpi PROPERTIES PROCESSORS 2)
         set_tests_properties(startup_mismatch PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

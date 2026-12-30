@@ -1,5 +1,6 @@
 #include "mesh/Hierarchy.H"
 #include "config/Inputs.H"
+#include "execution/Collective.H"
 
 #include <AMReX_ParallelDescriptor.H>
 #include <iomanip>
@@ -121,7 +122,11 @@ void Hierarchy::describe(std::ostream& report) const
 
 void check_mesh(const Inputs& inputs, std::ostream& report)
 {
-    Hierarchy(inputs).describe(report);
+    Hierarchy mesh(inputs);
+    if (!valid_walls(mesh, inputs.boundary)) {
+        throw CollectiveError("wall velocity must be tangential to every physical face");
+    }
+    mesh.describe(report);
 }
 
 } // namespace avwis

@@ -36,10 +36,15 @@ AMREX_GPU_HOST_DEVICE Quad face(MetricView::Field nodes, int d, IntVect p) noexc
 
 AMREX_GPU_HOST_DEVICE bool positive_basis(RealVect a, RealVect b, RealVect c) noexcept
 {
+    for (auto* v : {&a, &b, &c}) {
+        const double length = MetricView::norm(*v);
+        if (!(length > 0.0 && amrex::Math::isfinite(length))) {
+            return false;
+        }
+        *v /= length;
+    }
     const double det = a.dotProduct(b.crossProduct(c));
-    const double scale = a.vectorLength() * b.vectorLength() * c.vectorLength();
-    return amrex::Math::isfinite(det) && scale > 0.0
-           && det > 128.0 * std::numeric_limits<double>::epsilon() * scale;
+    return amrex::Math::isfinite(det) && det > 128.0 * std::numeric_limits<double>::epsilon();
 }
 
 AMREX_GPU_HOST_DEVICE bool valid_corners(MetricView m, IntVect p) noexcept
@@ -133,21 +138,21 @@ MeshQuality assess(const Metrics& metrics, const amrex::BoxArray& boxes,
                 const auto e = IntVect::TheDimensionVector(d);
                 const RealVect low = m.area(d, p), high = m.area(d, p + e);
                 balance += high - low;
-                scale += low.vectorLength() + high.vectorLength();
+                scale += MetricView::norm(low) + MetricView::norm(high);
                 RealVect edge = m.node(p + e) - m.node(p);
                 if (m.nodes) {
                     const auto a = face(m.nodes, d, p), b = face(m.nodes, d, p + e);
                     edge = 0.25 * ((b.a - a.a) + (b.b - a.b) + (b.c - a.c) + (b.d - a.d));
                 }
-                const double length = edge.vectorLength();
+                const double length = MetricView::norm(edge);
                 longest = amrex::max(length, longest);
                 shortest = amrex::min(length, shortest);
                 const RealVect s = 0.5 * (low + high);
-                const double cosine = edge.dotProduct(s) / (length * s.vectorLength());
+                const double cosine = (edge / length).dotProduct(s / MetricView::norm(s));
                 good = good && Math::isfinite(cosine) && cosine > 0.0;
                 skew = amrex::max(skew, std::sqrt(amrex::max(0.0, 1.0 - cosine * cosine)));
             }
-            const double closure = balance.vectorLength() / scale;
+            const double closure = MetricView::norm(balance) / scale;
             const double aspect = longest / shortest;
             good = good && closure < 1.0e-10 && Math::isfinite(aspect);
             const bool hidden = covered.contains(p);

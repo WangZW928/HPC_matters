@@ -3,100 +3,143 @@
 namespace avwis {
 namespace {
 using amrex::IntVect;
+using Field = MetricView::Field;
 
-// One interior 2:1 patch. Coarse nodes are the even fine nodes, but
-// the intermediate point need not bisect the physical interval.
-AMREX_GPU_HOST_DEVICE double interpolate(MetricView metrics, MetricView::Field pressure,
-                                         IntVect fine_index, IntVect cells) noexcept
-{
-    IntVect lower;
-    amrex::RealVect fraction;
-    for (int d = 0; d < 3; ++d) {
-        const double* x = metrics.axis[d];
-        const int j = fine_index[d];
-        const int a = amrex::max(0, amrex::min((j - 1) / 2, cells[d] - 2));
-        lower[d] = a;
-        // Distances from a local origin avoid cancellation on translated grids.
-        fraction[d] = ((x[j] - x[2 * a]) + (x[j + 1] - x[2 * a + 2])) / (x[2 * a + 4] - x[2 * a]);
+// Indices stay in the local periodic image used by ParallelCopy. Only
+// physical widths wrap, so coordinate translations do not enter slopes.
+struct Axes {
+    MetricView m;
+    IntVect cells, periodic;
+
+    AMREX_GPU_HOST_DEVICE double width(int d, int j) const noexcept
+    {
+        const int n = 2 * cells[d];
+        const int k = (j % n + n) % n;
+        return m.axis[d][k + 1] - m.axis[d][k];
     }
 
-    double value = 0.0;
-    for (int b = 0; b < 8; ++b) {
-        const IntVect offset(b & 1, (b >> 1) & 1, (b >> 2) & 1);
-        double weight = 1.0;
+    AMREX_GPU_HOST_DEVICE double coarse(int d, int j) const noexcept
+    {
+        return width(d, 2 * j) + width(d, 2 * j + 1);
+    }
+
+    // Twice the displacement of the child center from its parent's center.
+    AMREX_GPU_HOST_DEVICE double offset(int d, int j) const noexcept
+    {
+        return j % 2 ? width(d, j - 1) : -width(d, j + 1);
+    }
+
+    AMREX_GPU_HOST_DEVICE double pressure(Field p, IntVect child) const noexcept
+    {
+        IntVect lo = amrex::coarsen(child, 2), hi = lo;
+        amrex::RealVect fraction(0.0);
         for (int d = 0; d < 3; ++d) {
-            weight *= offset[d] ? fraction[d] : 1.0 - fraction[d];
+            if (cells[d] == 1) {
+                continue;
+            }
+            const int parent = lo[d];
+            const int a = parent - (child[d] % 2 == 0);
+            lo[d] = periodic[d] ? a : amrex::max(0, amrex::min(a, cells[d] - 2));
+            hi[d] = lo[d] + 1;
+            fraction[d] =
+                (parent - lo[d]) + offset(d, child[d]) / (coarse(d, lo[d]) + coarse(d, hi[d]));
         }
-        value += weight * pressure(lower + offset);
+        const double base = p(lo);
+        bool constant = true;
+        double value = 0.0;
+        for (int b = 0; b < 8; ++b) {
+            IntVect q = lo;
+            double w = 1.0;
+            for (int d = 0; d < 3; ++d) {
+                if ((b >> d) & 1) {
+                    q[d] = hi[d];
+                    w *= fraction[d];
+                } else {
+                    w *= 1.0 - fraction[d];
+                }
+            }
+            const double sample = p(q);
+            constant = constant && sample == base;
+            value += w * sample;
+        }
+        return constant ? base : value;
     }
-    return value;
-}
 
-AMREX_GPU_HOST_DEVICE double split(MetricView metrics, MetricView::Field flux, IntVect fine_index,
-                                   int d) noexcept
-{
-    const IntVect parent(fine_index[0] / 2, fine_index[1] / 2, fine_index[2] / 2);
-    double q = flux(parent);
-    if (fine_index[d] % 2) {
-        const double* x = metrics.axis[d];
-        const int a = fine_index[d] - 1;
-        const double fraction = (x[a + 1] - x[a]) / (x[a + 2] - x[a]);
-        q = (1.0 - fraction) * q + fraction * flux(parent + IntVect::TheDimensionVector(d));
-    }
-    for (int a = 0; a < 3; ++a) {
-        if (a == d) {
-            continue;
+    // Reconstruct flux per transverse coordinate area. Child offsets
+    // have zero area-weighted mean, including on a stretched axis.
+    AMREX_GPU_HOST_DEVICE double subface(Field q, IntVect p, IntVect child, int d) const noexcept
+    {
+        double value = q(p), fraction = 1.0;
+        for (int a = 0; a < 3; ++a) {
+            if (a == d)
+                continue;
+            const double center = coarse(a, p[a]);
+            fraction *= width(a, child[a]) / center;
+            if (cells[a] == 1)
+                continue;
+            auto lo = p, hi = p;
+            if (periodic[a] || p[a] > 0)
+                --lo[a];
+            if (periodic[a] || p[a] + 1 < cells[a])
+                ++hi[a];
+            const double left = coarse(a, lo[a]), right = coarse(a, hi[a]);
+            const double distance = left + right + (hi[a] - lo[a] == 2 ? 2.0 * center : 0.0);
+            const double fraction_offset = offset(a, child[a]) / distance;
+            value += (q(hi) * (center / right) - q(lo) * (center / left)) * fraction_offset;
         }
-        const double* x = metrics.axis[a];
-        const int j = 2 * parent[a];
-        q *= metrics.width(a, fine_index) / (x[j + 2] - x[j]);
+        return value * fraction;
     }
-    return q;
-}
+
+    AMREX_GPU_HOST_DEVICE double split(Field q, IntVect child, int d) const noexcept
+    {
+        auto p = amrex::coarsen(child, 2);
+        const double left = subface(q, p, child, d);
+        if (child[d] % 2 == 0)
+            return left;
+        const double t = width(d, child[d] - 1) / coarse(d, p[d]);
+        ++p[d];
+        return (1.0 - t) * left + t * subface(q, p, child, d);
+    }
+};
 } // namespace
 
 void prolong_ghosts(const Hierarchy& mesh, const LevelFields& coarse, LevelFields& buffer,
                     LevelFields& fine)
 {
-    // Gather on the fine owners, including the coarse cells behind the first
-    // ring. Never overwrite a fine donor, particularly a shared interface face.
-    const auto patch = amrex::refine(mesh.covered(), 2);
+    auto patch = amrex::refine(mesh.covered(), 2);
     const auto cells = mesh.Geom(0).Domain().length();
-
-    buffer.pressure.ParallelCopy(coarse.pressure, 0, 0, 1, 0, 2);
-    for (amrex::MFIter it(fine.pressure); it.isValid(); ++it) {
-        if (patch.contains(it.fabbox())) {
-            continue;
+    const auto period = mesh.Geom(0).periodicity();
+    auto domain = mesh.Geom(1).Domain();
+    IntVect periodic(0);
+    for (int d = 0; d < 3; ++d) {
+        periodic[d] = mesh.Geom(1).isPeriodic(d);
+        if (periodic[d] && patch.smallEnd(d) == 0) {
+            domain.grow(d, 1);
+            patch.grow(d, 1);
         }
-        const auto coarse_values = buffer.pressure.const_array(it);
-        const auto fine_values = fine.pressure.array(it);
-        const auto metrics = mesh.metrics(1).view(it);
-        amrex::ParallelFor(it.fabbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            const IntVect fine_index(i, j, k);
-            if (!patch.contains(fine_index)) {
-                fine_values(fine_index) = interpolate(metrics, coarse_values, fine_index, cells);
-            }
-        });
     }
 
-    for (int d = 0; d < 3; ++d) {
-        const auto region = amrex::surroundingNodes(patch, d);
-        buffer.flux[d].ParallelCopy(coarse.flux[d], 0, 0, 1, 0, 1);
-        for (amrex::MFIter it(fine.flux[d]); it.isValid(); ++it) {
-            if (region.contains(it.fabbox())) {
+    for (int d = -1; d < 3; ++d) {
+        const auto& src = d < 0 ? coarse.pressure : coarse.flux[d];
+        auto& temp = d < 0 ? buffer.pressure : buffer.flux[d];
+        auto& dst = d < 0 ? fine.pressure : fine.flux[d];
+        const auto region = d < 0 ? patch : amrex::surroundingNodes(patch, d);
+        const auto valid = d < 0 ? domain : amrex::surroundingNodes(domain, d);
+        temp.ParallelCopy(src, 0, 0, 1, 0, temp.nGrow(), period);
+        for (amrex::MFIter it(dst); it.isValid(); ++it) {
+            const auto box = it.fabbox() & valid;
+            if (region.contains(box))
                 continue;
-            }
-            const auto coarse_values = buffer.flux[d].const_array(it);
-            const auto fine_values = fine.flux[d].array(it);
-            const auto metrics = mesh.metrics(1).view(it);
-            amrex::ParallelFor(it.fabbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                const IntVect fine_index(i, j, k);
-                if (!region.contains(fine_index)) {
-                    fine_values(fine_index) = split(metrics, coarse_values, fine_index, d);
+            const auto input = temp.const_array(it);
+            const auto output = dst.array(it);
+            const Axes axes{mesh.metrics(1).view(it), cells, periodic};
+            amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect p(i, j, k);
+                if (!region.contains(p)) {
+                    output(p) = d < 0 ? axes.pressure(input, p) : axes.split(input, p, d);
                 }
             });
         }
     }
 }
-
 } // namespace avwis

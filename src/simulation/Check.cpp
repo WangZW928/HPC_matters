@@ -65,7 +65,11 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
     if (mesh.finestLevel() > 0) {
         counts[0] -= mesh.covered().numPts();
         for (int d = 0; d < 3; ++d) {
-            counts[d + 1] -= surroundingNodes(mesh.covered(), d).numPts();
+            auto covered = surroundingNodes(mesh.covered(), d);
+            if (mesh.Geom(0).isPeriodic(d) && mesh.covered().smallEnd(d) == 0) {
+                covered.growHi(d, -1); // The two periodic end faces share one owner.
+            }
+            counts[d + 1] -= covered.numPts();
         }
     }
     const auto result = data.value(ops);

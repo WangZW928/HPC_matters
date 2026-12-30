@@ -1,10 +1,10 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。尚未接入物理时间推进。**
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [层流通道试点](ROADMAP.md#首个试点)已在研究目录实现单层显式推进和压力投影，两个安装入口仍只做启动检查。
 
 ## 编译和启动
 
-使用 C++17 和已安装的三维双精度 AMReX。将 `AMREX_PREFIX` 指向安装前缀。CMake 至少为 3.20，且须满足所选 AMReX 包的要求。串行、MPI 或 CUDA 由该安装决定。不同后端使用独立构建目录，详见[构建与测试](DEVELOPMENT.md#构建与后端选择)。
+使用 C++17 和已安装的三维双精度 AMReX。默认构建包含研究测试，需要 AMReX 启用 `AMReX_LINEAR_SOLVERS`。将 `AMREX_PREFIX` 指向安装前缀。CMake 至少为 3.20，且须满足所选 AMReX 包的要求。串行、MPI 或 CUDA 由该安装决定。不同后端使用独立构建目录，详见[构建与测试](DEVELOPMENT.md#构建与后端选择)。
 
 ```bash
 cmake -S . -B build/check -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$AMREX_PREFIX"
@@ -12,6 +12,7 @@ cmake --build build/check --parallel 4
 ctest --test-dir build/check --output-on-failure --no-tests=error
 build/check/avwis_mesh --check cases/startup/inputs
 build/check/avwis --check cases/startup/inputs
+ctest --test-dir build/check -V -R '^channel$'
 ```
 
 [输入示例](cases/startup/inputs)将单位立方体划分为 16 × 12 × 8 个单元，x、z 周期。`avwis_mesh` 应报告 4 个 Box 和 1,536 个单元。`avwis` 还应报告 `pressure_cells=1536 faces=1536,1664,1536`。y 方向两端各有独立边界面。两个入口均只执行启动检查，不生成流场文件。
@@ -60,7 +61,7 @@ tools/            开发与验收工具
 | [开发与验收](DEVELOPMENT.md) | AMReX 复用、试验与独立验证、HDF5 续算、并行成本和现有检查范围 |
 | [迁移路线与验证依据](ROADMAP.md) | 首个试点、23 项迁移任务、清单外的原版能力和已有误差记录 |
 
-[迁移清单](migration.toml) · [首个试点提案](plans/laminar_channel.toml) · [开发分工和评审规则](AGENTS.md)
+[迁移清单](migration.toml) · [首个试点计划](plans/laminar_channel.toml) · [开发分工和评审规则](AGENTS.md)
 
 ## 查看进度
 
@@ -86,7 +87,7 @@ python3 tools/regress.py --serial "$SERIAL_PREFIX" --mpi "$MPI_PREFIX"
 1. **确定要保留的行为。** 从清单选一个标识，在 `plans/<id>.toml` 填写[计划](templates/plan.toml)。明确工况、时间层、状态、资源预算和退出条件。评估沿用、适配、重新实现或停止支持的代价。
 2. **独立确定验收条件。** 在 `oracles/<id>.toml` 按[判据模板](templates/oracle.toml)逐项定义参照、测量方法、单位、比较符和限值。将判据和验收测试与求解器实现分开提交和评审。没有可靠参照时保留未决状态。
 3. **在独立工作树验证候选。** 用固定提交运行旧版，在相同输入与物理时刻测量新版。旧版用于比较行为。解析解、独立离散或实验数据用于判断正确性。若旧版存在偏差，先写明预期差异和独立判据，再决定保留何种行为。每次开发自检后，另开只读会话做[独立 AI 审查](DEVELOPMENT.md#独立-ai-审查)，由原会话核实、修复并复测。
-4. **按用途保留证据。** 在计划的 `inputs` 登记源码、构建设置、算例及测试脚本。`startup`、`mesh_state` 和 `boundary` 的候选测量由上面的回归命令产生。正式交付和未接入自动回归的候选仍按[记录格式](templates/evidence.json)保留归档索引。对固定提交执行 `python3 tools/gate.py --fingerprint <id>`，记录完整提交号及实测值。工具会取回该提交的计划、判据和输入重算指纹，再核对当前版本。
+4. **按用途保留证据。** 在计划的 `inputs` 登记源码、构建设置、算例及测试脚本。`@core` 展开为[共享文件清单](plans/inputs/core.toml)，新增文件仍需逐项登记。`startup`、`mesh_state` 和 `boundary` 的候选测量由上面的回归命令产生。正式交付和未接入自动回归的候选仍按[记录格式](templates/evidence.json)保留归档索引。对固定提交执行 `python3 tools/gate.py --fingerprint <id>`，记录完整提交号及实测值。工具会取回该提交的计划、判据和输入重算指纹，再核对当前版本。
 5. **逐项切换。** 复核证据、旧版差异、兼容范围和回退方法后，在计划的 `decision` 写明裁决。只有获准支持的范围才切换到 `dev`。其他用户继续使用 `main`。退出时先归档证据、移走失效实现，再保留标为 `retired` 的计划与归档索引。
 
 ### 什么情况下可以通过

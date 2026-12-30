@@ -37,7 +37,7 @@
 
 类型用 `PascalCase`，函数、变量和枚举值用 `snake_case`，私有数据成员以 `_` 结尾。网格下标可用 `i`、`j`、`k`，跨越多个计算阶段的量应写明物理含义，如 `outward_flux`。浮点常量写成 `0.0`、`0.5`、`1.0e-12`。命名和常量写法由代码审查核对。
 
-本次排版使用 clang-format 23.1.1。在仓库根目录运行下列命令检查 Git 跟踪的源码。整理单个文件可运行 `clang-format -i src/state/FlowState.cpp`。
+持续集成使用 clang-format 23.1.1。在仓库根目录运行下列命令检查 Git 跟踪的源码。整理单个文件可运行 `clang-format -i src/state/FlowState.cpp`。
 
 ```bash
 git ls-files -z -- '*.cpp' '*.H' '*.h' '*.hpp' '*.cu' '*.cuh' |
@@ -107,13 +107,13 @@ git ls-files -z -- '*.cpp' '*.H' '*.h' '*.hpp' '*.cu' '*.cuh' |
 | `experiments/` | 按课题隔离未决试验，也可另开工作树。正式构建不依赖试验目录。 |
 | `build/`、`runs/` | 本地构建产物与运行输出，按需生成，Git 忽略这两个目录。 |
 
-新增算例时先核对已有参数和用户函数能否表达工况。需要通用能力时，将实现放入对应的共享模块，将可重复的检查放入 `tests/`。以拟议的层流通道试点为例，`cases/` 给出拉伸参数和流动工况，`tests/integration/` 比较三档网格上速度、流量和壁面剪应力的解析误差，`oracles/` 保存通过阈值。计划、判据和证据沿用同一能力标识，见[迁移流程](README.md#如何从-main-接回一项能力)。
+新增算例时先核对已有参数和用户函数能否表达工况。需要通用能力时，将实现放入对应的共享模块，将可重复的检查放入 `tests/`。层流通道研究测试在 [check_channel.py](tests/integration/check_channel.py) 核对三档网格和周期制造解。研究结果与候选验收分开记录。计划、判据和证据沿用同一能力标识，见[迁移流程](README.md#如何从-main-接回一项能力)。
 
 在空目录中用零字节、非可执行的普通 `.gitkeep` 保留路径。加入首个受版本控制的实际文件时移除该目录的占位文件。新增模块时同步更新本节，说明它接收哪些数据、负责哪项决定以及复用哪些已有能力。
 
 ### 构建与后端选择
 
-顶层 [CMakeLists.txt](CMakeLists.txt) 构建共享静态库 `avwis_core` 和两个可执行文件。需要带 AmrCore 的三维 FP64 AMReX。首轮使用 26.04，后端跟随安装包，尚不依赖 HDF5 或线性求解组件。以下命令从已有 AMReX 源码构建独立的 CPU 依赖。将 `AMREX_SRC` 指向源码目录，串行取 `OFF`，MPI 取 `ON`。
+顶层 [CMakeLists.txt](CMakeLists.txt) 构建共享静态库 `avwis_core` 和两个可执行文件。需要带 AmrCore 的三维 FP64 AMReX。首轮使用 26.04，后端跟随安装包，测试程序 `test_channel` 需要 MLMG。两个安装入口均不依赖 HDF5。以下命令从已有 AMReX 源码构建独立的 CPU 依赖。将 `AMREX_SRC` 指向源码目录，串行取 `OFF`，MPI 取 `ON`。
 
 ```bash
 for mpi in OFF ON; do
@@ -121,7 +121,7 @@ for mpi in OFF ON; do
     cmake -S "$AMREX_SRC" -B "build/deps-$mpi" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$prefix" -DAMReX_SPACEDIM=3 -DAMReX_PRECISION=DOUBLE \
         -DAMReX_MPI="$mpi" -DAMReX_FORTRAN=OFF -DAMReX_AMRLEVEL=OFF \
-        -DAMReX_PARTICLES=OFF -DAMReX_LINEAR_SOLVERS=OFF
+        -DAMReX_PARTICLES=OFF -DAMReX_LINEAR_SOLVERS=ON -DAMReX_LINEAR_SOLVERS_INCFLO=OFF -DAMReX_LINEAR_SOLVERS_EM=OFF
     cmake --build "build/deps-$mpi" --target install --parallel 4
     cmake -S . -B "build/check-$mpi" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release
     cmake --build "build/check-$mpi" --parallel 4
@@ -129,11 +129,11 @@ for mpi in OFF ON; do
 done
 ```
 
-运行 CTest 需要 Python 3.7 以上版本。各构建都执行 `startup`、`startup_cli` 和 `mesh_state`。启用 MPI 的 CPU 和 CUDA 构建另执行双进程 `startup_mpi` 和 `mesh_state_mpi`。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
+运行 CTest 需要 Python 3.7 以上版本。各构建都执行启动、网格、边界和通道回归。MPI 构建另跑双进程，CPU MPI 增加四进程边界回归。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
 
 ### 启动检查的范围
 
-两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。未识别的 `avwis.*`、无前缀键及拼错的命名空间会被拒绝。`amr.*`、`mlmg.*`、`tiny_profiler.*`、`fab.*` 等[已登记的 AMReX 命名空间](src/config/Inputs.cpp)可由子系统稍后读取，检查通过不保证这些参数已生效。
+两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。两个入口均拒绝此时仍未读取的输入，包括未使用的 `amr.*`、`geometry.*` 和 `mlmg.*`。已有消费者的运行时参数如 `amrex.verbose=0` 可继续使用。
 
 **并行失败处理。** 输入解析、坐标检查等局部阶段结束时，所有进程共同决定是否继续。已通过广播或归约确认的错误可共同退出。进入试算后各进程用成功标记决定接受或回退。若回调意外抛出局部异常，其他进程可能已在不同的通信中，程序会报告出错进程并终止整个作业。启动参数不一致时在解析环境参数之前终止。
 
@@ -146,10 +146,10 @@ done
 | `avwis.origin`、`avwis.length` | 解析网格的三向起点和正长度，默认从原点起、各长 1。 |
 | `avwis.stretch`、`avwis.shear` | 解析网格的三向拉伸系数和一个斜切系数，默认均为 0。每个拉伸系数的绝对值须小于 1。 |
 | `avwis.grid_file`、`avwis.reference_length` | 文件网格必填路径，相对路径从启动目录起算。坐标除以正参考长度，默认除以 1。 |
-| `avwis.refine_lo`、`avwis.refine_hi` | 默认单层。指定时给出三向从 0 开始的粗单元下标，含下界、不含上界。各向至少留一个粗单元与域边界隔开。 |
-| `avwis.velocity`、`avwis.pressure` | 初始笛卡尔速度三分量和除以密度的压力，默认静止、零压。按[控制体和通量](NUMERICS.md#控制体和通量)使用同一套单位。`avwis_mesh` 只检查网格。 |
+| `avwis.refine_lo`、`avwis.refine_hi` | 默认单层。指定时给出三向从 0 开始的粗单元下标，含下界、不含上界。可贴 `wall` 或 `slip` 面，周期方向可贯穿两端。其余边界至少隔一个粗单元。 |
+| `avwis.velocity`、`avwis.pressure` | 初始笛卡尔速度三分量和除以密度的压力，默认静止、零压。按[控制体和通量](NUMERICS.md#控制体和通量)使用同一套单位。两个入口都检查壁速的切向性。只有 `avwis` 分配流场、核算实际开口收支。 |
 
-**从哪里取得坐标。** `analytic` 先对每个方向的归一化坐标 $t=i/N$ 取 $t+a\sin(2\pi t)/(2\pi)$，再乘长度、加起点。最后将 $x$ 平移 $\mathrm{shear}\,(y-y_0)$。`xyz` 用原版 `xyz.dat` 的三个节点数和三组坐标三元组，依次取第一、二、三列。两种网格都用一维坐标数组。一个内部矩形区域可沿各向加密两倍，解析网格重采样映射，轴坐标文件在相邻节点间插入中点。
+**从哪里取得坐标。** `analytic` 先对每个方向的归一化坐标 $t=i/N$ 取 $t+a\sin(2\pi t)/(2\pi)$，再乘长度、加起点。最后将 $x$ 平移 $\mathrm{shear}\,(y-y_0)$。`xyz` 用原版 `xyz.dat` 的三个节点数和三组坐标三元组，依次取第一、二、三列。两种网格都用一维坐标数组。一个矩形区域可沿各向加密两倍，解析网格重采样映射，轴坐标文件在相邻节点间插入中点。
 
 `grid` 和 `binary` 读单块 `grid.dat`，只支持单层。文件头依次为 1 和三向节点数，再顺序存放整组 X、Y、Z，i 变化最快。二进制采用本机字节序、32 位整数和 FP64，无记录分隔符。每个方向的节点数都比单元数多 1。周期端面应相差固定平移。检查时分开考虑各分量的坐标跨度和文件端点的舍入误差。当前由 I/O 进程暂存至多 $2^{21}$ 个节点，分发后各进程只保留本地 Box 所需的节点与度量。大文件并行读入、多块连接和 HDF5 尚未接入。
 
@@ -170,11 +170,11 @@ done
 | `pressure` | 必填同名面的 `.pressure` | 保留当前面流率，指定面压力。尚未接入投影 |
 | `extrapolate` | 未设置时沿用这一项 | 保留当前面流率，向外常值延拓 |
 
-`inflow` 和 `outflow` 是所有物理面上流入和流出量的正值之和。`boundary_net` 是流出减流入。`outlet_correction` 是沿出口外法向的速度修正。所有面流率都受约束时，程序检查总量相容性。`max_net_flux` 单独检查单元净流出，速度和压力偏差仍以输入的常量初场为参照。
+`inflow` 和 `outflow` 是所有物理面上流入和流出量的正值之和。`boundary_net` 是流出减流入。`outlet_correction` 是沿出口外法向的累计速度修正。出流降到零的面不再参与负修正。所有面流率都受约束时，程序检查总量相容性。`max_net_flux` 单独检查单元净流出，速度和压力偏差仍以输入的常量初场为参照。
 
-**试算期间的读取顺序。** `FlowState(mesh, inputs)` 引用固定网格。各进程按同一顺序调用 `begin_trial(dt, pressure_time)`，只编辑 `trial(lev)` 的有效区。阶段间要读邻域时，先集体调用 `refresh_trial()`。成功后可读取主场邻域和 `trial_velocity(lev)`。再次获取可写视图或改写有效区后，需重新刷新。
+**试算期间的读取顺序。** `FlowState(mesh, inputs)` 引用固定网格。各进程按同一顺序调用 `begin_trial(dt, pressure_time)`，用 `edit_trial(lev)` 编辑有效区，`trial(lev)` 只读。默认复制主场有效区，`TrialStart::overwrite` 要求调用方完整写入压力和所有面流率。阶段间要读邻域时，先集体调用 `refresh_trial()`。成功后可读取主场邻域和 `trial_velocity(lev)`。可写视图在刷新或结束时失效。继续修改必须重新取得可写视图。
 
-`finish_trial(local_success)` 在接受前再次检查主场并重建邻域。任一进程拒绝、边界不相容，或压力、面流率、中心速度及其邻域出现非有限值时，全体回退。接受后轮换当前、前一步和候选缓冲，每份快照保留自己的时刻、面条件和流量收支。当前和候选中心速度各用一份三分量缓存，首次使用时分配，接受时交换。拒步不会改写已取得的 `velocity(lev)` 视图。
+`finish_trial(local_success)` 汇总各进程的接受和刷新状态。所有进程都已刷新且没有重新编辑时直接接受。同步前的主场检查可通过集体调用 `check_intermediate_values(false)` 关闭，发布前的全场有限性检查始终保留。任一进程拒绝、边界不相容，或压力、面流率、中心速度及其邻域出现非有限值时，全体回退。接受后轮换当前、前一步和候选缓冲，每份快照保留自己的时刻、面条件和流量收支。当前和候选中心速度各用一份三分量缓存，首次使用时分配，接受时交换。拒步不会改写已取得的 `velocity(lev)` 视图。
 
 需要随时间变化的整面数据时，可向构造函数传入 [`BoundaryFunction`](src/conditions/Boundary.H)。I/O 进程用面序号、原始设置、速度时刻和压力时刻调用纯函数，再广播结果。函数可更新壁速、入口速度或给定压力。空间剖面和前驱切面回放待接入。
 
@@ -236,7 +236,7 @@ $$
 
 ## 独立验收与持续集成
 
-[现有工作流](.github/workflows/dev.yml)对面向 `dev` 的推送和合并请求分别运行记录检查及 CPU 回归。后者按版本和构建选项缓存 AMReX，重编应用和测试，运行串行、MPI 双进程和串行 ASan/UBSan。实际判定逻辑见 [gate.py](tools/gate.py)，本地使用方法见[仓库首页](README.md#查看进度)。
+[现有工作流](.github/workflows/dev.yml)对面向 `dev` 的推送和合并请求分别运行记录检查及 CPU 回归。后者按版本和构建选项缓存 AMReX，重编应用和测试，运行串行、MPI 双进程和四进程边界测试。串行与 MPI 调试构建在应用及模板代码中开启 AMReX 断言、数组边界检查和 ASan/UBSan。预编译的 AMReX 库沿用发布配置。MPI 测试关闭进程退出时的泄漏检查。实际判定逻辑见 [gate.py](tools/gate.py)，本地使用方法见[仓库首页](README.md#查看进度)。
 
 | 判据组 | 回答的问题 | 例子 |
 |---|---|---|
@@ -261,6 +261,6 @@ python3 tests/integration/check_mesh_state.py --only smr build/check/avwis build
 
 **变更范围。** 实现与 `tests/`、判据、检查器、工作流或治理约定分批评审。检查器分别读取提交树和暂存树。只有登记了测试、实现及数值验证判据的研究项可以先提交被测代码。新增研究实现不能据此宣称通过。
 
-**架构与工作量。** [源码扫描](tools/arch_guard.py)拒绝带 experimental 名称的布尔或枚举开关，以及推进、投影和传递函数中的显式 BoxIterator。文件与函数长度、布尔声明数量及可能的热路径分配只提示复核。词法扫描会漏掉包装函数和宏，不代替性能测量。压力投影进入候选时须按同一固定问题、残差标准及初猜测量 $32^3$、$64^3$ 的 `iterations_32` 和 `iterations_64`。检查器从原始计数计算 `iteration_growth`，与该问题事先登记的上限比较。尚无投影求解器或实测迭代数。
+**架构与工作量。** [源码扫描](tools/arch_guard.py)拒绝带 experimental 名称的布尔或枚举开关，以及推进、投影和传递函数中的显式 BoxIterator。文件与函数长度、布尔声明数量及可能的热路径分配只提示复核。词法扫描会漏掉包装函数和宏，不代替性能测量。压力投影进入候选时须按同一固定问题、残差标准及初猜测量 $32^3$、$64^3$ 的 `iterations_32` 和 `iterations_64`。检查器从原始计数计算 `iteration_growth`，与该问题事先登记的上限比较。研究测试单独报告周期投影的原始迭代数。回归指标默认非负，带符号的实测量在判据中声明 `signed = true`。
 
 **当前边界。** CUDA 编译与实跑、跨节点扩展、长时统计和物理基准按设备及算例单独验证。正式交付需要独立复核证据，并在托管端保护判据及必过检查。

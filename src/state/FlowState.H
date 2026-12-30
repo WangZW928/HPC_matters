@@ -6,9 +6,16 @@ namespace avwis {
 
 struct LevelFields {
     LevelFields(const amrex::BoxArray& cells, const amrex::DistributionMapping& owners, int ghosts,
-                int pressure_extra = 0);
+                int flux_extra = 0);
     amrex::MultiFab pressure;
     std::array<amrex::MultiFab, 3> flux;
+};
+
+struct SlipData {
+    bool initialized = false;
+    std::vector<int> index;
+    amrex::MultiFab values;
+    void prepare(const Hierarchy&, int, const Boundary&, const amrex::MultiFab&);
 };
 
 struct Clock {
@@ -34,10 +41,14 @@ private:
 };
 
 // The immutable mesh outlives the state. Views expire at the next accepted step.
+enum class TrialStart { copy_valid, overwrite };
+using InitialField = void (*)(const Hierarchy&, int, LevelFields&);
+
 class FlowState {
 public:
     FlowState(const Hierarchy& mesh, Point velocity, double pressure, int ghosts = 1,
-              Boundary boundary = {}, BoundaryFunction profile = nullptr);
+              Boundary boundary = {}, BoundaryFunction profile = nullptr,
+              InitialField seed = nullptr);
     FlowState(const Hierarchy& mesh, const Inputs& in, BoundaryFunction profile = nullptr)
         : FlowState(mesh, in.velocity, in.pressure, 1, in.boundary, profile)
     {}
@@ -47,8 +58,11 @@ public:
     const amrex::MultiFab& velocity(int lev) const { return velocity_.at(lev); }
 
     // All ranks enter together. Only the trial can be edited.
-    void begin_trial(double dt, double pressure_time);
-    LevelFields& trial(int lev);
+    void begin_trial(double dt, double pressure_time, TrialStart start = TrialStart::copy_valid);
+    // A mutable view expires on refresh or finish. Reacquire before editing.
+    LevelFields& edit_trial(int lev);
+    const LevelFields& trial(int lev) const;
+    void check_intermediate_values(bool enable);
     bool refresh_trial(); // Refresh after a stage edits valid data.
     const amrex::MultiFab& trial_velocity(int lev) const;
     bool finish_trial(bool local_success);
@@ -60,6 +74,8 @@ private:
     BoundaryFunction profile_;
     std::unique_ptr<Snapshot> current_, previous_, spare_;
     std::unique_ptr<LevelFields> restricted_;
+    std::vector<SlipData> slip_;
+    bool check_intermediate_ = true;
     bool active_ = false;
     bool prepared_ = false;
 
@@ -67,7 +83,6 @@ private:
     Velocities velocity_, trial_velocity_;
 
     const char* synchronize(Snapshot& state, Velocities& velocity);
-    bool finite(const Snapshot& state, const Velocities* velocity = nullptr) const;
 };
 
 } // namespace avwis

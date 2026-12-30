@@ -31,7 +31,11 @@ void read(const amrex::ParmParse& pp, const char* key, std::array<T, N>& values,
             values[d] = word;
         } else {
             const auto end = word.data() + word.size();
-            const auto result = std::from_chars(word.data(), end, values[d]);
+            const auto first = word.data() + (!word.empty() && word[0] == '+');
+            if (first != word.data() && first != end && *first == '-') {
+                throw std::invalid_argument(std::string("invalid number for avwis.") + key);
+            }
+            const auto result = std::from_chars(first, end, values[d]);
             if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(values[d])) {
                 throw std::invalid_argument(std::string("invalid number for avwis.") + key);
             }
@@ -118,10 +122,11 @@ void validate(const Inputs& in, bool refine)
             throw std::invalid_argument("avwis.length must be positive and abs(avwis.stretch) < 1");
         }
         if (refine
-            && (in.refine_lo[d] < 1 || in.refine_hi[d] >= n
+            && (in.refine_lo[d] < 0 || in.refine_hi[d] > n
+                || (in.periodic[d] && ((in.refine_lo[d] == 0) != (in.refine_hi[d] == n)))
                 || in.refine_lo[d] >= in.refine_hi[d])) {
             throw std::invalid_argument(
-                "avwis.refine_lo/hi must enclose a nonempty interior patch");
+                "avwis.refine_lo/hi must enclose a nonempty interior patch or span both periodic ends");
         }
     }
     if (refine) {
@@ -171,26 +176,25 @@ Inputs read_inputs()
     } else {
         throw std::invalid_argument("unknown avwis.grid_format");
     }
+    validate(in, refine);
     read_boundary(pp, in);
-    // ParmParse returns "name = values". AMReX subsystems may consume their
-    // own names after this phase, including after the mesh is constructed.
-    // Reserve the AMReX namespaces we delegate to. Unknown prefixes must
-    // not hide misspelled AVWiS overrides.
-    constexpr std::string_view deferred[] = {
-        "amr",    "amrex", "mlmg",     "tiny_profiler", "blprofiler",
-        "device", "fab",   "fabarray", "geometry",      "DistributionMapping",
-        "vismf",  "plot",  "eb2",      "particles",     "integration",
-        "sensei"};
-    for (const auto& entry : amrex::ParmParse::getUnusedInputs()) {
-        const auto key = entry.substr(0, entry.find_first_of(" =\t"));
-        const auto dot = key.find('.');
-        const auto ns = key.substr(0, dot);
-        if (dot == std::string::npos || dot + 1 == key.size()
-            || std::find(std::begin(deferred), std::end(deferred), ns) == std::end(deferred)) {
-            throw std::invalid_argument("unknown input: " + entry);
+    if (refine) {
+        for (int side = 0; side < 6; ++side) {
+            const int d = side / 2;
+            const auto kind = in.boundary[side].kind;
+            const bool touches = side % 2 ? in.refine_hi[d] == in.cells[d] : in.refine_lo[d] == 0;
+            if (touches && !in.periodic[d] && kind != BoundaryKind::wall
+                && kind != BoundaryKind::slip) {
+                throw std::invalid_argument(
+                    "refinement may touch only walls, slip or paired periodic ends");
+            }
         }
     }
-    validate(in, refine);
+    // Both entry points own the hierarchy. A namespace alone is no evidence
+    // that an option has a consumer in this build.
+    for (const auto& entry : amrex::ParmParse::getUnusedInputs()) {
+        throw std::invalid_argument("unknown input: " + entry);
+    }
     return in;
 }
 

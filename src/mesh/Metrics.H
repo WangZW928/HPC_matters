@@ -23,6 +23,12 @@ struct MetricView {
         return {a(p, 0), a(p, 1), a(p, 2)};
     }
 
+    AMREX_GPU_HOST_DEVICE static double norm(V a) noexcept
+    {
+        const double scale = amrex::max(std::abs(a[0]), amrex::max(std::abs(a[1]), std::abs(a[2])));
+        return scale == 0.0 ? 0.0 : scale * (a / scale).vectorLength();
+    }
+
     AMREX_GPU_HOST_DEVICE V node(I p) const noexcept
     {
         if (nodes) {
@@ -42,6 +48,7 @@ struct MetricView {
 
     AMREX_GPU_HOST_DEVICE double width(int d, I p) const noexcept
     {
+        AMREX_ALWAYS_ASSERT(!nodes && axis[d] != nullptr);
         return axis[d][p[d] + 1] - axis[d][p[d]];
     }
 
@@ -87,6 +94,7 @@ public:
             const amrex::BoxArray& boxes, const amrex::DistributionMapping& owners,
             const amrex::Geometry& geom, const amrex::Box& covered);
 
+    bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
     MetricView view(const amrex::MFIter& it) const;
     const MeshQuality& quality() const { return quality_; }
 

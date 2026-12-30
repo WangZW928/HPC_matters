@@ -1,0 +1,6 @@
+avwis.n_cell = 8 16 8
+avwis.periodic = 1 0 1
+avwis.max_grid_size = 8
+avwis.stretch = 0 0.35 0
+avwis.bc.ylo = wall
+avwis.bc.yhi = wall
