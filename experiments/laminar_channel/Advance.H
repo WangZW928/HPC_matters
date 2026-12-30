@@ -4,7 +4,7 @@
 
 namespace avwis::channel {
 constexpr double viscosity = 0.01;
-constexpr double dt = 1.e-4;
+constexpr double dt = 1.0e-4;
 
 // Positive inward derivative, no slip at x=0, center samples at x=a,b.
 AMREX_GPU_HOST_DEVICE inline double wall_gradient(double a, double b, double ua, double ub) noexcept

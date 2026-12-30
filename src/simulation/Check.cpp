@@ -6,18 +6,19 @@
 
 namespace avwis {
 
+using amrex::IntVect;
+
 void check_simulation(const Inputs& inputs, std::ostream& report)
 {
-    using namespace amrex;
     Hierarchy mesh(inputs);
     mesh.describe(report);
     FlowState state(mesh, inputs);
 
-    Long counts[4]{};
-    const RealVect expected(inputs.velocity[0], inputs.velocity[1], inputs.velocity[2]);
+    amrex::Long counts[4]{};
+    const amrex::RealVect expected(inputs.velocity[0], inputs.velocity[1], inputs.velocity[2]);
     const double initial_pressure = inputs.pressure;
-    ReduceOps<ReduceOpMax, ReduceOpMax, ReduceOpMax> ops;
-    ReduceData<double, double, double> data(ops);
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double, double, double> data(ops);
     using Result = decltype(data)::Type;
     for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
         const auto& fields = state.current().level(lev);
@@ -28,7 +29,7 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
         }
         for (int d = 0; d < 3; ++d) {
             const auto& face = fields.flux[d];
-            const auto layout = convert(pressure.boxArray(), IntVect::TheDimensionVector(d));
+            const auto layout = amrex::convert(pressure.boxArray(), IntVect::TheDimensionVector(d));
             if (!face.ok() || face.nComp() != 1 || face.boxArray() != layout) {
                 amrex::Abort("Invalid face flux layout");
             }
@@ -36,18 +37,19 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
             counts[d + 1] += mask->sum(0, 0, true);
         }
         const auto& velocity = state.velocity(lev);
-        for (MFIter it(pressure); it.isValid(); ++it) {
+        for (amrex::MFIter it(pressure); it.isValid(); ++it) {
             counts[0] += it.validbox().numPts();
             const auto p = pressure.const_array(it);
             const auto u = velocity.const_array(it);
-            GpuArray<Array4<const double>, 3> q;
+            amrex::GpuArray<amrex::Array4<const double>, 3> q;
             for (int d = 0; d < 3; ++d) {
                 q[d] = fields.flux[d].const_array(it);
             }
             ops.eval(
                 it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
                     const IntVect cell(i, j, k);
-                    double net_flux = 0.0, velocity_error = 0.0;
+                    double net_flux = 0.0;
+                    double velocity_error = 0.0;
                     for (int d = 0; d < 3; ++d) {
                         net_flux += q[d](cell + IntVect::TheDimensionVector(d)) - q[d](cell);
                         const double scale = amrex::max(1.0, std::abs(expected[d]));
@@ -61,11 +63,11 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
         }
     }
 
-    ParallelDescriptor::ReduceLongSum(counts, 4);
+    amrex::ParallelDescriptor::ReduceLongSum(counts, 4);
     if (mesh.finestLevel() > 0) {
         counts[0] -= mesh.covered().numPts();
         for (int d = 0; d < 3; ++d) {
-            auto covered = surroundingNodes(mesh.covered(), d);
+            auto covered = amrex::surroundingNodes(mesh.covered(), d);
             if (mesh.Geom(0).isPeriodic(d) && mesh.covered().smallEnd(d) == 0) {
                 covered.growHi(d, -1); // The two periodic end faces share one owner.
             }
@@ -74,7 +76,7 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
     }
     const auto result = data.value(ops);
     double maxima[]{amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result)};
-    ParallelDescriptor::ReduceRealMax(maxima, 3);
+    amrex::ParallelDescriptor::ReduceRealMax(maxima, 3);
 
     const auto& budget = state.current().budget();
     report << " ghost_width=1 inflow=" << budget.inflow << " outflow=" << budget.outflow

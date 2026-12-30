@@ -13,7 +13,6 @@
 namespace avwis {
 namespace {
 
-namespace pd = amrex::ParallelDescriptor;
 using Values = amrex::Vector<double>;
 
 // Width of the bin for a stored FP64 value, using the wider side at powers of two.
@@ -31,11 +30,13 @@ void verify_seams(const Inputs& in, const Values& xyz, std::size_t count)
     if (in.periodic == Index{}) {
         return;
     }
-    const int nx = in.cells[0] + 1, ny = in.cells[1] + 1;
+    const int nx = in.cells[0] + 1;
+    const int ny = in.cells[1] + 1;
     const int stride[] = {1, nx, nx * ny};
     // Roundoff in a periodic mapping (e.g. sin(2*pi)) is tied to its
     // coordinate scale even where both seam values are nominally zero.
-    double tolerance[3]{}, factor[3]{};
+    double tolerance[3]{};
+    double factor[3]{};
     for (int c = 0; c < 3; ++c) {
         const auto* x = xyz.data() + c * count;
         const auto range = std::minmax_element(x, x + count);
@@ -56,12 +57,14 @@ void verify_seams(const Inputs& in, const Values& xyz, std::size_t count)
             // Intersect the displacement intervals of all pairs. Subtract a
             // common shift first to resolve small differences on large grids.
             const double shift = factor[c] * x[offset] - factor[c] * x[0];
-            double lo = -std::numeric_limits<double>::infinity(), hi = -lo;
+            double lo = -std::numeric_limits<double>::infinity();
+            double hi = -lo;
             for (std::size_t p = 0; p < count; ++p) {
                 if (p / stride[d] % (in.cells[d] + 1) != 0) {
                     continue;
                 }
-                const double a = factor[c] * x[p], b = factor[c] * x[p + offset];
+                const double a = factor[c] * x[p];
+                const double b = factor[c] * x[p + offset];
                 const double delta = b - a;
                 const double residual = delta - shift;
                 const double radius = 0.5 * (spacing(a) + spacing(b) + tolerance[c]);
@@ -163,19 +166,23 @@ Values read_coordinates(const Inputs& in)
     }
     Values data;
     std::string error;
-    if (pd::IOProcessor()) {
+    if (amrex::ParallelDescriptor::IOProcessor()) {
         try {
             read_legacy(in, data);
         } catch (const std::invalid_argument& e) {
             error = e.what();
         }
     }
-    amrex::BroadcastString(error, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
+    amrex::BroadcastString(error, amrex::ParallelDescriptor::MyProc(),
+                           amrex::ParallelDescriptor::IOProcessorNumber(),
+                           amrex::ParallelDescriptor::Communicator());
     if (!error.empty()) {
         throw CollectiveError(error);
     }
     if (in.grid_format == "xyz") {
-        amrex::BroadcastArray(data, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
+        amrex::BroadcastArray(data, amrex::ParallelDescriptor::MyProc(),
+                              amrex::ParallelDescriptor::IOProcessorNumber(),
+                              amrex::ParallelDescriptor::Communicator());
     }
     return data;
 }
@@ -185,9 +192,10 @@ namespace {
 void distribute(const Values& values, const amrex::Box& domain, amrex::MultiFab& nodes)
 {
     amrex::BoxArray full(amrex::surroundingNodes(domain));
-    amrex::DistributionMapping root(amrex::Vector<int>{pd::IOProcessorNumber()});
+    amrex::DistributionMapping root(
+        amrex::Vector<int>{amrex::ParallelDescriptor::IOProcessorNumber()});
     amrex::MultiFab staging(full, root, 3, 0);
-    if (pd::IOProcessor()) {
+    if (amrex::ParallelDescriptor::IOProcessor()) {
         amrex::Gpu::copy(
             amrex::Gpu::hostToDevice, values.begin(), values.end(), staging[0].dataPtr());
     }

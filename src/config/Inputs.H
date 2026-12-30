@@ -19,7 +19,9 @@ struct Inputs {
     std::string grid_format = "analytic";
     std::string grid_file;
     double reference_length = 1.0;
-    Index refine_lo{}, refine_hi{}; // Half-open coarse cell range.
+    // Half-open coarse cell range.
+    Index refine_lo{};
+    Index refine_hi{};
     bool refined() const { return refine_hi != Index{}; }
     Point velocity{};
     double pressure = 0.0;

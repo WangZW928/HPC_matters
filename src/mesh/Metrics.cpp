@@ -7,11 +7,15 @@
 
 namespace avwis {
 namespace {
+
 using amrex::IntVect;
 using amrex::RealVect;
 
 struct Quad {
-    RealVect a, b, c, d;
+    RealVect a;
+    RealVect b;
+    RealVect c;
+    RealVect d;
 
     // Same diagonal and winding on both sides of every shared face.
     AMREX_GPU_HOST_DEVICE RealVect area() const noexcept
@@ -113,70 +117,84 @@ void build_mapped(const amrex::MultiFab& mesh_nodes, amrex::MultiFab& mesh_cells
 MeshQuality assess(const Metrics& metrics, const amrex::BoxArray& boxes,
                    const amrex::DistributionMapping& owners, const amrex::Box& covered, int level)
 {
-    using namespace amrex;
-    ReduceOps<ReduceOpSum, ReduceOpMin, ReduceOpMax, ReduceOpMax, ReduceOpMax, ReduceOpMin> ops;
-    ReduceData<double, double, double, double, double, Long> data(ops);
+    amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpMin, amrex::ReduceOpMax, amrex::ReduceOpMax,
+                     amrex::ReduceOpMax, amrex::ReduceOpMin>
+        ops;
+    amrex::ReduceData<double, double, double, double, double, amrex::Long> data(ops);
     using Result = decltype(data)::Type;
-    const Box extent = boxes.minimalBox();
-    constexpr Long no_error = std::numeric_limits<Long>::max();
-    for (MFIter it(boxes, owners); it.isValid(); ++it) {
-        const auto m = metrics.view(it);
+    const amrex::Box extent = boxes.minimalBox();
+    constexpr amrex::Long no_error = std::numeric_limits<amrex::Long>::max();
+    for (amrex::MFIter it(boxes, owners); it.isValid(); ++it) {
+        const auto view = metrics.view(it);
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
-            const IntVect p(i, j, k);
-            const double v = m.volume(p);
+            const IntVect cell(i, j, k);
+            const double volume = view.volume(cell);
             RealVect balance(0.0);
-            double scale = 0.0, longest = 0.0, shortest = std::numeric_limits<double>::max();
+            double scale = 0.0;
+            double longest = 0.0;
+            double shortest = std::numeric_limits<double>::max();
             double skew = 0.0;
-            bool good = Math::isfinite(v) && v > 0.0
-                        && positive_basis(m.row(0, p), m.row(1, p), m.row(2, p));
+            bool good = amrex::Math::isfinite(volume) && volume > 0.0
+                        && positive_basis(view.row(0, cell), view.row(1, cell), view.row(2, cell));
+
             // A large shear can round two distinct axis coordinates to the
             // same physical node, despite positive analytical widths.
-            if (m.nodes || m.shear != 0.0) {
-                good = good && valid_corners(m, p);
+            if (view.nodes || view.shear != 0.0) {
+                good = good && valid_corners(view, cell);
             }
             for (int d = 0; d < 3; ++d) {
                 const auto e = IntVect::TheDimensionVector(d);
-                const RealVect low = m.area(d, p), high = m.area(d, p + e);
+                const RealVect low = view.area(d, cell);
+                const RealVect high = view.area(d, cell + e);
                 balance += high - low;
                 scale += MetricView::norm(low) + MetricView::norm(high);
-                RealVect edge = m.node(p + e) - m.node(p);
-                if (m.nodes) {
-                    const auto a = face(m.nodes, d, p), b = face(m.nodes, d, p + e);
-                    edge = 0.25 * ((b.a - a.a) + (b.b - a.b) + (b.c - a.c) + (b.d - a.d));
+
+                RealVect edge = view.node(cell + e) - view.node(cell);
+                if (view.nodes) {
+                    const auto low_face = face(view.nodes, d, cell);
+                    const auto high_face = face(view.nodes, d, cell + e);
+                    edge = 0.25
+                           * ((high_face.a - low_face.a) + (high_face.b - low_face.b)
+                              + (high_face.c - low_face.c) + (high_face.d - low_face.d));
                 }
                 const double length = MetricView::norm(edge);
                 longest = amrex::max(length, longest);
                 shortest = amrex::min(length, shortest);
-                const RealVect s = 0.5 * (low + high);
-                const double cosine = (edge / length).dotProduct(s / MetricView::norm(s));
-                good = good && Math::isfinite(cosine) && cosine > 0.0;
+                const RealVect mean_area = 0.5 * (low + high);
+                const double cosine =
+                    (edge / length).dotProduct(mean_area / MetricView::norm(mean_area));
+                good = good && amrex::Math::isfinite(cosine) && cosine > 0.0;
                 skew = amrex::max(skew, std::sqrt(amrex::max(0.0, 1.0 - cosine * cosine)));
             }
+
             const double closure = MetricView::norm(balance) / scale;
             const double aspect = longest / shortest;
-            good = good && closure < 1.0e-10 && Math::isfinite(aspect);
-            const bool hidden = covered.contains(p);
-            return {hidden ? 0.0 : v,
-                    hidden ? std::numeric_limits<double>::max() : v,
+            good = good && closure < 1.0e-10 && amrex::Math::isfinite(aspect);
+            const bool hidden = covered.contains(cell);
+            return {hidden ? 0.0 : volume,
+                    hidden ? std::numeric_limits<double>::max() : volume,
                     closure,
                     aspect,
                     skew,
-                    good ? no_error : extent.index(p)};
+                    good ? no_error : extent.index(cell)};
         });
     }
+
     const auto result = data.value(ops);
     auto bad = amrex::get<5>(result);
-    ParallelDescriptor::ReduceLongMin(bad);
+    amrex::ParallelDescriptor::ReduceLongMin(bad);
     if (bad != no_error) {
         std::ostringstream msg;
         msg << "invalid metric on level " << level << " at cell " << extent.atOffset(bad);
         throw CollectiveError(msg.str());
     }
-    double sum = amrex::get<0>(result), minimum = amrex::get<1>(result);
+
+    double sum = amrex::get<0>(result);
+    double minimum = amrex::get<1>(result);
     double maxima[]{amrex::get<2>(result), amrex::get<3>(result), amrex::get<4>(result)};
-    ParallelDescriptor::ReduceRealSum(sum);
-    ParallelDescriptor::ReduceRealMin(minimum);
-    ParallelDescriptor::ReduceRealMax(maxima, 3);
+    amrex::ParallelDescriptor::ReduceRealSum(sum);
+    amrex::ParallelDescriptor::ReduceRealMin(minimum);
+    amrex::ParallelDescriptor::ReduceRealMax(maxima, 3);
     if (!std::isfinite(sum)) {
         throw CollectiveError("nonfinite mesh volume");
     }

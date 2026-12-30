@@ -59,37 +59,45 @@ struct Domain {
     AMREX_GPU_HOST_DEVICE RealVect reflect(const MetricView& metrics, IntVect source, int side,
                                            RealVect u) const noexcept
     {
-        if (kind[side] == BoundaryKind::wall || kind[side] == BoundaryKind::inlet)
+        if (kind[side] == BoundaryKind::wall || kind[side] == BoundaryKind::inlet) {
             return 2.0 * velocity[side] - u;
-        if (kind[side] != BoundaryKind::slip)
+        }
+        if (kind[side] != BoundaryKind::slip) {
             return u;
+        }
         const int d = side / 2;
         source[d] = side % 2 ? extent[d] : 0;
-        const auto a = area(metrics, d, source);
-        const RealVect n = a / MetricView::norm(a);
-        return u - 2.0 * u.dotProduct(n) * n;
+        const auto face_area = area(metrics, d, source);
+        const RealVect normal = face_area / MetricView::norm(face_area);
+        return u - 2.0 * u.dotProduct(normal) * normal;
     }
 
     // Average all distinct compositions. No coordinate axis wins a corner.
     AMREX_GPU_HOST_DEVICE RealVect mirror(const MetricView& metrics, IntVect cell, IntVect source,
                                           RealVect u) const noexcept
     {
-        int sides[3], count = 0;
-        for (int d = 0; d < 3; ++d)
-            if (cell[d] != source[d])
+        int sides[3];
+        int count = 0;
+        for (int d = 0; d < 3; ++d) {
+            if (cell[d] != source[d]) {
                 sides[count++] = 2 * d + (cell[d] >= extent[d]);
-        if (count == 1)
+            }
+        }
+        if (count == 1) {
             return reflect(metrics, source, sides[0], u);
+        }
         RealVect result(0.0);
         for (int a = 0; a < count; ++a) {
-            auto v = reflect(metrics, source, sides[a], u);
+            auto first = reflect(metrics, source, sides[a], u);
             for (int b = 0; b < count; ++b) {
-                if (a == b)
+                if (a == b) {
                     continue;
-                auto w = reflect(metrics, source, sides[b], v);
-                if (count == 3)
-                    w = reflect(metrics, source, sides[3 - a - b], w);
-                result += w / (count == 3 ? 6.0 : 2.0);
+                }
+                auto reflected = reflect(metrics, source, sides[b], first);
+                if (count == 3) {
+                    reflected = reflect(metrics, source, sides[3 - a - b], reflected);
+                }
+                result += reflected / (count == 3 ? 6.0 : 2.0);
             }
         }
         return result;
@@ -107,70 +115,32 @@ amrex::Box interior(const amrex::Geometry& geom)
     return box;
 }
 
-} // namespace
-
-// For a skew slip plane the outermost ghost face may need a velocity
-// two cells beyond its Box. Exchange just the boundary strips, once per fill.
-void SlipData::prepare(const Hierarchy& mesh, int level, const Boundary& bc,
-                       const amrex::MultiFab& u)
+// Interpolate the Cartesian ghost velocities adjacent to a slip face.
+// At a patch edge only one of the two cell centers may be available.
+AMREX_GPU_HOST_DEVICE RealVect slip_velocity(MetricView::Field velocity,
+                                             const amrex::Box& available, IntVect index, int d,
+                                             int donor_index) noexcept
 {
-    if (!initialized) {
-        const auto& boxes = mesh.boxArray(level);
-        const auto& owners = mesh.DistributionMap(level);
-        const auto& geom = mesh.Geom(level);
-        amrex::BoxList strips;
-        amrex::Vector<int> ranks;
-        index.resize(boxes.size(), -1);
-        for (int i = 0; i < boxes.size(); ++i) {
-            const auto box = boxes[i];
-            amrex::Box strip;
-            for (int s = 0; s < 6; ++s) {
-                if (bc[s].kind != BoundaryKind::slip || !mesh.metrics(level).skew())
-                    continue;
-                const int d = s / 2;
-                const int j = s % 2 ? geom.Domain().bigEnd(d) : 0;
-                if (box.smallEnd(d) <= j && box.bigEnd(d) >= j) {
-                    strip = strip.ok() ? box : amrex::Box(box).setRange(d, j);
-                }
-            }
-            if (strip.ok()) {
-                index[i] = ranks.size();
-                ranks.push_back(owners[i]);
-                strips.push_back(strip);
-            }
+    RealVect reflected(0.0);
+    int samples = 0;
+    for (int offset = 0; offset <= 1; ++offset) {
+        auto cell = index;
+        cell[d] = donor_index - offset;
+        if (available.contains(cell)) {
+            reflected += MetricView::vector(velocity, cell);
+            ++samples;
         }
-        if (!ranks.empty())
-            values.define(
-                amrex::BoxArray(std::move(strips)), amrex::DistributionMapping(ranks), 3, 2);
-        initialized = true;
     }
-    if (values.isDefined())
-        values.ParallelCopy(u, 0, 0, 3, 1, 2, mesh.Geom(level).periodicity());
+    return reflected / samples;
 }
 
-void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const Boundary& bc,
-                   const amrex::MultiFab& velocity, SlipData& slip)
+void fill_pressure(amrex::MultiFab& field, const Domain& domain, const amrex::Box& inside)
 {
-    const auto& geom = mesh.Geom(level);
-    if (geom.isAllPeriodic()) {
-        return;
-    }
-
-    const Domain domain(geom, bc);
-    const auto inside = interior(geom);
-
-    slip.prepare(mesh, level, bc, velocity);
-    auto available = mesh.boxArray(level).minimalBox();
-    for (int d = 0; d < 3; ++d) {
-        available.grow(
-            d, geom.isPeriodic(d) && available.length(d) == geom.Domain().length(d) ? 2 : 1);
-    }
-
-    for (amrex::MFIter it(fields.pressure); it.isValid(); ++it) {
+    for (amrex::MFIter it(field); it.isValid(); ++it) {
         if (inside.contains(it.fabbox())) {
             continue;
         }
-        const auto pressure = fields.pressure.array(it);
+        const auto pressure = field.array(it);
         amrex::ParallelFor(it.fabbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const IntVect index(i, j, k);
             const IntVect source = domain.donor(index);
@@ -192,6 +162,71 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
             pressure(index) = count % 2 ? 2.0 * (sum / count) - pressure(source) : pressure(source);
         });
     }
+}
+
+} // namespace
+
+// For a skew slip plane the outermost ghost face may need a velocity
+// two cells beyond its Box. Exchange just the boundary strips, once per fill.
+void SlipData::prepare(const Hierarchy& mesh, int level, const Boundary& bc,
+                       const amrex::MultiFab& u)
+{
+    if (!initialized) {
+        const auto& boxes = mesh.boxArray(level);
+        const auto& owners = mesh.DistributionMap(level);
+        const auto& geom = mesh.Geom(level);
+        amrex::BoxList strips;
+        amrex::Vector<int> ranks;
+        index.resize(boxes.size(), -1);
+        for (int i = 0; i < boxes.size(); ++i) {
+            const auto box = boxes[i];
+            amrex::Box strip;
+            for (int s = 0; s < 6; ++s) {
+                if (bc[s].kind != BoundaryKind::slip || !mesh.metrics(level).skew()) {
+                    continue;
+                }
+                const int d = s / 2;
+                const int j = s % 2 ? geom.Domain().bigEnd(d) : 0;
+                if (box.smallEnd(d) <= j && box.bigEnd(d) >= j) {
+                    strip = strip.ok() ? box : amrex::Box(box).setRange(d, j);
+                }
+            }
+            if (strip.ok()) {
+                index[i] = ranks.size();
+                ranks.push_back(owners[i]);
+                strips.push_back(strip);
+            }
+        }
+        if (!ranks.empty()) {
+            values.define(
+                amrex::BoxArray(std::move(strips)), amrex::DistributionMapping(ranks), 3, 2);
+        }
+        initialized = true;
+    }
+    if (values.isDefined()) {
+        values.ParallelCopy(u, 0, 0, 3, 1, 2, mesh.Geom(level).periodicity());
+    }
+}
+
+void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const Boundary& bc,
+                   const amrex::MultiFab& velocity, SlipData& slip)
+{
+    const auto& geom = mesh.Geom(level);
+    if (geom.isAllPeriodic()) {
+        return;
+    }
+
+    const Domain domain(geom, bc);
+    const auto inside = interior(geom);
+
+    slip.prepare(mesh, level, bc, velocity);
+    auto available = mesh.boxArray(level).minimalBox();
+    for (int d = 0; d < 3; ++d) {
+        available.grow(
+            d, geom.isPeriodic(d) && available.length(d) == geom.Domain().length(d) ? 2 : 1);
+    }
+
+    fill_pressure(fields.pressure, domain, inside);
 
     for (int d = 0; d < 3; ++d) {
         auto& field = fields.flux[d];
@@ -211,15 +246,18 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
                 if (index == source) {
                     return;
                 }
+
                 // Scalar reflections about a prescribed face value. Averaging
                 // their permutations cancels all offsets for an even count.
-                double value = q(source), sum = 0.0;
+                double value = q(source);
+                double sum = 0.0;
                 int count = 0;
                 bool skew_slip = false;
                 const auto area = domain.area(metrics, d, source);
                 for (int a = 0; a < 3; ++a) {
-                    if (index[a] == source[a])
+                    if (index[a] == source[a]) {
                         continue;
+                    }
                     const int side = 2 * a + (index[a] > source[a]);
                     const auto kind = domain.kind[side];
                     if (a == d && kind != BoundaryKind::extrapolate
@@ -234,6 +272,7 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
                         skew_slip = true;
                     }
                 }
+
                 if (skew_slip) {
                     // Project the same Cartesian reflection used by the cell
                     // stencil. Interpolate adjacent ghost centers to the face.
@@ -245,26 +284,20 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
                         && (normal == BoundaryKind::wall || normal == BoundaryKind::slip);
                     const bool reflect_normal = outside && normal != BoundaryKind::extrapolate
                                                 && normal != BoundaryKind::pressure;
+
                     // At a second solid side use its zero normal flux. For the
                     // exterior face mirror the first interior staggered face.
-                    const int donor = source[d] + (reflect_normal ? source[d] - index[d] : 0);
-                    RealVect reflected(0.0);
-                    int n = 0;
-                    for (int offset = 0; offset <= 1; ++offset) {
-                        auto p = index;
-                        p[d] = donor - offset;
-                        if (available.contains(p)) {
-                            reflected += MetricView::vector(u, p);
-                            ++n;
-                        }
-                    }
+                    const int donor_index = source[d] + (reflect_normal ? source[d] - index[d] : 0);
+                    const auto reflected = slip_velocity(u, available, index, d, donor_index);
                     auto donor_face = source;
-                    donor_face[d] = donor;
-                    value = domain.area(metrics, d, donor_face).dotProduct(reflected / n);
-                    if (closed && !outside)
+                    donor_face[d] = donor_index;
+                    value = domain.area(metrics, d, donor_face).dotProduct(reflected);
+                    if (closed && !outside) {
                         value = 0.0;
-                    if (reflect_normal)
+                    }
+                    if (reflect_normal) {
                         value = 2.0 * q(source) - value;
+                    }
                 } else if (count % 2) {
                     value = 2.0 * (sum / count) - value;
                 }

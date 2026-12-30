@@ -2,20 +2,22 @@
 
 namespace avwis {
 namespace {
+
 using amrex::IntVect;
 using Field = MetricView::Field;
 
 // Indices stay in the local periodic image used by ParallelCopy. Only
 // physical widths wrap, so coordinate translations do not enter slopes.
 struct Axes {
-    MetricView m;
-    IntVect cells, periodic;
+    MetricView metrics;
+    IntVect cells;
+    IntVect periodic;
 
     AMREX_GPU_HOST_DEVICE double width(int d, int j) const noexcept
     {
         const int n = 2 * cells[d];
         const int k = (j % n + n) % n;
-        return m.axis[d][k + 1] - m.axis[d][k];
+        return metrics.axis[d][k + 1] - metrics.axis[d][k];
     }
 
     AMREX_GPU_HOST_DEVICE double coarse(int d, int j) const noexcept
@@ -29,9 +31,10 @@ struct Axes {
         return j % 2 ? width(d, j - 1) : -width(d, j + 1);
     }
 
-    AMREX_GPU_HOST_DEVICE double pressure(Field p, IntVect child) const noexcept
+    AMREX_GPU_HOST_DEVICE double pressure(Field pressure_field, IntVect child) const noexcept
     {
-        IntVect lo = amrex::coarsen(child, 2), hi = lo;
+        IntVect lo = amrex::coarsen(child, 2);
+        IntVect hi = lo;
         amrex::RealVect fraction(0.0);
         for (int d = 0; d < 3; ++d) {
             if (cells[d] == 1) {
@@ -44,63 +47,77 @@ struct Axes {
             fraction[d] =
                 (parent - lo[d]) + offset(d, child[d]) / (coarse(d, lo[d]) + coarse(d, hi[d]));
         }
-        const double base = p(lo);
+
+        const double base = pressure_field(lo);
         bool constant = true;
         double value = 0.0;
-        for (int b = 0; b < 8; ++b) {
-            IntVect q = lo;
-            double w = 1.0;
+        for (int bits = 0; bits < 8; ++bits) {
+            IntVect corner = lo;
+            double weight = 1.0;
             for (int d = 0; d < 3; ++d) {
-                if ((b >> d) & 1) {
-                    q[d] = hi[d];
-                    w *= fraction[d];
+                if ((bits >> d) & 1) {
+                    corner[d] = hi[d];
+                    weight *= fraction[d];
                 } else {
-                    w *= 1.0 - fraction[d];
+                    weight *= 1.0 - fraction[d];
                 }
             }
-            const double sample = p(q);
+            const double sample = pressure_field(corner);
             constant = constant && sample == base;
-            value += w * sample;
+            value += weight * sample;
         }
         return constant ? base : value;
     }
 
     // Reconstruct flux per transverse coordinate area. Child offsets
     // have zero area-weighted mean, including on a stretched axis.
-    AMREX_GPU_HOST_DEVICE double subface(Field q, IntVect p, IntVect child, int d) const noexcept
+    AMREX_GPU_HOST_DEVICE double subface(Field flux, IntVect parent, IntVect child,
+                                         int d) const noexcept
     {
-        double value = q(p), fraction = 1.0;
+        double value = flux(parent);
+        double fraction = 1.0;
         for (int a = 0; a < 3; ++a) {
-            if (a == d)
+            if (a == d) {
                 continue;
-            const double center = coarse(a, p[a]);
-            fraction *= width(a, child[a]) / center;
-            if (cells[a] == 1)
+            }
+            const double parent_width = coarse(a, parent[a]);
+            fraction *= width(a, child[a]) / parent_width;
+            if (cells[a] == 1) {
                 continue;
-            auto lo = p, hi = p;
-            if (periodic[a] || p[a] > 0)
+            }
+
+            auto lo = parent;
+            auto hi = parent;
+            if (periodic[a] || parent[a] > 0) {
                 --lo[a];
-            if (periodic[a] || p[a] + 1 < cells[a])
+            }
+            if (periodic[a] || parent[a] + 1 < cells[a]) {
                 ++hi[a];
-            const double left = coarse(a, lo[a]), right = coarse(a, hi[a]);
-            const double distance = left + right + (hi[a] - lo[a] == 2 ? 2.0 * center : 0.0);
+            }
+            const double left = coarse(a, lo[a]);
+            const double right = coarse(a, hi[a]);
+            const double distance = left + right + (hi[a] - lo[a] == 2 ? 2.0 * parent_width : 0.0);
             const double fraction_offset = offset(a, child[a]) / distance;
-            value += (q(hi) * (center / right) - q(lo) * (center / left)) * fraction_offset;
+            value += (flux(hi) * (parent_width / right) - flux(lo) * (parent_width / left))
+                     * fraction_offset;
         }
         return value * fraction;
     }
 
-    AMREX_GPU_HOST_DEVICE double split(Field q, IntVect child, int d) const noexcept
+    AMREX_GPU_HOST_DEVICE double split(Field flux, IntVect child, int d) const noexcept
     {
-        auto p = amrex::coarsen(child, 2);
-        const double left = subface(q, p, child, d);
-        if (child[d] % 2 == 0)
+        auto parent = amrex::coarsen(child, 2);
+        const double left = subface(flux, parent, child, d);
+        if (child[d] % 2 == 0) {
             return left;
-        const double t = width(d, child[d] - 1) / coarse(d, p[d]);
-        ++p[d];
-        return (1.0 - t) * left + t * subface(q, p, child, d);
+        }
+
+        const double t = width(d, child[d] - 1) / coarse(d, parent[d]);
+        ++parent[d];
+        return (1.0 - t) * left + t * subface(flux, parent, child, d);
     }
 };
+
 } // namespace
 
 void prolong_ghosts(const Hierarchy& mesh, const LevelFields& coarse, LevelFields& buffer,
@@ -128,8 +145,9 @@ void prolong_ghosts(const Hierarchy& mesh, const LevelFields& coarse, LevelField
         temp.ParallelCopy(src, 0, 0, 1, 0, temp.nGrow(), period);
         for (amrex::MFIter it(dst); it.isValid(); ++it) {
             const auto box = it.fabbox() & valid;
-            if (region.contains(box))
+            if (region.contains(box)) {
                 continue;
+            }
             const auto input = temp.const_array(it);
             const auto output = dst.array(it);
             const Axes axes{mesh.metrics(1).view(it), cells, periodic};
@@ -142,4 +160,5 @@ void prolong_ghosts(const Hierarchy& mesh, const LevelFields& coarse, LevelField
         }
     }
 }
+
 } // namespace avwis

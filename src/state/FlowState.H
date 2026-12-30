@@ -72,7 +72,9 @@ private:
     int ghosts_;
     Boundary base_;
     BoundaryFunction profile_;
-    std::unique_ptr<Snapshot> current_, previous_, spare_;
+    std::unique_ptr<Snapshot> current_;
+    std::unique_ptr<Snapshot> previous_;
+    std::unique_ptr<Snapshot> spare_;
     std::unique_ptr<LevelFields> restricted_;
     std::vector<SlipData> slip_;
     bool check_intermediate_ = true;
@@ -80,7 +82,8 @@ private:
     bool prepared_ = false;
 
     using Velocities = std::vector<amrex::MultiFab>;
-    Velocities velocity_, trial_velocity_;
+    Velocities velocity_;
+    Velocities trial_velocity_;
 
     const char* synchronize(Snapshot& state, Velocities& velocity);
 };

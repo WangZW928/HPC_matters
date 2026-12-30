@@ -10,7 +10,6 @@ namespace {
 
 using amrex::IntVect;
 using amrex::RealVect;
-namespace pd = amrex::ParallelDescriptor;
 
 amrex::Box strip(amrex::Box box, int dir, int index)
 {
@@ -86,7 +85,12 @@ struct SumIntegral : amrex::ReduceOpSum {
 };
 
 struct Totals {
-    double incoming, outgoing, area, invalid, total_area, fixed_outflow;
+    double incoming;
+    double outgoing;
+    double active_area;
+    double invalid;
+    double total_area;
+    double fixed_outflow;
 };
 
 Totals measure(const Hierarchy& mesh, const LevelFields* fields, const Boundary& bc)
@@ -106,13 +110,15 @@ Totals measure(const Hierarchy& mesh, const LevelFields* fields, const Boundary&
         const int boundary_index = side % 2 ? mesh.Geom(0).Domain().length(dir) : 0;
         const auto kind = bc[side].kind;
         const auto& u = bc[side].value.velocity;
+
         // Test direction, without squaring a possibly very large wall speed.
         const double speed_scale = std::max({std::abs(u[0]), std::abs(u[1]), std::abs(u[2])});
         const RealVect scaled_velocity =
             speed_scale > 0.0 ? RealVect(u[0] / speed_scale, u[1] / speed_scale, u[2] / speed_scale)
                               : RealVect(0.0);
-        if (kind == BoundaryKind::slip || (kind == BoundaryKind::wall && speed_scale == 0.0))
+        if (kind == BoundaryKind::slip || (kind == BoundaryKind::wall && speed_scale == 0.0)) {
             continue;
+        }
         for (amrex::MFIter it(mesh.boxArray(0), mesh.DistributionMap(0)); it.isValid(); ++it) {
             const auto box =
                 strip(amrex::surroundingNodes(it.validbox(), dir), dir, boundary_index);
@@ -146,7 +152,7 @@ Totals measure(const Hierarchy& mesh, const LevelFields* fields, const Boundary&
     const auto result = data.value(ops);
     double sums[]{amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result),
                   amrex::get<3>(result), amrex::get<4>(result), amrex::get<5>(result)};
-    pd::ReduceRealSum(sums, 6);
+    amrex::ParallelDescriptor::ReduceRealSum(sums, 6);
     return {sums[0], sums[1], sums[2], sums[3], sums[4], sums[5]};
 }
 
@@ -184,8 +190,9 @@ void impose_fine_walls(const Hierarchy& mesh, LevelFields& fields, const Boundar
 {
     for (int side = 0; side < 6; ++side) {
         const auto kind = bc[side].kind;
-        if (kind == BoundaryKind::wall || kind == BoundaryKind::slip)
+        if (kind == BoundaryKind::wall || kind == BoundaryKind::slip) {
             prescribe(mesh, fields, 1, side, bc[side]);
+        }
     }
 }
 
@@ -194,7 +201,8 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
 {
     budget = {};
     int outlet = -1;
-    bool free = false, need_budget = false;
+    bool has_free_boundary = false;
+    bool need_budget = false;
     if (mesh.Geom(0).isAllPeriodic()) {
         return nullptr;
     }
@@ -206,7 +214,7 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
         need_budget |= kind != BoundaryKind::slip
                        && (kind != BoundaryKind::wall || bc[side].value.velocity != Point{});
         if (kind == BoundaryKind::pressure || kind == BoundaryKind::extrapolate) {
-            free = true; // Retain the independent flux for the future projection.
+            has_free_boundary = true; // Retain the independent flux for the future projection.
             continue;
         }
         if (kind == BoundaryKind::balance) {
@@ -218,8 +226,10 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
         prescribe(mesh, fields, 0, side, bc[side]);
     }
 
-    if (!need_budget)
+    if (!need_budget) {
         return nullptr;
+    }
+
     auto totals = measure(mesh, &fields, bc);
     // When the requested flow vanishes, the post-correction budget may
     // consist solely of cancellation noise. Keep the scale of the operands.
@@ -231,30 +241,36 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
         return "wall velocity must be tangential to every physical face";
     }
     if (outlet >= 0) {
-        if (free || !(totals.total_area > 0.0) || !std::isfinite(totals.total_area)) {
+        if (has_free_boundary || !(totals.total_area > 0.0) || !std::isfinite(totals.total_area)) {
             return "invalid balance outlet or incompatible free boundary";
         }
+
         // The target depends only on prescribed faces. A large prediction
         // at the outlet must not increase the tolerance on this decision.
         if (totals.fixed_outflow - totals.incoming
-            > 1.e-12 * (totals.fixed_outflow + totals.incoming))
+            > 1.0e-12 * (totals.fixed_outflow + totals.incoming)) {
             return "negative balance target";
+        }
+
         // Solve sum max(0, q_extrapolated + A*c) = target. After clipping,
         // only faces still flowing out may absorb a further reduction.
         double area = totals.total_area;
         while (true) {
             const double delta = (totals.incoming - totals.outgoing) / area;
-            if (!std::isfinite(delta) || !std::isfinite(budget.correction + delta))
+            if (!std::isfinite(delta) || !std::isfinite(budget.correction + delta)) {
                 return "nonfinite balance correction";
+            }
             budget.correction += delta;
             correct(mesh, fields, outlet, delta);
             totals = measure(mesh, &fields, bc);
-            if (totals.invalid)
+            if (totals.invalid) {
                 return "invalid corrected outlet";
-            if (totals.outgoing - totals.incoming <= 1.e-12 * scale
-                || !(totals.area > 0.0 && totals.area < area))
+            }
+            if (totals.outgoing - totals.incoming <= 1.0e-12 * scale
+                || !(totals.active_area > 0.0 && totals.active_area < area)) {
                 break;
-            area = totals.area;
+            }
+            area = totals.active_area;
         }
     }
 
@@ -263,7 +279,7 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
     if (!std::isfinite(budget.inflow + budget.outflow)) {
         return "nonfinite boundary flux";
     }
-    if (!free
+    if (!has_free_boundary
         && std::abs(budget.inflow - budget.outflow)
                > 1.0e-12 * std::max(budget.inflow + budget.outflow, scale)) {
         return "incompatible prescribed boundary flux";

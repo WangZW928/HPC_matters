@@ -2,105 +2,132 @@
 #include "execution/Collective.H"
 
 namespace avwis::channel {
-using namespace amrex;
+
+using amrex::IntVect;
 
 namespace {
-void coefficients(const Hierarchy& mesh, std::array<MultiFab, 3>& conductance,
-                  Array<LinOpBCType, 3>& bc, Array<MultiFab, 3>& coeff)
+
+void coefficients(const Hierarchy& mesh, std::array<amrex::MultiFab, 3>& conductance,
+                  amrex::Array<amrex::LinOpBCType, 3>& bc, amrex::Array<amrex::MultiFab, 3>& beta)
 {
     const auto& geom = mesh.Geom(0);
     for (int d = 0; d < 3; ++d) {
         const bool periodic = geom.isPeriodic(d);
-        bc[d] = periodic ? LinOpBCType::Periodic : LinOpBCType::Neumann;
-        const auto e = IntVect::TheDimensionVector(d);
+        bc[d] = periodic ? amrex::LinOpBCType::Periodic : amrex::LinOpBCType::Neumann;
+        const auto step = IntVect::TheDimensionVector(d);
         const auto n = geom.Domain().length(d);
-        const auto layout = convert(mesh.boxArray(0), e);
-        coeff[d].define(layout, mesh.DistributionMap(0), 1, 0);
-        auto& g = conductance[d];
-        g.define(layout, mesh.DistributionMap(0), 1, 0);
+        const auto layout = amrex::convert(mesh.boxArray(0), step);
+
+        beta[d].define(layout, mesh.DistributionMap(0), 1, 0);
+        auto& faces = conductance[d];
+        faces.define(layout, mesh.DistributionMap(0), 1, 0);
         const double dx = geom.CellSize(d);
-        for (MFIter it(g); it.isValid(); ++it) {
-            const auto m = mesh.metrics(0).view(it);
-            const auto c = g.array(it), b = coeff[d].array(it);
-            ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                const IntVect p(i, j, k);
-                auto lo = p - e, hi = p;
-                if (p[d] == 0)
+        for (amrex::MFIter it(faces); it.isValid(); ++it) {
+            const auto metrics = mesh.metrics(0).view(it);
+            const auto weight = faces.array(it);
+            const auto coefficient = beta[d].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect face(i, j, k);
+                auto lo = face - step;
+                auto hi = face;
+                if (face[d] == 0) {
                     lo[d] = periodic ? n - 1 : 0;
-                if (p[d] == n)
+                }
+                if (face[d] == n) {
                     hi[d] = periodic ? 0 : n - 1;
-                const auto area = m.area(d, p);
-                c(p) = 2.0 * area[d] / (m.width(d, lo) + m.width(d, hi));
+                }
+
+                const auto area = metrics.area(d, face);
+                weight(face) = 2.0 * area[d] / (metrics.width(d, lo) + metrics.width(d, hi));
+
                 // MLMG differentiates in logical coordinates twice. Solve
                 // for the integrated flux difference, without a volume factor.
-                b(p) = dx * dx * c(p);
+                coefficient(face) = dx * dx * weight(face);
             });
         }
     }
 }
+
 } // namespace
 
 Projection::Projection(const Hierarchy& mesh)
     : mesh_(mesh), op_({mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}),
       rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
-    Array<LinOpBCType, 3> bc;
-    Array<MultiFab, 3> coeff;
-    coefficients(mesh, conductance_, bc, coeff);
+    amrex::Array<amrex::LinOpBCType, 3> bc;
+    amrex::Array<amrex::MultiFab, 3> beta;
+    coefficients(mesh, conductance_, bc, beta);
+
     op_.setDomainBC(bc, bc);
     op_.setLevelBC(0, nullptr);
     op_.setScalars(0.0, 1.0);
-    op_.setBCoeffs(0, GetArrOfConstPtrs(coeff));
-    solver_ = std::make_unique<MLMG>(op_);
+    op_.setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
+
+    solver_ = std::make_unique<amrex::MLMG>(op_);
     solver_->setVerbose(0);
     solver_->setBottomVerbose(0);
     solver_->setThrowException(true);
 }
 
-int Projection::apply(LevelFields& f, double dt)
+int Projection::apply(LevelFields& predictor, double dt)
 {
     const auto& geom = mesh_.Geom(0);
-    for (auto& q : f.flux)
-        q.OverrideSync(geom.periodicity());
-    for (MFIter it(rhs_); it.isValid(); ++it) {
-        const auto r = rhs_.array(it);
-        const auto x = f.flux[0].const_array(it), y = f.flux[1].const_array(it),
-                   z = f.flux[2].const_array(it);
-        ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            r(i, j, k) = -((x(i + 1, j, k) - x(i, j, k)) + (y(i, j + 1, k) - y(i, j, k))
-                           + (z(i, j, k + 1) - z(i, j, k)))
-                         / dt;
+    for (auto& flux : predictor.flux) {
+        flux.OverrideSync(geom.periodicity());
+    }
+
+    for (amrex::MFIter it(rhs_); it.isValid(); ++it) {
+        const auto qx = predictor.flux[0].const_array(it);
+        const auto qy = predictor.flux[1].const_array(it);
+        const auto qz = predictor.flux[2].const_array(it);
+        const auto rhs = rhs_.array(it);
+
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
+            const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
+            const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
+
+            rhs(i, j, k) = -(flux_x + flux_y + flux_z) / dt;
         });
     }
-    auto& phi = f.pressure;
+
+    auto& phi = predictor.pressure;
     relative_residual_ = 0.0;
     phi.setVal(0.0);
     const double scale = rhs_.norm0();
-    if (scale == 0.0)
+    if (scale == 0.0) {
         return 0;
+    }
     const auto cells = geom.Domain().numPts();
-    if (!std::isfinite(scale) || std::abs(rhs_.sum(0)) > 1.e-13 * scale * cells)
+    if (!std::isfinite(scale) || std::abs(rhs_.sum(0)) > 1.0e-13 * scale * cells) {
         throw CollectiveError("incompatible projection RHS");
-    solver_->solve({&phi}, {&rhs_}, 1.e-12, 0.0);
+    }
+
+    solver_->solve({&phi}, {&rhs_}, 1.0e-12, 0.0);
     relative_residual_ = solver_->getFinalResidual() / scale;
+
     phi.plus(-phi.sum(0) / cells, 0, 1, 0);
     phi.FillBoundary(geom.periodicity());
+
     for (int d = 0; d < 3; ++d) {
-        const auto e = IntVect::TheDimensionVector(d);
-        auto interior = surroundingNodes(geom.Domain(), d);
-        if (!geom.isPeriodic(d))
+        const auto step = IntVect::TheDimensionVector(d);
+        auto interior = amrex::surroundingNodes(geom.Domain(), d);
+        if (!geom.isPeriodic(d)) {
             interior.grow(d, -1);
-        auto& flux = f.flux[d];
-        for (MFIter it(flux); it.isValid(); ++it) {
-            const auto p = phi.const_array(it), g = conductance_[d].const_array(it);
+        }
+        auto& flux = predictor.flux[d];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto pressure = phi.const_array(it);
+            const auto weight = conductance_[d].const_array(it);
             const auto q = flux.array(it);
-            ParallelFor(
+            amrex::ParallelFor(
                 it.validbox() & interior, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                     const IntVect face(i, j, k);
-                    q(face) -= dt * g(face) * (p(face) - p(face - e));
+                    q(face) -= dt * weight(face) * (pressure(face) - pressure(face - step));
                 });
         }
     }
     return solver_->getNumIters();
 }
+
 } // namespace avwis::channel

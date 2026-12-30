@@ -19,8 +19,6 @@
 namespace avwis {
 namespace {
 
-namespace pd = amrex::ParallelDescriptor;
-
 static_assert(AMREX_SPACEDIM == 3 && sizeof(amrex::Real) == 8);
 
 #if defined(AMREX_USE_CUDA)
@@ -35,7 +33,7 @@ constexpr auto backend = "serial";
 // Agree on the inputs before any rank can enter a different file or grid collective.
 bool same_command(int argc, char** argv, const char* app)
 {
-    if (pd::NProcs() == 1) {
+    if (amrex::ParallelDescriptor::NProcs() == 1) {
         return true;
     }
     const char* defaults = std::getenv("AMREX_DEFAULT_INIT");
@@ -51,9 +49,11 @@ bool same_command(int argc, char** argv, const char* app)
         append(argv[i]);
     }
     auto reference = local;
-    amrex::BroadcastArray(reference, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
+    amrex::BroadcastArray(reference, amrex::ParallelDescriptor::MyProc(),
+                          amrex::ParallelDescriptor::IOProcessorNumber(),
+                          amrex::ParallelDescriptor::Communicator());
     int mismatch = local != reference;
-    pd::ReduceIntMax(mismatch);
+    amrex::ParallelDescriptor::ReduceIntMax(mismatch);
     return !mismatch;
 }
 
@@ -62,13 +62,13 @@ std::string check_command(int argc, char** argv, const char* app)
     if (!same_command(argc, argv, app)) {
         // Even argc=1 would still parse FILE directives from inconsistent
         // environments. All peers agreed on this fatal error before ParmParse.
-        if (pd::IOProcessor()) {
+        if (amrex::ParallelDescriptor::IOProcessor()) {
             std::cerr << "AVWiS error: all ranks must use the same program, "
                          "arguments and AMREX_DEFAULT_INIT"
                       << std::endl;
         }
-        pd::Barrier();
-        pd::Abort(2, false);
+        amrex::ParallelDescriptor::Barrier();
+        amrex::ParallelDescriptor::Abort(2, false);
         std::abort();
     }
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
@@ -88,11 +88,11 @@ std::string check_command(int argc, char** argv, const char* app)
         }
     }
     int readable = 0;
-    if (pd::IOProcessor()) {
+    if (amrex::ParallelDescriptor::IOProcessor()) {
         std::error_code ec;
         readable = std::filesystem::is_regular_file(argv[2], ec) && std::ifstream(argv[2]).good();
     }
-    pd::Bcast(&readable, 1, pd::IOProcessorNumber());
+    amrex::ParallelDescriptor::Bcast(&readable, 1, amrex::ParallelDescriptor::IOProcessorNumber());
     return readable ? std::string{} : "cannot read input file: " + std::string(argv[2]);
 }
 
@@ -111,8 +111,9 @@ Inputs agreed_inputs()
 
 [[noreturn]] void fatal_local_error(const char* message)
 {
-    std::cerr << "AVWiS fatal on rank " << pd::MyProc() << ": " << message << std::endl;
-    pd::Abort(2, false);
+    std::cerr << "AVWiS fatal on rank " << amrex::ParallelDescriptor::MyProc() << ": " << message
+              << std::endl;
+    amrex::ParallelDescriptor::Abort(2, false);
     std::abort();
 }
 
@@ -120,12 +121,14 @@ Inputs agreed_inputs()
 
 void reject_if_any(std::string message)
 {
-    int first = message.empty() ? pd::NProcs() : pd::MyProc();
-    pd::ReduceIntMin(first);
-    if (first == pd::NProcs()) {
+    int first =
+        message.empty() ? amrex::ParallelDescriptor::NProcs() : amrex::ParallelDescriptor::MyProc();
+    amrex::ParallelDescriptor::ReduceIntMin(first);
+    if (first == amrex::ParallelDescriptor::NProcs()) {
         return;
     }
-    amrex::BroadcastString(message, pd::MyProc(), first, pd::Communicator());
+    amrex::BroadcastString(message, amrex::ParallelDescriptor::MyProc(), first,
+                           amrex::ParallelDescriptor::Communicator());
     throw CollectiveError(message);
 }
 
@@ -156,7 +159,7 @@ int launch(int argc, char** argv, const char* app, Check& check)
             const auto inputs = agreed_inputs();
             std::ostringstream report;
             report << "AVWiS check app=" << app << " backend=" << backend
-                   << " ranks=" << pd::NProcs() << " precision=fp64";
+                   << " ranks=" << amrex::ParallelDescriptor::NProcs() << " precision=fp64";
             check(inputs, report);
             amrex::Print() << report.str() << '\n';
         } catch (const CollectiveError& e) {

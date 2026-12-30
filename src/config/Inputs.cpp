@@ -53,7 +53,8 @@ void scalar(const amrex::ParmParse& pp, const char* key, T& value, bool required
 
 void read_boundary(const amrex::ParmParse& pp, Inputs& in)
 {
-    int balanced_outlets = 0, free_outlets = 0;
+    int balanced_outlets = 0;
+    int free_outlets = 0;
     const char* names[]{"xlo", "xhi", "ylo", "yhi", "zlo", "zhi"};
     for (int side_index = 0; side_index < 6; ++side_index) {
         const std::string key = std::string("bc.") + names[side_index];
@@ -130,7 +131,8 @@ void validate(const Inputs& in, bool refine)
         }
     }
     if (refine) {
-        long long cells = 8, boxes = 1;
+        long long cells = 8;
+        long long boxes = 1;
         for (int d = 0; d < 3; ++d) {
             int width = in.refine_hi[d] - in.refine_lo[d];
             cells *= width;
@@ -153,11 +155,13 @@ Inputs read_inputs()
     scalar(pp, "max_grid_size", in.max_grid_size, true);
     read(pp, "velocity", in.velocity);
     scalar(pp, "pressure", in.pressure);
+
     const bool refine = pp.contains("refine_lo") || pp.contains("refine_hi");
     if (refine) {
         read(pp, "refine_lo", in.refine_lo, true);
         read(pp, "refine_hi", in.refine_hi, true);
     }
+
     scalar(pp, "grid_format", in.grid_format);
     if (in.grid_format == "analytic") {
         read(pp, "origin", in.origin);

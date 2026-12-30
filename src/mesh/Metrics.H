@@ -15,7 +15,8 @@ struct MetricView {
     using Field = amrex::Array4<const double>;
     amrex::GpuArray<const double*, 3> axis{};
     double shear = 0.0;
-    Field nodes{}, cells{};
+    Field nodes{};
+    Field cells{};
     amrex::GpuArray<Field, 3> areas{};
 
     AMREX_GPU_HOST_DEVICE static V vector(Field a, I p) noexcept
@@ -82,7 +83,11 @@ struct MetricView {
 };
 
 struct MeshQuality {
-    double volume, min_volume, max_closure, max_aspect, max_nonorthogonality;
+    double volume;
+    double min_volume;
+    double max_closure;
+    double max_aspect;
+    double max_nonorthogonality;
 };
 
 // Empty for analytic grids. File input is staged once for all levels.
@@ -101,7 +106,9 @@ public:
 private:
     amrex::Gpu::DeviceVector<double> axes_[3];
     double shear_ = 0.0;
-    amrex::MultiFab nodes_, cells_, areas_[3];
+    amrex::MultiFab nodes_;
+    amrex::MultiFab cells_;
+    amrex::MultiFab areas_[3];
     MeshQuality quality_{};
     void initialize(const amrex::BoxArray& boxes, const amrex::DistributionMapping& owners,
                     const amrex::Geometry& geom, const amrex::Box& covered, int level);
