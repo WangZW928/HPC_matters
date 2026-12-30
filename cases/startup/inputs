@@ -1,0 +1,4 @@
+# Level-zero unit cube. The first and last faces in x and z coincide.
+avwis.n_cell = 16 12 8
+avwis.max_grid_size = 8
+avwis.periodic = 1 0 1

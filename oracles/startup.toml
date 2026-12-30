@@ -1,0 +1,31 @@
+[[checks]]
+name = "serial_checks"
+gate = "implementation"
+reference = "无 MPI 的 CPU 版，两个入口各验证五种布局和七个拒绝用例。每次成功只报一次，核对实际分盒、进程数、中心压力和各向面场的位置。"
+unit = "通过的用例数"
+op = "=="
+limit = 24
+
+[[checks]]
+name = "mpi_checks"
+gate = "implementation"
+reference = "MPI CPU 版用两个进程重复串行全部检查，含只有一个盒子的布局。按入口和布局逐项核对。"
+unit = "通过的用例数"
+op = "=="
+limit = 24
+
+[[checks]]
+name = "serial_max_error"
+gate = "verification"
+reference = "无 MPI 的 CPU 版，两个入口核对 Nx Ny Nz。avwis 另核对中心压力有效单元数和 (Nd + 1 - periodic_d) 乘另两方向单元数。取全部布局和方向的最大绝对差。"
+unit = "个"
+op = "=="
+limit = 0
+
+[[checks]]
+name = "mpi_max_error"
+gate = "verification"
+reference = "双进程 CPU 版按同一拓扑公式独立核对全域单元数、压力单元数和去掉跨盒及周期重复面的面数，取全部布局和方向的最大绝对差。"
+unit = "个"
+op = "=="
+limit = 0
