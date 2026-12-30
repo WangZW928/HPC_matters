@@ -9,15 +9,15 @@ namespace avwis {
 void check_simulation(const Inputs& inputs, std::ostream& report)
 {
     using namespace amrex;
-    using I = IntVect;
     Hierarchy mesh(inputs);
     mesh.describe(report);
-    FlowState state(mesh,inputs);
+    FlowState state(mesh, inputs);
+
     Long counts[4]{};
-    const RealVect expected(inputs.velocity[0],inputs.velocity[1],inputs.velocity[2]);
-    const double p0 = inputs.pressure;
-    ReduceOps<ReduceOpMax,ReduceOpMax,ReduceOpMax> ops;
-    ReduceData<double,double,double> data(ops);
+    const RealVect expected(inputs.velocity[0], inputs.velocity[1], inputs.velocity[2]);
+    const double initial_pressure = inputs.pressure;
+    ReduceOps<ReduceOpMax, ReduceOpMax, ReduceOpMax> ops;
+    ReduceData<double, double, double> data(ops);
     using Result = decltype(data)::Type;
     for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
         const auto& fields = state.current().level(lev);
@@ -28,45 +28,55 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
         }
         for (int d = 0; d < 3; ++d) {
             const auto& face = fields.flux[d];
-            const auto layout = convert(pressure.boxArray(), I::TheDimensionVector(d));
+            const auto layout = convert(pressure.boxArray(), IntVect::TheDimensionVector(d));
             if (!face.ok() || face.nComp() != 1 || face.boxArray() != layout) {
                 amrex::Abort("Invalid face flux layout");
             }
             const auto mask = face.OwnerMask(mesh.Geom(lev).periodicity());
-            counts[d+1] += mask->sum(0,0,true);
+            counts[d + 1] += mask->sum(0, 0, true);
         }
         const auto& velocity = state.velocity(lev);
         for (MFIter it(pressure); it.isValid(); ++it) {
             counts[0] += it.validbox().numPts();
             const auto p = pressure.const_array(it);
             const auto u = velocity.const_array(it);
-            GpuArray<Array4<const double>,3> q;
-            for (int d = 0; d < 3; ++d) { q[d] = fields.flux[d].const_array(it); }
-            ops.eval(it.validbox(),data,[=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept -> Result {
-                const I cell(i,j,k);
-                double net = 0., err = 0.;
-                for (int d = 0; d < 3; ++d) {
-                    net += q[d](cell+I::TheDimensionVector(d))-q[d](cell);
-                    const double scale = amrex::max(1.,std::abs(expected[d]));
-                    err = amrex::max(err,std::abs(u(cell,d)-expected[d])/scale);
-                }
-                return {std::abs(net),err,std::abs(p(cell)-p0)/amrex::max(1.,std::abs(p0))};
-            });
+            GpuArray<Array4<const double>, 3> q;
+            for (int d = 0; d < 3; ++d) {
+                q[d] = fields.flux[d].const_array(it);
+            }
+            ops.eval(
+                it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                    const IntVect cell(i, j, k);
+                    double net_flux = 0.0, velocity_error = 0.0;
+                    for (int d = 0; d < 3; ++d) {
+                        net_flux += q[d](cell + IntVect::TheDimensionVector(d)) - q[d](cell);
+                        const double scale = amrex::max(1.0, std::abs(expected[d]));
+                        velocity_error =
+                            amrex::max(velocity_error, std::abs(u(cell, d) - expected[d]) / scale);
+                    }
+                    return {std::abs(net_flux), velocity_error,
+                            std::abs(p(cell) - initial_pressure)
+                                / amrex::max(1.0, std::abs(initial_pressure))};
+                });
         }
     }
-    ParallelDescriptor::ReduceLongSum(counts,4);
+
+    ParallelDescriptor::ReduceLongSum(counts, 4);
     if (mesh.finestLevel() > 0) {
         counts[0] -= mesh.covered().numPts();
-        for (int d = 0; d < 3; ++d) { counts[d+1] -= surroundingNodes(mesh.covered(),d).numPts(); }
+        for (int d = 0; d < 3; ++d) {
+            counts[d + 1] -= surroundingNodes(mesh.covered(), d).numPts();
+        }
     }
     const auto result = data.value(ops);
-    double maxima[]{amrex::get<0>(result),amrex::get<1>(result),amrex::get<2>(result)};
-    ParallelDescriptor::ReduceRealMax(maxima,3);
+    double maxima[]{amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result)};
+    ParallelDescriptor::ReduceRealMax(maxima, 3);
+
     const auto& budget = state.current().budget();
     report << " ghost_width=1 inflow=" << budget.inflow << " outflow=" << budget.outflow
-           << " boundary_net=" << budget.outflow-budget.inflow
-           << " outlet_correction=" << budget.correction
-           << " pressure_cells=" << counts[0] << " faces=" << counts[1] << ',' << counts[2] << ',' << counts[3]
+           << " boundary_net=" << budget.outflow - budget.inflow
+           << " outlet_correction=" << budget.correction << " pressure_cells=" << counts[0]
+           << " faces=" << counts[1] << ',' << counts[2] << ',' << counts[3]
            << " centering=cell,xface,yface,zface max_net_flux=" << maxima[0]
            << " max_velocity_error=" << maxima[1] << " max_pressure_error=" << maxima[2];
 }

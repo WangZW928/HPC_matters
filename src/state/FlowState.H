@@ -13,7 +13,9 @@ struct LevelFields {
 
 struct Clock {
     amrex::Long step = 0;
-    double time = 0., dt = 0., pressure_time = 0.;
+    double time = 0.0;
+    double dt = 0.0;
+    double pressure_time = 0.0;
 };
 
 class Snapshot {
@@ -22,6 +24,7 @@ public:
     const LevelFields& level(int lev) const { return fields_.at(lev); }
     const FluxBudget& budget() const { return budget_; }
     const Clock& clock() const { return clock_; }
+
 private:
     friend class FlowState;
     Clock clock_;
@@ -36,7 +39,9 @@ public:
     FlowState(const Hierarchy& mesh, Point velocity, double pressure, int ghosts = 1,
               Boundary boundary = {}, BoundaryFunction profile = nullptr);
     FlowState(const Hierarchy& mesh, const Inputs& in, BoundaryFunction profile = nullptr)
-        : FlowState(mesh,in.velocity,in.pressure,1,in.boundary,profile) {}
+        : FlowState(mesh, in.velocity, in.pressure, 1, in.boundary, profile)
+    {}
+
     const Snapshot& current() const { return *current_; }
     const Snapshot* previous() const { return previous_.get(); }
     const amrex::MultiFab& velocity(int lev) const { return velocity_.at(lev); }
@@ -55,7 +60,9 @@ private:
     BoundaryFunction profile_;
     std::unique_ptr<Snapshot> current_, previous_, spare_;
     std::unique_ptr<LevelFields> restricted_;
-    bool active_ = false, prepared_ = false;
+    bool active_ = false;
+    bool prepared_ = false;
+
     using Velocities = std::vector<amrex::MultiFab>;
     Velocities velocity_, trial_velocity_;
 

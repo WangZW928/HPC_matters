@@ -14,13 +14,16 @@ namespace avwis {
 namespace {
 
 template <typename T, std::size_t N>
-void read(const amrex::ParmParse& pp, const char* key, std::array<T, N>& values, bool required = false)
+void read(const amrex::ParmParse& pp, const char* key, std::array<T, N>& values,
+          bool required = false)
 {
-    if (!required && !pp.contains(key)) { return; }
+    if (!required && !pp.contains(key)) {
+        return;
+    }
     std::vector<std::string> words;
     if (!pp.queryarr(key, words) || words.size() != N) {
-        throw std::invalid_argument(std::string("avwis.") + key + " requires "
-                                    + std::to_string(N) + " value(s)");
+        throw std::invalid_argument(std::string("avwis.") + key + " requires " + std::to_string(N)
+                                    + " value(s)");
     }
     for (std::size_t d = 0; d < N; ++d) {
         const auto& word = words[d];
@@ -46,42 +49,43 @@ void scalar(const amrex::ParmParse& pp, const char* key, T& value, bool required
 
 void read_boundary(const amrex::ParmParse& pp, Inputs& in)
 {
-    int balanced = 0, free = 0;
-    const char* names[]{"xlo","xhi","ylo","yhi","zlo","zhi"};
-    for (int b = 0; b < 6; ++b) {
-        const std::string key = std::string("bc.") + names[b];
-        if (in.periodic[b/2]) {
+    int balanced_outlets = 0, free_outlets = 0;
+    const char* names[]{"xlo", "xhi", "ylo", "yhi", "zlo", "zhi"};
+    for (int side_index = 0; side_index < 6; ++side_index) {
+        const std::string key = std::string("bc.") + names[side_index];
+        if (in.periodic[side_index / 2]) {
             if (pp.contains(key.c_str())) {
                 throw std::invalid_argument("avwis." + key + " conflicts with periodic axis");
             }
             continue;
         }
         std::string type = "extrapolate";
-        scalar(pp,key.c_str(),type);
-        auto& side = in.boundary[b];
+        scalar(pp, key.c_str(), type);
+        auto& side = in.boundary[side_index];
         if (type == "wall" || type == "inlet") {
             side.kind = type == "wall" ? BoundaryKind::wall : BoundaryKind::inlet;
-            read(pp,(key+".velocity").c_str(),side.value.velocity,type == "inlet");
+            read(pp, (key + ".velocity").c_str(), side.value.velocity, type == "inlet");
         } else if (type == "slip") {
             side.kind = BoundaryKind::slip;
         } else if (type == "balance") {
             side.kind = BoundaryKind::balance;
-            ++balanced;
-            if (in.cells[b/2] < 2) {
+            ++balanced_outlets;
+            if (in.cells[side_index / 2] < 2) {
                 throw std::invalid_argument("avwis." + key + " balance requires an interior face");
             }
         } else if (type == "pressure") {
             side.kind = BoundaryKind::pressure;
-            scalar(pp,(key+".pressure").c_str(),side.value.pressure,true);
-            ++free;
+            scalar(pp, (key + ".pressure").c_str(), side.value.pressure, true);
+            ++free_outlets;
         } else if (type == "extrapolate") {
-            ++free;
+            ++free_outlets;
         } else {
             throw std::invalid_argument("unknown avwis." + key + " type: " + type);
         }
     }
-    if (balanced > 1 || (balanced && free)) {
-        throw std::invalid_argument("balance requires one outlet and prescribed flux on all other physical sides");
+    if (balanced_outlets > 1 || (balanced_outlets && free_outlets)) {
+        throw std::invalid_argument(
+            "balance requires one outlet and prescribed flux on all other physical sides");
     }
 }
 
@@ -97,23 +101,27 @@ void validate(const Inputs& in, bool refine)
     for (int d = 0; d < 3; ++d) {
         const int n = in.cells[d];
         if (n < 1 || n > cells_left) {
-            throw std::invalid_argument("avwis.n_cell must be positive with at most 2^24 cells in --check");
+            throw std::invalid_argument(
+                "avwis.n_cell must be positive with at most 2^24 cells in --check");
         }
         cells_left /= n;
         const int boxes = 1 + (n - 1) / side;
         if (boxes > boxes_left) {
-            throw std::invalid_argument("avwis.max_grid_size would create more than 2^16 boxes in --check");
+            throw std::invalid_argument(
+                "avwis.max_grid_size would create more than 2^16 boxes in --check");
         }
         boxes_left /= boxes;
         if (in.periodic[d] != 0 && in.periodic[d] != 1) {
             throw std::invalid_argument("avwis.periodic entries must be 0 or 1");
         }
-        if (!(in.length[d] > 0.) || std::abs(in.stretch[d]) >= 1.) {
+        if (!(in.length[d] > 0.0) || std::abs(in.stretch[d]) >= 1.0) {
             throw std::invalid_argument("avwis.length must be positive and abs(avwis.stretch) < 1");
         }
-        if (refine && (in.refine_lo[d] < 1 || in.refine_hi[d] >= n ||
-                       in.refine_lo[d] >= in.refine_hi[d])) {
-            throw std::invalid_argument("avwis.refine_lo/hi must enclose a nonempty interior patch");
+        if (refine
+            && (in.refine_lo[d] < 1 || in.refine_hi[d] >= n
+                || in.refine_lo[d] >= in.refine_hi[d])) {
+            throw std::invalid_argument(
+                "avwis.refine_lo/hi must enclose a nonempty interior patch");
         }
     }
     if (refine) {
@@ -154,7 +162,7 @@ Inputs read_inputs()
     } else if (in.grid_format == "xyz" || in.grid_format == "grid" || in.grid_format == "binary") {
         scalar(pp, "grid_file", in.grid_file, true);
         scalar(pp, "reference_length", in.reference_length);
-        if (in.reference_length <= 0.) {
+        if (in.reference_length <= 0.0) {
             throw std::invalid_argument("avwis.reference_length must be positive");
         }
         if (refine && in.grid_format != "xyz") {
@@ -163,22 +171,22 @@ Inputs read_inputs()
     } else {
         throw std::invalid_argument("unknown avwis.grid_format");
     }
-    read_boundary(pp,in);
+    read_boundary(pp, in);
     // ParmParse returns "name = values". AMReX subsystems may consume their
     // own names after this phase, including after the mesh is constructed.
     // Reserve the AMReX namespaces we delegate to. Unknown prefixes must
     // not hide misspelled AVWiS overrides.
     constexpr std::string_view deferred[] = {
-        "amr", "amrex", "mlmg", "tiny_profiler", "blprofiler", "device", "fab",
-        "fabarray", "geometry", "DistributionMapping", "vismf", "plot", "eb2",
-        "particles", "integration", "sensei"
-    };
+        "amr",    "amrex", "mlmg",     "tiny_profiler", "blprofiler",
+        "device", "fab",   "fabarray", "geometry",      "DistributionMapping",
+        "vismf",  "plot",  "eb2",      "particles",     "integration",
+        "sensei"};
     for (const auto& entry : amrex::ParmParse::getUnusedInputs()) {
-        const auto key = entry.substr(0,entry.find_first_of(" =\t"));
+        const auto key = entry.substr(0, entry.find_first_of(" =\t"));
         const auto dot = key.find('.');
-        const auto ns = key.substr(0,dot);
-        if (dot == std::string::npos || dot+1 == key.size() ||
-            std::find(std::begin(deferred),std::end(deferred),ns) == std::end(deferred)) {
+        const auto ns = key.substr(0, dot);
+        if (dot == std::string::npos || dot + 1 == key.size()
+            || std::find(std::begin(deferred), std::end(deferred), ns) == std::end(deferred)) {
             throw std::invalid_argument("unknown input: " + entry);
         }
     }

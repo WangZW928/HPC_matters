@@ -13,16 +13,16 @@ struct Inputs {
     Index periodic{};
     int max_grid_size = 0;
     Point origin{};
-    Point length{1., 1., 1.};
+    Point length{1.0, 1.0, 1.0};
     Point stretch{};
-    double shear = 0.;
+    double shear = 0.0;
     std::string grid_format = "analytic";
     std::string grid_file;
-    double reference_length = 1.;
+    double reference_length = 1.0;
     Index refine_lo{}, refine_hi{}; // Half-open coarse cell range.
     bool refined() const { return refine_hi != Index{}; }
     Point velocity{};
-    double pressure = 0.;
+    double pressure = 0.0;
     Boundary boundary{};
 };
 

@@ -12,7 +12,7 @@ amrex::Geometry logical_domain(const Inputs& in)
 {
     const amrex::IntVect cells(in.cells[0], in.cells[1], in.cells[2]);
     const amrex::Box domain(amrex::IntVect(0), cells - 1);
-    return {domain, amrex::RealBox(0., 0., 0., 1., 1., 1.), 0, in.periodic};
+    return {domain, amrex::RealBox(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), 0, in.periodic};
 }
 
 amrex::AmrInfo mesh_info(const Inputs& in)
@@ -28,8 +28,7 @@ amrex::AmrInfo mesh_info(const Inputs& in)
 
 } // namespace
 
-Hierarchy::Hierarchy(const Inputs& inputs)
-    : AmrCore(logical_domain(inputs), mesh_info(inputs))
+Hierarchy::Hierarchy(const Inputs& inputs) : AmrCore(logical_domain(inputs), mesh_info(inputs))
 {
     // Static refinement is prescribed exactly, without clustering error tags.
     auto boxes = MakeBaseGrids();
@@ -38,9 +37,9 @@ Hierarchy::Hierarchy(const Inputs& inputs)
     if (inputs.refined()) {
         const auto& lo = inputs.refine_lo;
         const auto& hi = inputs.refine_hi;
-        covered_ = amrex::Box({lo[0],lo[1],lo[2]}, {hi[0]-1,hi[1]-1,hi[2]-1});
+        covered_ = amrex::Box({lo[0], lo[1], lo[2]}, {hi[0] - 1, hi[1] - 1, hi[2] - 1});
         amrex::BoxArray patch(covered_);
-        patch.maxSize(inputs.max_grid_size/2);
+        patch.maxSize(inputs.max_grid_size / 2);
         patch.refine(2);
         SetBoxArray(1, patch);
         SetDistributionMap(1, MakeDistributionMap(1, patch));
@@ -48,8 +47,9 @@ Hierarchy::Hierarchy(const Inputs& inputs)
     SetFinestLevel(maxLevel());
     const auto coordinates = read_coordinates(inputs);
     for (int lev = 0; lev <= finestLevel(); ++lev) {
-        metrics_.push_back(std::make_unique<Metrics>(inputs,coordinates,lev,boxArray(lev),
-            DistributionMap(lev),Geom(lev),lev == 0 ? covered_ : amrex::Box{}));
+        metrics_.push_back(std::make_unique<Metrics>(inputs, coordinates, lev, boxArray(lev),
+                                                     DistributionMap(lev), Geom(lev),
+                                                     lev == 0 ? covered_ : amrex::Box{}));
     }
 }
 
@@ -71,7 +71,10 @@ void Hierarchy::RemakeLevel(int, amrex::Real, const amrex::BoxArray&,
     amrex::Abort("Regridding is not implemented");
 }
 
-void Hierarchy::ClearLevel(int) { amrex::Abort("Cannot clear static levels"); }
+void Hierarchy::ClearLevel(int)
+{
+    amrex::Abort("Cannot clear static levels");
+}
 
 void Hierarchy::ErrorEst(int, amrex::TagBoxArray&, amrex::Real, int)
 {
@@ -100,16 +103,17 @@ void Hierarchy::describe(std::ostream& report) const
         const auto fine = metrics(1).quality();
         active += boxArray(1).numPts() - covered_.numPts();
         stats.volume += fine.volume;
-        stats.min_volume = std::min(stats.min_volume,fine.min_volume);
-        stats.max_aspect = std::max(stats.max_aspect,fine.max_aspect);
-        stats.max_closure = std::max(stats.max_closure,fine.max_closure);
-        stats.max_nonorthogonality = std::max(stats.max_nonorthogonality,fine.max_nonorthogonality);
+        stats.min_volume = std::min(stats.min_volume, fine.min_volume);
+        stats.max_aspect = std::max(stats.max_aspect, fine.max_aspect);
+        stats.max_closure = std::max(stats.max_closure, fine.max_closure);
+        stats.max_nonorthogonality =
+            std::max(stats.max_nonorthogonality, fine.max_nonorthogonality);
     }
-    report << std::setprecision(std::numeric_limits<double>::max_digits10)
-           << " n_cell=" << n[0] << 'x' << n[1] << 'x' << n[2]
-           << " periodic=" << geometry.isPeriodic(0) << geometry.isPeriodic(1) << geometry.isPeriodic(2)
-           << " max_grid_size=" << maxGridSize(0)[0] << " boxes=" << boxes.size() << " cells=" << cells
-           << " levels=" << finestLevel()+1 << " active_cells=" << active
+    report << std::setprecision(std::numeric_limits<double>::max_digits10) << " n_cell=" << n[0]
+           << 'x' << n[1] << 'x' << n[2] << " periodic=" << geometry.isPeriodic(0)
+           << geometry.isPeriodic(1) << geometry.isPeriodic(2)
+           << " max_grid_size=" << maxGridSize(0)[0] << " boxes=" << boxes.size()
+           << " cells=" << cells << " levels=" << finestLevel() + 1 << " active_cells=" << active
            << " volume=" << stats.volume << " min_volume=" << stats.min_volume
            << " max_closure=" << stats.max_closure << " max_aspect=" << stats.max_aspect
            << " max_nonorthogonality=" << stats.max_nonorthogonality;

@@ -10,8 +10,8 @@ namespace avwis {
 namespace {
 
 namespace pd = amrex::ParallelDescriptor;
-using I = amrex::IntVect;
-using V = amrex::RealVect;
+using amrex::IntVect;
+using amrex::RealVect;
 using Field = amrex::MultiFab;
 
 // The fine BoxArray was split on coarse cell boundaries. First restrict on
@@ -22,47 +22,49 @@ void restrict_level(const Metrics& metrics, const LevelFields& fine, LevelFields
     for (amrex::MFIter it(tmp.pressure); it.isValid(); ++it) {
         const auto out = tmp.pressure.array(it);
         const auto src = fine.pressure.const_array(it);
-        const auto m = metrics.view(it);
-        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-            double sum = 0., volume = 0.;
+        const auto fine_metrics = metrics.view(it);
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            double sum = 0.0, volume = 0.0;
             for (int b = 0; b < 8; ++b) {
-                const I p(2*i+(b&1), 2*j+((b>>1)&1), 2*k+((b>>2)&1));
-                const double dv = m.volume(p);
-                sum += dv*src(p);
-                volume += dv;
+                const IntVect child(
+                    2 * i + (b & 1), 2 * j + ((b >> 1) & 1), 2 * k + ((b >> 2) & 1));
+                const double child_volume = fine_metrics.volume(child);
+                sum += child_volume * src(child);
+                volume += child_volume;
             }
-            out(i,j,k) = sum/volume;
+            out(i, j, k) = sum / volume;
         });
     }
-    coarse.pressure.ParallelCopy(tmp.pressure,0,0,1);
+    coarse.pressure.ParallelCopy(tmp.pressure, 0, 0, 1);
+
     for (int d = 0; d < 3; ++d) {
-        const auto a = I::TheDimensionVector((d+1)%3);
-        const auto b = I::TheDimensionVector((d+2)%3);
+        const auto a = IntVect::TheDimensionVector((d + 1) % 3);
+        const auto b = IntVect::TheDimensionVector((d + 2) % 3);
         for (amrex::MFIter it(tmp.flux[d]); it.isValid(); ++it) {
             const auto out = tmp.flux[d].array(it);
             const auto src = fine.flux[d].const_array(it);
-            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-                const I p(2*i,2*j,2*k);
-                out(i,j,k) = src(p)+src(p+a)+src(p+b)+src(p+a+b);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect child(2 * i, 2 * j, 2 * k);
+                out(i, j, k) = src(child) + src(child + a) + src(child + b) + src(child + a + b);
             });
         }
-        coarse.flux[d].ParallelCopy(tmp.flux[d],0,0,1);
+        coarse.flux[d].ParallelCopy(tmp.flux[d], 0, 0, 1);
     }
 }
 
-void initialize(const Hierarchy& mesh, int lev, LevelFields& fields, V u, double pressure)
+void initialize(const Hierarchy& mesh, int lev, LevelFields& fields, RealVect u, double pressure)
 {
     // Poison all halos before the first synchronization.
     const double missing = std::numeric_limits<double>::quiet_NaN();
     fields.pressure.setBndry(missing);
-    fields.pressure.setVal(pressure,0,1,0);
+    fields.pressure.setVal(pressure, 0, 1, 0);
     for (int d = 0; d < 3; ++d) {
         fields.flux[d].setBndry(missing);
         for (amrex::MFIter it(fields.flux[d]); it.isValid(); ++it) {
             const auto m = mesh.metrics(lev).view(it);
             const auto q = fields.flux[d].array(it);
-            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-                q(i,j,k) = u.dotProduct(m.area(d,I(i,j,k)));
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                q(i, j, k) = u.dotProduct(m.area(d, IntVect(i, j, k)));
             });
         }
     }
@@ -71,26 +73,39 @@ void initialize(const Hierarchy& mesh, int lev, LevelFields& fields, V u, double
 void reconstruct(const Metrics& metrics, const LevelFields& fields, Field& velocity, bool fine)
 {
     for (amrex::MFIter it(velocity); it.isValid(); ++it) {
-        const auto m = metrics.view(it);
+        const auto metric = metrics.view(it);
         const auto out = velocity.array(it);
-        amrex::GpuArray<amrex::Array4<const double>,3> faces;
-        for (int d = 0; d < 3; ++d) { faces[d] = fields.flux[d].const_array(it); }
+        amrex::GpuArray<amrex::Array4<const double>, 3> faces;
+        for (int d = 0; d < 3; ++d) {
+            faces[d] = fields.flux[d].const_array(it);
+        }
+
         // The fine patch lies strictly inside the domain and has compact
         // axes. Its fluxes cover both faces of each ghost cell.
-        amrex::ParallelFor(fine ? it.fabbox() : it.validbox(), [=] AMREX_GPU_DEVICE(int i,int j,int k) noexcept {
-            const I p(i,j,k);
-            V q;
-            for (int d = 0; d < 3; ++d) {
-                q[d] = 0.5*(faces[d](p)+faces[d](p+I::TheDimensionVector(d)));
-            }
-            // VWiS averages opposite fluxes. Use the matching average area
-            // rows so that a constant Cartesian velocity is reconstructed exactly.
-            const V a = m.row(0,p), b = m.row(1,p), c = m.row(2,p);
-            const V bc = b.crossProduct(c);
-            const double det = a.dotProduct(bc);
-            const V u = (q[0]*bc + q[1]*c.crossProduct(a) + q[2]*a.crossProduct(b))/det;
-            for (int d = 0; d < 3; ++d) { out(p,d) = u[d]; }
-        });
+        amrex::ParallelFor(
+            fine ? it.fabbox() : it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect cell(i, j, k);
+                RealVect mean_flux;
+                for (int d = 0; d < 3; ++d) {
+                    mean_flux[d] =
+                        0.5 * (faces[d](cell) + faces[d](cell + IntVect::TheDimensionVector(d)));
+                }
+
+                // VWiS averages opposite fluxes. Use the matching average area
+                // rows so that a constant Cartesian velocity is reconstructed exactly.
+                const RealVect a = metric.row(0, cell);
+                const RealVect b = metric.row(1, cell);
+                const RealVect c = metric.row(2, cell);
+                const RealVect b_cross_c = b.crossProduct(c);
+                const double det = a.dotProduct(b_cross_c);
+                const RealVect cell_velocity =
+                    (mean_flux[0] * b_cross_c + mean_flux[1] * c.crossProduct(a)
+                     + mean_flux[2] * a.crossProduct(b))
+                    / det;
+                for (int d = 0; d < 3; ++d) {
+                    out(cell, d) = cell_velocity[d];
+                }
+            });
     }
 }
 
@@ -98,16 +113,18 @@ void reconstruct(const Metrics& metrics, const LevelFields& fields, Field& veloc
 
 LevelFields::LevelFields(const amrex::BoxArray& cells, const amrex::DistributionMapping& owners,
                          int ghosts, int pressure_extra)
-    : pressure(cells, owners, 1, ghosts+pressure_extra)
+    : pressure(cells, owners, 1, ghosts + pressure_extra)
 {
     for (int d = 0; d < 3; ++d) {
-        flux[d].define(amrex::convert(cells,I::TheDimensionVector(d)),owners,1,ghosts);
+        flux[d].define(amrex::convert(cells, IntVect::TheDimensionVector(d)), owners, 1, ghosts);
     }
 }
 
 Snapshot::Snapshot(const Hierarchy& mesh, int ghosts)
 {
-    if (ghosts != 1) { throw std::invalid_argument("FlowState requires one ghost layer"); }
+    if (ghosts != 1) {
+        throw std::invalid_argument("FlowState requires one ghost layer");
+    }
     for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
         fields_.emplace_back(mesh.boxArray(lev), mesh.DistributionMap(lev), ghosts);
     }
@@ -116,18 +133,20 @@ Snapshot::Snapshot(const Hierarchy& mesh, int ghosts)
 FlowState::FlowState(const Hierarchy& mesh, Point velocity, double pressure, int ghosts,
                      Boundary boundary, BoundaryFunction profile)
     : mesh_(mesh), ghosts_(ghosts), base_(boundary), profile_(profile),
-      current_(std::make_unique<Snapshot>(mesh,ghosts)),
-      velocity_(mesh.finestLevel()+1), trial_velocity_(mesh.finestLevel()+1)
+      current_(std::make_unique<Snapshot>(mesh, ghosts)), velocity_(mesh.finestLevel() + 1),
+      trial_velocity_(mesh.finestLevel() + 1)
 {
     if (mesh.finestLevel() == 1) {
-        restricted_ = std::make_unique<LevelFields>(amrex::coarsen(mesh.boxArray(1),2),
-                                                    mesh.DistributionMap(1),1,1);
+        restricted_ = std::make_unique<LevelFields>(
+            amrex::coarsen(mesh.boxArray(1), 2), mesh.DistributionMap(1), 1, 1);
     }
-    const V u(velocity[0],velocity[1],velocity[2]);
+    const RealVect u(velocity[0], velocity[1], velocity[2]);
     for (int lev = 0; lev <= mesh.finestLevel(); ++lev) {
-        initialize(mesh,lev,current_->fields_[lev],u,pressure);
+        initialize(mesh, lev, current_->fields_[lev], u, pressure);
     }
-    if (const auto error = synchronize(*current_,velocity_)) { throw CollectiveError(error); }
+    if (const auto error = synchronize(*current_, velocity_)) {
+        throw CollectiveError(error);
+    }
 }
 
 const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
@@ -136,22 +155,35 @@ const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
     if (profile_) {
         double values[24]{};
         if (pd::IOProcessor()) {
-            for (int b = 0; b < 6; ++b) {
-                const auto kind = base_[b].kind;
-                if (kind != BoundaryKind::wall && kind != BoundaryKind::inlet && kind != BoundaryKind::pressure) { continue; }
-                const auto value = profile_(b,base_[b],state.clock_.time,state.clock_.pressure_time);
-                for (int d = 0; d < 3; ++d) { values[4*b+d] = value.velocity[d]; }
-                values[4*b+3] = value.pressure;
+            for (int side = 0; side < 6; ++side) {
+                const auto kind = base_[side].kind;
+                if (kind != BoundaryKind::wall && kind != BoundaryKind::inlet
+                    && kind != BoundaryKind::pressure) {
+                    continue;
+                }
+                const auto value =
+                    profile_(side, base_[side], state.clock_.time, state.clock_.pressure_time);
+                for (int d = 0; d < 3; ++d) {
+                    values[4 * side + d] = value.velocity[d];
+                }
+                values[4 * side + 3] = value.pressure;
             }
         }
-        pd::Bcast(values,24,pd::IOProcessorNumber());
-        for (double v : values) { if (!std::isfinite(v)) { return "nonfinite boundary data"; } }
-        for (int b = 0; b < 6; ++b) {
-            auto& value = state.boundary_[b].value;
-            for (int d = 0; d < 3; ++d) { value.velocity[d] = values[4*b+d]; }
-            value.pressure = values[4*b+3];
+        pd::Bcast(values, 24, pd::IOProcessorNumber());
+        for (double v : values) {
+            if (!std::isfinite(v)) {
+                return "nonfinite boundary data";
+            }
+        }
+        for (int side = 0; side < 6; ++side) {
+            auto& value = state.boundary_[side].value;
+            for (int d = 0; d < 3; ++d) {
+                value.velocity[d] = values[4 * side + d];
+            }
+            value.pressure = values[4 * side + 3];
         }
     }
+
     for (int lev = mesh_.finestLevel(); lev >= 0; --lev) {
         auto& fields = state.fields_[lev];
         const auto period = mesh_.Geom(lev).periodicity();
@@ -159,43 +191,66 @@ const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
             restrict_level(mesh_.metrics(1), state.level(1), *restricted_, fields);
         }
         fields.pressure.FillBoundary(period);
-        for (auto& q : fields.flux) { q.OverrideSync(period); }
-        if (lev == 0) {
-            if (auto error = impose(mesh_,fields,state.boundary_,state.budget_)) { return error; }
+        for (auto& q : fields.flux) {
+            q.OverrideSync(period);
         }
-        for (auto& q : fields.flux) { q.FillBoundary(period); }
+        if (lev == 0) {
+            if (auto error = impose(mesh_, fields, state.boundary_, state.budget_)) {
+                return error;
+            }
+        }
+        for (auto& q : fields.flux) {
+            q.FillBoundary(period);
+        }
     }
-    fill_physical(mesh_,state.fields_[0],state.boundary_);
-    if (restricted_) { prolong_ghosts(mesh_,state.level(0),*restricted_,state.fields_[1]); }
+
+    fill_physical(mesh_, state.fields_[0], state.boundary_);
+    if (restricted_) {
+        prolong_ghosts(mesh_, state.level(0), *restricted_, state.fields_[1]);
+    }
+
     // Validate derived data before publishing any part of the snapshot.
     // A rejected trial must not overwrite outstanding current velocity views.
     for (int lev = 0; lev <= mesh_.finestLevel(); ++lev) {
-        auto& u = velocity[lev];
-        if (!u.isDefined()) { u.define(mesh_.boxArray(lev),mesh_.DistributionMap(lev),3,ghosts_); }
-        reconstruct(mesh_.metrics(lev),state.level(lev),u,lev > 0);
-        if (lev == 0) { fill_velocity(mesh_,u,state.boundary_); }
+        auto& level_velocity = velocity[lev];
+        if (!level_velocity.isDefined()) {
+            level_velocity.define(mesh_.boxArray(lev), mesh_.DistributionMap(lev), 3, ghosts_);
+        }
+        reconstruct(mesh_.metrics(lev), state.level(lev), level_velocity, lev > 0);
+        if (lev == 0) {
+            fill_velocity(mesh_, level_velocity, state.boundary_);
+        }
     }
-    return finite(state,&velocity) ? nullptr : "nonfinite state or halo";
+    return finite(state, &velocity) ? nullptr : "nonfinite state or halo";
 }
 
 void FlowState::begin_trial(double dt, double pressure_time)
 {
-    if (active_) { throw std::logic_error("a trial is already active"); }
+    if (active_) {
+        throw std::logic_error("a trial is already active");
+    }
     const auto& now = current_->clock();
     const double next = now.time + dt;
-    double args[]{dt,pressure_time};
-    pd::Bcast(args,2,pd::IOProcessorNumber());
-    int bad = !(dt > 0. && next > now.time && std::isfinite(next) && std::isfinite(pressure_time)
+    double args[]{dt, pressure_time};
+    pd::Bcast(args, 2, pd::IOProcessorNumber());
+    int bad = !(dt > 0.0 && next > now.time && std::isfinite(next) && std::isfinite(pressure_time)
                 && args[0] == dt && args[1] == pressure_time);
     pd::ReduceIntMax(bad);
-    if (bad) { throw CollectiveError("invalid or inconsistent trial times"); }
-    if (!spare_) { spare_ = std::make_unique<Snapshot>(mesh_,ghosts_); }
-    spare_->clock_ = {now.step+1,next,dt,pressure_time};
+    if (bad) {
+        throw CollectiveError("invalid or inconsistent trial times");
+    }
+
+    if (!spare_) {
+        spare_ = std::make_unique<Snapshot>(mesh_, ghosts_);
+    }
+    spare_->clock_ = {now.step + 1, next, dt, pressure_time};
     for (int lev = 0; lev <= mesh_.finestLevel(); ++lev) {
         const auto& src = current_->level(lev);
         auto& dst = spare_->fields_[lev];
-        Field::Copy(dst.pressure,src.pressure,0,0,1,ghosts_);
-        for (int d = 0; d < 3; ++d) { Field::Copy(dst.flux[d],src.flux[d],0,0,1,ghosts_); }
+        Field::Copy(dst.pressure, src.pressure, 0, 0, 1, ghosts_);
+        for (int d = 0; d < 3; ++d) {
+            Field::Copy(dst.flux[d], src.flux[d], 0, 0, 1, ghosts_);
+        }
     }
     active_ = true;
     prepared_ = false;
@@ -203,7 +258,9 @@ void FlowState::begin_trial(double dt, double pressure_time)
 
 LevelFields& FlowState::trial(int lev)
 {
-    if (!active_) { throw std::logic_error("no active trial"); }
+    if (!active_) {
+        throw std::logic_error("no active trial");
+    }
     prepared_ = false;
     return spare_->fields_.at(lev);
 }
@@ -214,11 +271,15 @@ bool FlowState::finite(const Snapshot& state, const Velocities* velocity) const
     // Before synchronization only valid primary data are meaningful.
     const int width = velocity ? ghosts_ : 0;
     if (velocity) {
-        for (const auto& u : *velocity) { ok &= u.is_finite(0,3,width,true); }
+        for (const auto& u : *velocity) {
+            ok &= u.is_finite(0, 3, width, true);
+        }
     }
     for (const auto& fields : state.fields_) {
-        ok &= fields.pressure.is_finite(0,1,width,true);
-        for (const auto& q : fields.flux) { ok &= q.is_finite(0,1,width,true); }
+        ok &= fields.pressure.is_finite(0, 1, width, true);
+        for (const auto& q : fields.flux) {
+            ok &= q.is_finite(0, 1, width, true);
+        }
     }
     pd::ReduceIntMin(ok);
     return ok != 0;
@@ -226,25 +287,35 @@ bool FlowState::finite(const Snapshot& state, const Velocities* velocity) const
 
 bool FlowState::refresh_trial()
 {
-    if (!active_) { throw std::logic_error("no active trial"); }
-    prepared_ = finite(*spare_) && !synchronize(*spare_,trial_velocity_);
+    if (!active_) {
+        throw std::logic_error("no active trial");
+    }
+    prepared_ = finite(*spare_) && !synchronize(*spare_, trial_velocity_);
     return prepared_;
 }
 
 const Field& FlowState::trial_velocity(int lev) const
 {
-    if (!active_ || !prepared_) { throw std::logic_error("refresh the trial before reading velocity"); }
+    if (!active_ || !prepared_) {
+        throw std::logic_error("refresh the trial before reading velocity");
+    }
     return trial_velocity_.at(lev);
 }
 
 bool FlowState::finish_trial(bool local_success)
 {
-    if (!active_) { throw std::logic_error("no active trial"); }
+    if (!active_) {
+        throw std::logic_error("no active trial");
+    }
+
     int ok = local_success;
     pd::ReduceIntMin(ok);
     const bool accepted = ok && refresh_trial();
     active_ = false;
-    if (!accepted) { return false; }
+    if (!accepted) {
+        return false;
+    }
+
     previous_.swap(current_);
     current_.swap(spare_);
     velocity_.swap(trial_velocity_);

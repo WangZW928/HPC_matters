@@ -35,7 +35,9 @@ constexpr auto backend = "serial";
 // Agree on the inputs before any rank can enter a different file or grid collective.
 bool same_command(int argc, char** argv, const char* app)
 {
-    if (pd::NProcs() == 1) { return true; }
+    if (pd::NProcs() == 1) {
+        return true;
+    }
     const char* defaults = std::getenv("AMREX_DEFAULT_INIT");
     // NUL separates arguments even when an individual value contains a newline.
     amrex::Vector<char> local;
@@ -45,7 +47,9 @@ bool same_command(int argc, char** argv, const char* app)
     };
     append(app);
     append(defaults ? defaults : "");
-    for (int i = 1; i < argc; ++i) { append(argv[i]); }
+    for (int i = 1; i < argc; ++i) {
+        append(argv[i]);
+    }
     auto reference = local;
     amrex::BroadcastArray(reference, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
     int mismatch = local != reference;
@@ -59,14 +63,17 @@ std::string check_command(int argc, char** argv, const char* app)
         // Even argc=1 would still parse FILE directives from inconsistent
         // environments. All peers agreed on this fatal error before ParmParse.
         if (pd::IOProcessor()) {
-            std::cerr << "AVWiS error: all ranks must use the same program, arguments and AMREX_DEFAULT_INIT"
+            std::cerr << "AVWiS error: all ranks must use the same program, "
+                         "arguments and AMREX_DEFAULT_INIT"
                       << std::endl;
         }
         pd::Barrier();
-        pd::Abort(2,false);
+        pd::Abort(2, false);
         std::abort();
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--help") { return {}; }
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        return {};
+    }
     if (argc < 3 || std::string_view(argv[1]) != "--check" || argv[2][0] == '-'
         || std::string_view(argv[2]).find('=') != std::string_view::npos) {
         return "expected --check and an input file";
@@ -93,8 +100,11 @@ Inputs agreed_inputs()
 {
     Inputs inputs;
     std::string error;
-    try { inputs = read_inputs(); }
-    catch (const std::invalid_argument& e) { error = e.what(); }
+    try {
+        inputs = read_inputs();
+    } catch (const std::invalid_argument& e) {
+        error = e.what();
+    }
     reject_if_any(std::move(error));
     return inputs;
 }
@@ -102,7 +112,7 @@ Inputs agreed_inputs()
 [[noreturn]] void fatal_local_error(const char* message)
 {
     std::cerr << "AVWiS fatal on rank " << pd::MyProc() << ": " << message << std::endl;
-    pd::Abort(2,false);
+    pd::Abort(2, false);
     std::abort();
 }
 
@@ -112,8 +122,10 @@ void reject_if_any(std::string message)
 {
     int first = message.empty() ? pd::NProcs() : pd::MyProc();
     pd::ReduceIntMin(first);
-    if (first == pd::NProcs()) { return; }
-    amrex::BroadcastString(message,pd::MyProc(),first,pd::Communicator());
+    if (first == pd::NProcs()) {
+        return;
+    }
+    amrex::BroadcastString(message, pd::MyProc(), first, pd::Communicator());
     throw CollectiveError(message);
 }
 
@@ -133,9 +145,12 @@ int launch(int argc, char** argv, const char* app, Check& check)
     });
     amrex::Initialize(argc, argv);
     if (!error.empty() || help) {
-        if (!error.empty()) { amrex::Print(std::cerr) << "AVWiS error: " << error << '\n'; }
-        amrex::Print() << "Usage: " << app << " --check INPUT [avwis.key=value ...]\n"
-                       << "Check the static mesh and initial layout. No time steps or file output.\n";
+        if (!error.empty()) {
+            amrex::Print(std::cerr) << "AVWiS error: " << error << '\n';
+        }
+        amrex::Print()
+            << "Usage: " << app << " --check INPUT [avwis.key=value ...]\n"
+            << "Check the static mesh and initial layout. No time steps or file output.\n";
     } else {
         try {
             const auto inputs = agreed_inputs();
