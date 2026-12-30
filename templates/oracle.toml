@@ -1,0 +1,10 @@
+# 按需要重复 [[checks]]。limit 必须换成数值，各判据使用唯一名称。
+# gate 可取 implementation、verification、validation、performance。
+# op 可取 <=、>=、==。同一组的判据全部通过才算通过。
+[[checks]]
+name = "<metric_id>"
+gate = "<group>"
+reference = "<独立参照的版本、工况、采样和误差定义>"
+unit = "<单位或无量纲约定>"
+op = "<comparison>"
+limit = "<number>"

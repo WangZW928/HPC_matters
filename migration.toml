@@ -1,0 +1,118 @@
+# 固定对照版本。每项描述一个可单独验收的旧行为，程序名只用来定位来源。
+baseline = "2b9d4413c785ee7bb4b8877df02ff2e39795fa28"
+root = "CFD/vwis2.0"
+
+[items.laminar_channel]
+entry = "avwis"
+reference = "run_cases/mapped_channel_reference/README.md"
+goal = "正交拉伸通道的层流剖面、流量、壁面剪应力与三档加密"
+
+[items.projection]
+entry = "avwis"
+reference = "amrex_port/inputs/p4_periodic_projection.in"
+goal = "周期压力投影和面通量散度，显式约定压力基准与时间层"
+
+[items.taylor_green]
+entry = "avwis"
+reference = "amrex_port/inputs/p10_taylor_green_mms_16.in"
+goal = "制造解、误差范数与空间收敛"
+
+[items.cavity]
+entry = "avwis"
+reference = "run_cases/lid_driven_cavity/README.md"
+goal = "移动壁与薄层周期分盒，另行核对稳态和外部参考"
+
+[items.mapped_pressure]
+entry = "avwis"
+reference = "amrex_port/inputs/mapped_pressure_wave.in"
+goal = "映射压力波，区分累计修正和瞬时压力，保留失败对照"
+
+[items.curvilinear_flow]
+entry = "avwis_general_flow"
+reference = "amrex_port/examples/channel.in"
+goal = "扭曲网格体力驱动、通量推进和场输出"
+
+[items.multiblock]
+entry = "avwis_general_flow"
+reference = "amrex_port/tests/multiblock/audit.py"
+goal = "外部网格读入、共形接缝、坐标和面度量"
+
+[items.restart]
+entry = "avwis_general_flow"
+reference = "amrex_port/tests/general_restart_audit.py"
+goal = "时间历史、换布局续算和失败回滚，单列跨版本读写范围"
+
+[items.les]
+entry = "avwis_general_flow"
+reference = "amrex_port/tests/les_flow_audit.py"
+goal = "常系数与动态 LES 的应力、耗散、时间处理及续算"
+
+[items.open_channel]
+entry = "avwis_nasa_bump_channel"
+reference = "amrex_port/examples/bump.in"
+goal = "开放通道进出口流量与质量平衡"
+
+[items.bump]
+entry = "avwis_nasa_bump_channel"
+reference = "_Docs/verification/凸起通道.md"
+goal = "完整凸起网格的压降与压力敏感性，分开评估旧版一致性和网格误差"
+
+[items.mac_channel]
+entry = "avwis_turbulent_channel"
+reference = "amrex_port/cases/full512/README.md"
+goal = "交错网格湍流统计、DNS 对照、跨卡续算和强弱扩展"
+
+[items.native_channel]
+entry = "avwis_vwis_turbulent_channel"
+reference = "amrex_port/tests/vwis_turbulent_channel_audit.py"
+goal = "原生时间推进与近壁模型，单列流量和均速未达标项"
+
+[items.static_body]
+entry = "avwis_ibm_flow"
+reference = "amrex_port/cases/ibm/static_cylinder.in"
+goal = "静止体分类、强迫点插值和压力黏性载荷"
+
+[items.moving_body]
+entry = "avwis_ibm_flow"
+reference = "amrex_port/cases/ibm/oscillating_cylinder.in"
+goal = "规定运动、单元开闭、局部守恒与跨步载荷"
+
+[items.fsi]
+entry = "avwis_ibm_flow"
+reference = "amrex_port/cases/ibm/fsi_cylinder.in"
+goal = "流体力驱动刚体平移、耦合及联合续算，区分时间和空间加密"
+
+[items.multibody]
+entry = "avwis_ibm_flow"
+reference = "amrex_port/cases/ibm/tandem.in"
+goal = "串列多体共享流场，逐体独立载荷与运动"
+
+[items.rotor]
+entry = "avwis_ibm_flow"
+reference = "amrex_port/cases/ibm/rotor.in"
+goal = "实体转子运动与角动量收支，独立核对两种轴功的符号"
+
+[items.actuator]
+entry = "avwis_actuator_flow"
+reference = "amrex_port/cases/actuator/README.md"
+goal = "致动线、面和盘的采样、分力、载荷与力功一致性"
+
+[items.wind_turbine]
+entry = "avwis_actuator_flow"
+reference = "amrex_port/cases/actuator/nrel5mw/README.md"
+goal = "整圈积分与叶尖局部涡结构分别验收，按目标网格测整步代价"
+
+[items.plane]
+entry = "avwis_extract_plane"
+reference = "amrex_port/tests/ibm/extract_plane.py"
+goal = "场文件切面、坐标、变量顺序与精度"
+
+[items.surface]
+entry = "avwis_convert_surface"
+reference = "amrex_port/tests/convert_surface.py"
+goal = "表面网格转换和无效输入处理"
+
+[items.legacy_launch]
+entry = "test_"
+reference = "amrex_port/tests/test_vwis_control.py"
+goal = "旧启动命令的参数含义、步号和拒绝行为，按需提供适配"

@@ -1,0 +1,7 @@
+{
+  "revision": "<被测源码完整提交号>",
+  "fingerprint": "<在测量前用 --fingerprint 得到的值>",
+  "environment": "<硬件、后端、工具链、构建选项、分区与执行命令>",
+  "artifact": "<包含原始数据、复测命令与摘要的归档地址或编号>",
+  "values": {}
+}
