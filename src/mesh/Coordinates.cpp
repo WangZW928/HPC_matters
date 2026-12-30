@@ -1,4 +1,5 @@
 #include "mesh/Metrics.H"
+#include "execution/Collective.H"
 
 #include <AMReX_Utility.H>
 
@@ -143,7 +144,7 @@ Values read_coordinates(const Inputs& in)
         catch (const std::invalid_argument& e) { error = e.what(); }
     }
     amrex::BroadcastString(error, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
-    if (!error.empty()) { throw std::invalid_argument(error); }
+    if (!error.empty()) { throw CollectiveError(error); }
     if (in.grid_format == "xyz") {
         amrex::BroadcastArray(data, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
     }
@@ -179,6 +180,7 @@ Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex:
     } else {
         const bool imported = in.grid_format == "xyz";
         int start = 0;
+        std::string axis_error;
         constexpr double tau = 6.28318530717958647693;
         for (int d = 0; d < 3; ++d) {
             const int n = geom.Domain().length(d);
@@ -193,14 +195,17 @@ Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex:
                     axis[i] = in.origin[d] + in.length[d]*s;
                 }
                 if (!std::isfinite(axis[i]) || (i && axis[i] <= axis[i-1])) {
-                    throw std::invalid_argument("non-increasing or nonfinite axis " + std::to_string(d)
-                                                + " at node " + std::to_string(i));
+                    axis_error = "non-increasing or nonfinite axis " + std::to_string(d)
+                               + " at node " + std::to_string(i);
+                    break;
                 }
             }
+            if (!axis_error.empty()) { break; }
             start += in.cells[d]+1;
             axes_[d].resize(n+1);
             amrex::Gpu::copy(amrex::Gpu::hostToDevice, axis.begin(), axis.end(), axes_[d].begin());
         }
+        reject_if_any(std::move(axis_error));
     }
     initialize(boxes, owners, geom, covered, level);
 }

@@ -29,18 +29,29 @@ add_library(avwis_core STATIC
 target_include_directories(avwis_core PUBLIC src)
 target_link_libraries(avwis_core PUBLIC AMReX::amrex_3d)
 target_compile_features(avwis_core PUBLIC cxx_std_17)
-target_compile_options(avwis_core PRIVATE
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>)
-if(AMReX_CUDA)
-    setup_target_for_cuda_compilation(avwis_core)
-endif()
+function(avwis_compile_options target)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>"
+        "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>")
+    if(AMReX_CUDA)
+        setup_target_for_cuda_compilation(${target})
+        if(MSVC)
+            target_compile_options(${target} PRIVATE "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xcompiler=/W4>")
+        else()
+            # NVCC emits GNU line markers that trigger GCC -Wpedantic in generated stubs.
+            target_compile_options(${target} PRIVATE
+                "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xcompiler=-Wall,-Wextra>"
+                "$<$<COMPILE_LANG_AND_ID:CUDA,Clang>:-Wall;-Wextra;-Wpedantic>")
+        endif()
+    endif()
+endfunction()
+avwis_compile_options(avwis_core)
 
 foreach(app IN ITEMS avwis avwis_mesh)
     add_executable(${app} applications/${app}/main.cpp)
     target_link_libraries(${app} PRIVATE avwis_core)
-    if(AMReX_CUDA)
-        setup_target_for_cuda_compilation(${app})
-    endif()
+    avwis_compile_options(${app})
     install(TARGETS ${app} RUNTIME DESTINATION bin)
 endforeach()
 install(FILES cases/startup/inputs DESTINATION share/avwis/cases/startup)
@@ -50,9 +61,7 @@ install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
 if(BUILD_TESTING)
     add_executable(test_mesh_state tests/unit/MeshState.cpp)
     target_link_libraries(test_mesh_state PRIVATE avwis_core)
-    if(AMReX_CUDA)
-        setup_target_for_cuda_compilation(test_mesh_state)
-    endif()
+    avwis_compile_options(test_mesh_state)
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
     set(mesh_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_mesh_state.py"
         $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> $<TARGET_FILE:test_mesh_state>
@@ -65,7 +74,7 @@ if(BUILD_TESTING)
     set(launch_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_launch.py"
         $<TARGET_FILE:avwis> $<TARGET_FILE:avwis_mesh> "${CMAKE_CURRENT_SOURCE_DIR}/cases/startup/inputs")
     add_test(NAME startup_cli COMMAND ${launch_command})
-    if(AMReX_MPI AND NOT AMReX_CUDA)
+    if(AMReX_MPI)
         add_test(NAME mesh_state_mpi COMMAND ${mesh_command} 2
             "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
         add_test(NAME startup_mpi COMMAND ${check_command} 2

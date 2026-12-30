@@ -1,5 +1,6 @@
 #include "simulation/Check.H"
 #include "state/FlowState.H"
+#include "execution/Collective.H"
 
 #include <AMReX_Reduce.H>
 #include <AMReX_iMultiFab.H>
@@ -36,7 +37,7 @@ void check_simulation(const Inputs& inputs, std::ostream& report)
             counts[d+1] += mask->sum(0,0,true);
         }
         const auto& velocity = state.velocity(lev);
-        if (!velocity.is_finite()) { throw std::invalid_argument("nonfinite reconstructed velocity"); }
+        if (!velocity.is_finite()) { throw CollectiveError("nonfinite reconstructed velocity"); }
         for (MFIter it(pressure); it.isValid(); ++it) {
             counts[0] += it.validbox().numPts();
             const auto p = pressure.const_array(it);

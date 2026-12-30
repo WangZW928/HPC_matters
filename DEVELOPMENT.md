@@ -116,11 +116,13 @@ for mpi in OFF ON; do
 done
 ```
 
-运行 CTest 需要 Python 3.7 以上版本。各构建都执行 `startup`、`startup_cli` 和 `mesh_state`。CPU MPI 构建另执行双进程 `startup_mpi` 和 `mesh_state_mpi`。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，默认测试只用单卡。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
+运行 CTest 需要 Python 3.7 以上版本。各构建都执行 `startup`、`startup_cli` 和 `mesh_state`。启用 MPI 的 CPU 和 CUDA 构建另执行双进程 `startup_mpi` 和 `mesh_state_mpi`。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
 
 ### 启动检查的范围
 
-两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。
+两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。未识别的 `avwis.*`、无前缀键及拼错的命名空间会被拒绝。`amr.*`、`mlmg.*`、`tiny_profiler.*`、`fab.*` 等[已登记的 AMReX 命名空间](src/config/Inputs.cpp)可由子系统稍后读取，检查通过不保证这些参数已生效。
+
+**并行失败处理。** 输入解析、坐标检查等局部阶段结束时，所有进程共同决定是否继续。已通过广播或归约确认的错误可共同退出。进入试算后各进程用成功标记决定接受或回退。若回调意外抛出局部异常，其他进程可能已在不同的通信中，程序会报告出错进程并终止整个作业。启动参数不一致时在解析环境参数之前终止。
 
 | 参数 | 当前含义 |
 |---|---|

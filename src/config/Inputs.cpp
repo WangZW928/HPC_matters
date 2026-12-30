@@ -2,9 +2,11 @@
 
 #include <AMReX_ParmParse.H>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -120,8 +122,24 @@ Inputs read_inputs()
     } else {
         throw std::invalid_argument("unknown avwis.grid_format");
     }
-    const auto unused = amrex::ParmParse::getUnusedInputs();
-    if (!unused.empty()) { throw std::invalid_argument("unknown input: " + unused.front()); }
+    // ParmParse returns "name = values". AMReX subsystems may consume their
+    // own names after this phase, including after the mesh is constructed.
+    // Reserve the AMReX namespaces we delegate to. Unknown prefixes must
+    // not hide misspelled AVWiS overrides.
+    constexpr std::string_view deferred[] = {
+        "amr", "amrex", "mlmg", "tiny_profiler", "blprofiler", "device", "fab",
+        "fabarray", "geometry", "DistributionMapping", "vismf", "plot", "eb2",
+        "particles", "integration", "sensei"
+    };
+    for (const auto& entry : amrex::ParmParse::getUnusedInputs()) {
+        const auto key = entry.substr(0,entry.find_first_of(" =\t"));
+        const auto dot = key.find('.');
+        const auto ns = key.substr(0,dot);
+        if (dot == std::string::npos || dot+1 == key.size() ||
+            std::find(std::begin(deferred),std::end(deferred),ns) == std::end(deferred)) {
+            throw std::invalid_argument("unknown input: " + entry);
+        }
+    }
     validate(in, refine);
     return in;
 }

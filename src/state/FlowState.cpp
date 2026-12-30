@@ -1,4 +1,5 @@
 #include "state/FlowState.H"
+#include "execution/Collective.H"
 
 #include <cmath>
 #include <limits>
@@ -123,7 +124,7 @@ FlowState::FlowState(const Hierarchy& mesh, Point velocity, double pressure, int
         initialize(mesh,lev,current_->fields_[lev],u,pressure);
     }
     synchronize(*current_);
-    if (!finite(*current_)) { throw std::invalid_argument("nonfinite initial state"); }
+    if (!finite(*current_)) { throw CollectiveError("nonfinite initial state"); }
 }
 
 void FlowState::synchronize(Snapshot& state)
@@ -163,7 +164,7 @@ void FlowState::begin_trial(double dt, double pressure_time)
     int bad = !(dt > 0. && next > now.time && std::isfinite(next) && std::isfinite(pressure_time)
                 && args[0] == dt && args[1] == pressure_time);
     pd::ReduceIntMax(bad);
-    if (bad) { throw std::invalid_argument("invalid or inconsistent trial times"); }
+    if (bad) { throw CollectiveError("invalid or inconsistent trial times"); }
     if (!spare_) { spare_ = std::make_unique<Snapshot>(mesh_,ghosts_); }
     spare_->clock_ = {now.step+1,next,dt,pressure_time};
     for (int lev = 0; lev <= mesh_.finestLevel(); ++lev) {

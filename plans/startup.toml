@@ -16,6 +16,7 @@ inputs = [
     "cases/startup/inputs",
     "src/config/Inputs.H",
     "src/config/Inputs.cpp",
+    "src/execution/Collective.H",
     "src/execution/Launch.H",
     "src/execution/Launch.cpp",
     "src/mesh/Coordinates.cpp",
@@ -30,4 +31,5 @@ inputs = [
     "tests/integration/process_check.py",
     "tests/integration/check_launch.py",
     "tests/integration/check_startup.py",
+    "tests/unit/MeshState.cpp",
 ]

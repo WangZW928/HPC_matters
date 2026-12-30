@@ -16,6 +16,7 @@ inputs = [
     "cases/mesh_state/inputs",
     "src/config/Inputs.H",
     "src/config/Inputs.cpp",
+    "src/execution/Collective.H",
     "src/execution/Launch.H",
     "src/execution/Launch.cpp",
     "src/mesh/Coordinates.cpp",

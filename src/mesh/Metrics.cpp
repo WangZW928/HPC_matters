@@ -1,4 +1,5 @@
 #include "mesh/Metrics.H"
+#include "execution/Collective.H"
 
 #include <AMReX_Reduce.H>
 #include <limits>
@@ -153,14 +154,14 @@ MeshQuality assess(const Metrics& metrics, const amrex::BoxArray& boxes, const a
     if (bad != no_error) {
         std::ostringstream msg;
         msg << "invalid metric on level " << level << " at cell " << extent.atOffset(bad);
-        throw std::invalid_argument(msg.str());
+        throw CollectiveError(msg.str());
     }
     double sum = amrex::get<0>(result), minimum = amrex::get<1>(result);
     double maxima[]{amrex::get<2>(result),amrex::get<3>(result),amrex::get<4>(result)};
     ParallelDescriptor::ReduceRealSum(sum);
     ParallelDescriptor::ReduceRealMin(minimum);
     ParallelDescriptor::ReduceRealMax(maxima,3);
-    if (!std::isfinite(sum)) { throw std::invalid_argument("nonfinite mesh volume"); }
+    if (!std::isfinite(sum)) { throw CollectiveError("nonfinite mesh volume"); }
     return {sum,minimum,maxima[0],maxima[1],maxima[2]};
 }
 
