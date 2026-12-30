@@ -1,0 +1,16 @@
+# Stationary channel with a tangential moving lid, a slip plane and a periodic span.
+avwis.n_cell = 8 6 4
+avwis.max_grid_size = 4
+avwis.periodic = 0 0 1
+avwis.length = 2 3 4
+avwis.stretch = 0 0.35 0
+avwis.refine_lo = 2 1 1
+avwis.refine_hi = 6 5 3
+avwis.velocity = 0.25 0 0
+avwis.pressure = 7
+avwis.bc.xlo = inlet
+avwis.bc.xlo.velocity = 1 0 0
+avwis.bc.xhi = balance
+avwis.bc.ylo = slip
+avwis.bc.yhi = wall
+avwis.bc.yhi.velocity = 0.5 0 0

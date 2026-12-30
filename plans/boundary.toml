@@ -1,0 +1,17 @@
+stage = "research"
+question = "给定边界和试算场，换分盒与进程数后，混合交错场的一层邻域与开口流量能否按同一离散约定重建？"
+scope = "静止单块三维 FP64，六个整面和一层邻域。检查同层、周期、物理面、交角及内部 2 倍静态加密。"
+baseline = "对照 main 的 AVWiSGeneralVelocityBoundary.cpp、CartesianBoundaryConfig.cpp 和 VWiS 的 BcsUtility.C。按独立的笛卡尔镜像、斜面法向、离散开口面积和粗细层解析场逐点复算。"
+reuse = "沿用参数入口、AmrCore、MultiFab、面积向量、试算快照和粗层回填。单一同步路径取代缺失邻域的 NaN 占位。"
+non_goals = "不求解压力方程，不提供时间积分、湍流入口回放、强回流稳定性结论或四阶模板。"
+budget = "CPU 串行和 MPI 双进程，8 × 6 × 4 及内部细层。另用 2 × 512 × 512 比较单盒与多盒的流量归约。另测本机 CUDA。"
+promote_if = "两个后端分别通过边界流量、各类邻域、重试、非法组合和粗细层解析检查。"
+stop_if = "出现漏填、非有限值、分区依赖、面积或符号错误，或被拒绝的试算改变已接受边界数据时停止。"
+review_at = "首个动量或压力算子接入前，用该算子的实际模板复核交角、压力修正条件和粗细层散度。"
+decision = "待串行和 MPI 分项复算。"
+inputs = [
+    "cases/boundary/inputs",
+    "tests/integration/process_check.py",
+    "tests/integration/check_boundary.py",
+    "tests/unit/Boundary.cpp",
+]

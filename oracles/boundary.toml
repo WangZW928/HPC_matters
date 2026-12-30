@@ -1,0 +1,81 @@
+backends = ["serial", "mpi"]
+
+[[checks]]
+name = "channels"
+gate = "implementation"
+reference = "最大分盒为 4、8 各一组。逐份检查拉伸网格、静态细层及周期交角，先污染邻域再刷新。"
+unit = "组"
+op = "=="
+limit = 2
+
+[[checks]]
+name = "reverse"
+gate = "implementation"
+reference = "高端入口、低端流量平衡出口，两种布局均从反向外推值开始。"
+unit = "组"
+op = "=="
+limit = 2
+
+[[checks]]
+name = "skew"
+gate = "implementation"
+reference = "斜切和变法向节点文件各两种布局，含周期角点、定压时刻和用户函数失效回滚。"
+unit = "组"
+op = "=="
+limit = 4
+
+[[checks]]
+name = "rejected"
+gate = "implementation"
+reference = "周期冲突、未知边界、普通和极大穿透壁速、流量不相容、多出口、缺压力、缺速度、额外压力、定压冲突及缺内面。"
+unit = "次"
+op = "=="
+limit = 11
+
+[[checks]]
+name = "reductions"
+gate = "implementation"
+reference = "2 × 512 × 512 的均匀入口，检查单盒和 64 盒的总量与修正。误差计入 balance。"
+unit = "组"
+op = "=="
+limit = 2
+
+[[checks]]
+name = "recovered"
+gate = "implementation"
+reference = "切向壁速使中心速度镜像溢出，拒绝后检查原速度视图、历史和缩步重试。"
+unit = "次"
+op = "=="
+limit = 1
+
+[[checks]]
+name = "pressure"
+gate = "verification"
+reference = "中心位置的 1+2x+3y+z 与定压面镜像。按 max(1,|参照|) 归一化后取最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "flux"
+gate = "verification"
+reference = "按拉伸轴节点复算积分流率，含单侧回流、交角和靠墙细面。按 max(1,|参照|) 归一化后取最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "velocity"
+gate = "verification"
+reference = "按对面速度均值、移动壁镜像和斜面法向反射逐分量复算。按 max(1,|参照|) 归一化后取最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "balance"
+gate = "verification"
+reference = "开口面积 12，进出流量各 12，净流量为 0。均匀、反向及非均匀外推的修正分别为 0.75、1、0.625。零目标流量另测修正 −0.3。按 max(1,|参照|) 归一化后取最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-12
