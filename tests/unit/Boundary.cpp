@@ -9,9 +9,9 @@
 #include <limits>
 
 namespace {
+
 using amrex::IntVect;
 using Field = amrex::MultiFab;
-namespace pd = amrex::ParallelDescriptor;
 
 void require(bool ok)
 {
@@ -37,8 +37,12 @@ template <class Check> void inspect(const Field& field, Check check)
 }
 
 struct Errors {
-    double pressure = 0.0, flux = 0.0, velocity = 0.0, balance = 0.0;
-    amrex::Long exterior = 0, interface = 0;
+    double pressure = 0.0;
+    double flux = 0.0;
+    double velocity = 0.0;
+    double balance = 0.0;
+    amrex::Long exterior = 0;
+    amrex::Long interface = 0;
     static void compare(double& error, double a, double b)
     {
         require(std::isfinite(a) && std::isfinite(b));
@@ -48,8 +52,8 @@ struct Errors {
     {
         double values[]{pressure, flux, velocity, balance};
         amrex::Long counts[]{exterior, interface};
-        pd::ReduceRealMax(values, 4);
-        pd::ReduceLongSum(counts, 2);
+        amrex::ParallelDescriptor::ReduceRealMax(values, 4);
+        amrex::ParallelDescriptor::ReduceLongSum(counts, 2);
         out << std::setprecision(17) << " pressure=" << values[0] << " flux=" << values[1]
             << " velocity=" << values[2] << " balance=" << values[3] << " exterior=" << counts[0]
             << " interface=" << counts[1];
@@ -131,7 +135,9 @@ double ux(int i, int k, int r)
     // At the fine patch high edge the first exterior x-face lies halfway
     // between coarse faces 6 and 7. The latter has the nonuniform donor.
     if (r == 2 && i == 13) {
-        const int c = k / 2, a = (c + 3) % 4, b = (c + 1) % 4;
+        const int c = k / 2;
+        const int a = (c + 3) % 4;
+        const int b = (c + 1) % 4;
         const double slope = (ux(7, b, 1) - ux(7, a, 1)) / 2.0;
         return 0.5 * (1.0 + ux(7, c, 1) + (k % 2 ? 0.25 : -0.25) * slope);
     }
@@ -153,7 +159,8 @@ void channel_cells(const avwis::FlowState& state, int lev, Errors& errors)
 {
     const int r = 1 << lev;
     inspect(state.current().level(lev).pressure, [&](IntVect p, auto data) {
-        const auto i = std::clamp(p[0], 0, 8 * r - 1), j = std::clamp(p[1], 0, 6 * r - 1);
+        const auto i = std::clamp(p[0], 0, 8 * r - 1);
+        const auto j = std::clamp(p[1], 0, 6 * r - 1);
         const int k = (p[2] + 4 * r) % (4 * r);
         if (p[0] != i || p[1] != j) {
             ++errors.exterior;
@@ -166,26 +173,28 @@ void channel_cells(const avwis::FlowState& state, int lev, Errors& errors)
         Errors::compare(errors.pressure, data(p), expected);
     });
     inspect(state.velocity(lev), [&](IntVect p, auto data) {
-        const auto i = std::clamp(p[0], 0, 8 * r - 1), j = std::clamp(p[1], 0, 6 * r - 1);
+        const auto i = std::clamp(p[0], 0, 8 * r - 1);
+        const auto j = std::clamp(p[1], 0, 6 * r - 1);
         const int k = (p[2] + 4 * r) % (4 * r);
-        double x = 0.5 * (ux(i, k, r) + ux(i + 1, k, r)), v = 0.5 * (uy(j, r) + uy(j + 1, r)),
-               z = 0.75 + 0.5 * (y(j, r) + y(j + 1, r));
+        double velocity_x = 0.5 * (ux(i, k, r) + ux(i + 1, k, r));
+        double velocity_y = 0.5 * (uy(j, r) + uy(j + 1, r));
+        double velocity_z = 0.75 + 0.5 * (y(j, r) + y(j + 1, r));
         if (p[0] < 0) {
-            x = 2.0 - x;
-            v = -v;
-            z = -z;
+            velocity_x = 2.0 - velocity_x;
+            velocity_y = -velocity_y;
+            velocity_z = -velocity_z;
         }
         if (p[1] < 0) {
-            v = -v;
+            velocity_y = -velocity_y;
         }
         if (p[1] >= 6 * r) {
-            x = p[0] < 0 ? 2.0 - x : 1.0 - x;
-            v = -v;
-            z = -z;
+            velocity_x = p[0] < 0 ? 2.0 - velocity_x : 1.0 - velocity_x;
+            velocity_y = -velocity_y;
+            velocity_z = -velocity_z;
         }
-        Errors::compare(errors.velocity, data(p, 0), x);
-        Errors::compare(errors.velocity, data(p, 1), v);
-        Errors::compare(errors.velocity, data(p, 2), z);
+        Errors::compare(errors.velocity, data(p, 0), velocity_x);
+        Errors::compare(errors.velocity, data(p, 1), velocity_y);
+        Errors::compare(errors.velocity, data(p, 2), velocity_z);
     });
 }
 
@@ -312,8 +321,9 @@ void clipped_outlet(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Error
     // remain active. Their mean over the entire outlet must be .1.
     Errors::compare(errors.balance, budget.correction, -0.425);
     inspect(state.current().level(0).flux[0], [&](IntVect p, auto data) {
-        if (p[0] != 8 || p[1] < 0 || p[1] >= 6)
+        if (p[0] != 8 || p[1] < 0 || p[1] >= 6) {
             return;
+        }
         const double speed = std::max(0.0, 0.25 * ((p[2] + 4) % 4) - 0.425);
         Errors::compare(errors.balance, data(p), speed * (y(p[1] + 1, 1) - y(p[1], 1)));
         require(data(p) >= 0.0);
@@ -322,8 +332,9 @@ void clipped_outlet(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Error
 
 void wall_band(avwis::Inputs in, Errors& errors, double length, double speed)
 {
-    for (auto& v : in.length)
+    for (auto& v : in.length) {
         v *= length;
+    }
     in.periodic = {1, 0, 1};
     in.refine_lo = {0, 0, 0};
     in.refine_hi = {8, 3, 4};
@@ -361,7 +372,8 @@ void wall_band(avwis::Inputs in, Errors& errors, double length, double speed)
     });
     inspect(state.current().level(1).flux[0], [&](IntVect p, auto data) {
         const int j = p[1];
-        const double a = j < 0 ? -y(1, 2) : y(j, 2), b = y(j + 1, 2);
+        const double a = j < 0 ? -y(1, 2) : y(j, 2);
+        const double b = y(j + 1, 2);
         Errors::compare(errors.flux, data(p) / (length * length * speed), 0.25 * (b * b - a * a));
     });
 }
@@ -389,8 +401,9 @@ void corners(avwis::Inputs in, Errors& errors)
     avwis::Hierarchy mesh(in);
     avwis::FlowState pressure(mesh, in);
     inspect(pressure.current().level(0).pressure, [&](IntVect p, auto data) {
-        if (p[0] == -1 && p[1] == -1)
+        if (p[0] == -1 && p[1] == -1) {
             Errors::compare(errors.pressure, data(p), 7.0);
+        }
     });
     in.boundary[0].kind = avwis::BoundaryKind::slip;
     in.boundary[2].kind = avwis::BoundaryKind::wall;
@@ -424,7 +437,7 @@ void check(const avwis::Inputs& in, std::ostream& out)
         seed(mesh, state);
         clipped_outlet(in, mesh, errors);
         wall_band(in, errors, 1.0, 1.0);
-        wall_band(in, errors, 1.e100, 1.e20);
+        wall_band(in, errors, 1.0e100, 1.0e20);
         corners(in, errors);
         for (int lev = 0; lev < 2; ++lev) {
             channel_cells(state, lev, errors);

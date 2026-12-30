@@ -33,16 +33,19 @@
 
 ## C++ 与 CUDA 代码风格
 
-程序入口、计算模块和测试共用根目录的 [`.clang-format`](.clang-format)。用 4 个空格缩进，每行以 100 列为限。类内短函数可写在一行，其余函数定义的左花括号另起一行。分支和循环体展开书写。保留头文件的引入顺序。
-
-类型用 `PascalCase`，函数、变量和枚举值用 `snake_case`，私有数据成员以 `_` 结尾。网格下标可用 `i`、`j`、`k`，跨越多个计算阶段的量应写明物理含义，如 `outward_flux`。浮点常量写成 `0.0`、`0.5`、`1.0e-12`。命名和常量写法由代码审查核对。
-
-持续集成使用 clang-format 23.1.1。在仓库根目录运行下列命令检查 Git 跟踪的源码。整理单个文件可运行 `clang-format -i src/state/FlowState.cpp`。
+程序入口、计算模块、研究算例和测试共用两份配置。在仓库根目录运行 [`tools/format.sh`](tools/format.sh)。脚本首次使用相应工具时，在 `build/format` 下创建或复用 Python 虚拟环境，安装与 CI 相同的版本。
 
 ```bash
-git ls-files -z -- '*.cpp' '*.H' '*.h' '*.hpp' '*.cu' '*.cuh' |
-    xargs -0 clang-format --style=file --dry-run --Werror
+bash tools/format.sh --check                         # 检查 Git 已跟踪的源码
+bash tools/format.sh --fix                           # 按需改写工作区中的这些文件
+bash tools/format.sh --tidy build/regression/serial   # 用 CPU 回归生成的编译数据库检查声明和命名
 ```
+
+[`.clang-format`](.clang-format) 采用 4 个空格缩进，行宽以 100 列为限，保留头文件顺序。类内短函数可写在一行，其余函数定义的左花括号另起一行。分支和循环即使只有一条语句也加花括号。`--fix` 后核对 `git diff`，尤其注意宏和条件编译附近的控制流。新文件加入 Git 后再检查。
+
+[`.clang-tidy`](.clang-tidy) 检查编译单元及其引用的项目头文件。类型用 `PascalCase`，函数、变量和枚举值用 `snake_case`，私有数据成员以 `_` 结尾。每条语句声明一个变量。AMReX 调用写明 `amrex::`，常用类型可单独引入，如 `using amrex::IntVect;`。`--tidy` 只报告问题。CI 使用串行构建，CUDA 专用分支仍需在相应后端编译和复核。
+
+审查数值代码时，按物理量和计算阶段核对读写关系。网格下标可用 `i`、`j`、`k`，跨阶段的量写明含义，如 `outward_flux`。浮点常量写成 `0.0`、`0.5`、`1.0e-12`。可参照[通道投影](experiments/laminar_channel/Projection.cpp)，用空行分隔通量同步、右端项组装、压力求解和通量修正。拆分公式时保留浮点运算分组、归约次序和同步位置。
 
 ## 仓库目录
 

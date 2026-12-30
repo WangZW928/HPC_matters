@@ -49,6 +49,7 @@ def build_and_run(directory, prefix, backend, jobs):
     xml.unlink(missing_ok=True)
     config = ["cmake", "-S", str(ROOT), "-B", str(directory), "-DBUILD_TESTING=ON",
               "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-Werror",
+              "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
               "-DCMAKE_CXX_EXTENSIONS=OFF", f"-DAMReX_DIR={prefix}/lib/cmake/AMReX"]
     with (directory / "regression.log").open("w", encoding="utf-8") as log:
         for command in (config, ["cmake", "--build", str(directory), "-j", jobs],

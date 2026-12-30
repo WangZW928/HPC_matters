@@ -18,6 +18,7 @@ AllowShortFunctionsOnASingleLine: InlineOnly
 AllowShortBlocksOnASingleLine: Never
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
+InsertBraces: true
 AllowShortLambdasOnASingleLine: Empty
 # Wrap long AMReX launches at the call, then indent from the lambda signature.
 PenaltyBreakBeforeFirstCallParameter: 0
@@ -28,6 +29,8 @@ PointerAlignment: Left
 DerivePointerAlignment: false
 SpaceBeforeParens: ControlStatements
 BreakBeforeBinaryOperators: NonAssignment
+NumericLiteralCase:
+  ExponentLetter: Lower
 SortIncludes: Never
 SortUsingDeclarations: Never
 ReflowComments: false

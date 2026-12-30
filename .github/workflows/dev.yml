@@ -18,11 +18,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check C++ formatting
-        run: |
-          python3 -m venv build/format
-          build/format/bin/pip install clang-format==23.1.1
-          git ls-files -z -- '*.cpp' '*.H' '*.h' '*.hpp' '*.cu' '*.cuh' |
-            xargs -0 build/format/bin/clang-format --style=file --dry-run --Werror
+        run: bash tools/format.sh --check
       - name: Test admission and measurement checks
         run: python3 -m unittest discover -s tests -v
       - name: Check registered inputs and review boundaries
@@ -69,6 +65,8 @@ jobs:
         run: bash tools/build_amrex.sh build/amrex-src
       - name: Build and verify serial and MPI runs
         run: python3 tools/regress.py --serial build/prefix/serial --mpi build/prefix/mpi
+      - name: Check C++ declarations and naming
+        run: bash tools/format.sh --tidy build/regression/serial
       - name: Check host memory and undefined behavior
         env:
           UBSAN_OPTIONS: halt_on_error=1

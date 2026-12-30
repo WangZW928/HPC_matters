@@ -36,6 +36,8 @@
 
 ## 提交前
 
+改动 C++ 或 CUDA 时，按[代码风格约定](DEVELOPMENT.md#c-与-cuda-代码风格)运行 `bash tools/format.sh --check`，用 CPU 回归生成的编译目录运行 `bash tools/format.sh --tidy <目录>`。整理数值表达式时核对运算顺序和同步位置。
+
 运行 `python3 -m unittest discover -s tests -v` 和 `python3 tools/gate.py --inventory`。对准备交付的能力加跑 `python3 tools/gate.py --require <id>`。比较已提交的改动时用 `python3 tools/gate.py --base <完整基准提交号>`。
 
 [工作流](.github/workflows/dev.yml)检查面向 `dev` 的变更。`--base` 将 `src/`、`applications/`、`cmake/` 和顶层 `CMakeLists.txt` 视为实现范围。实现文件应在对应计划中登记。研究计划有实现和数值验证两组判据，且登记了测试文件后，可先提交被测实现。只有零字节、非可执行的普通 `.gitkeep` 文件可免登记。占位文件不能充当计划要求的实现。检查器拒绝删除计划，也拒绝同一变更同时改动实现与 `tests/`、`oracles/`、`tools/`、`.github/`、`migration.toml` 或本文件。启用新的实现目录时先审查检查范围。

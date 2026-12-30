@@ -17,7 +17,6 @@ namespace {
 using amrex::IntVect;
 using amrex::RealVect;
 using Faces = amrex::GpuArray<amrex::Array4<const double>, 3>;
-namespace pd = amrex::ParallelDescriptor;
 
 AMREX_GPU_HOST_DEVICE double error(double value, double expected) noexcept
 {
@@ -38,7 +37,8 @@ AMREX_GPU_HOST_DEVICE double error(RealVect value, RealVect expected) noexcept
 
 // Independent exact maps for the fixtures, including a bilinear (warped) x-face.
 struct Reference {
-    bool stretched, warped;
+    bool stretched;
+    bool warped;
     int scale;
 
     AMREX_GPU_HOST_DEVICE RealVect point(IntVect p) const noexcept
@@ -54,7 +54,8 @@ struct Reference {
 
     AMREX_GPU_HOST_DEVICE double dy(IntVect p) const noexcept
     {
-        const RealVect high = point(p + IntVect(0, 1, 0)), low = point(p);
+        const RealVect high = point(p + IntVect(0, 1, 0));
+        const RealVect low = point(p);
         return high[1] - low[1];
     }
 
@@ -65,7 +66,8 @@ struct Reference {
 
     AMREX_GPU_HOST_DEVICE RealVect area(IntVect p, int d) const noexcept
     {
-        const double dx = 0.25 / scale, dz = 1.0 / scale;
+        const double dx = 0.25 / scale;
+        const double dz = 1.0 / scale;
         if (d == 1) {
             return {0.0, dx * dz, 0.0};
         }
@@ -113,7 +115,10 @@ AMREX_GPU_HOST_DEVICE RealVect check_children(avwis::MetricView m, Faces q, IntV
 }
 
 struct Measurements {
-    double field, volume, area, flux;
+    double field;
+    double volume;
+    double area;
+    double flux;
     amrex::Long parents;
 };
 
@@ -219,7 +224,8 @@ double check_restricted(const avwis::Snapshot& snap, const amrex::Box& patch)
             } // physical ghosts
             const IntVect p(i, j, k);
             const Reference fine{true, false, 2};
-            const double low = fine.dy(p * 2), high = fine.dy(p * 2 + IntVect(0, 1, 0));
+            const double low = fine.dy(p * 2);
+            const double high = fine.dy(p * 2 + IntVect(0, 1, 0));
             const double expected = patch.contains(p) ? 1.0 + 4.0 * high / (low + high) : -3.0;
             return {error(a(p), expected)};
         });
@@ -262,7 +268,10 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
     require(!state.previous());
     bool caught = false;
     try {
-        state.begin_trial(pd::MyProc() ? 0.5 : (pd::NProcs() == 1 ? 0.0 : 0.25), 0.0);
+        state.begin_trial(amrex::ParallelDescriptor::MyProc()
+                              ? 0.5
+                              : (amrex::ParallelDescriptor::NProcs() == 1 ? 0.0 : 0.25),
+                          0.0);
     } catch (const std::invalid_argument&) {
         caught = true;
     }
@@ -270,7 +279,7 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
 
     state.begin_trial(0.25, 0.125);
     change_trial(state, mesh);
-    require(!state.finish_trial(pd::MyProc() != 0));
+    require(!state.finish_trial(amrex::ParallelDescriptor::MyProc() != 0));
     require(!state.previous() && state.current().clock().step == 0);
     double e = check_initial(in, mesh, state).field;
     ++rollbacks;
@@ -285,7 +294,7 @@ double check_trials(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis
     state.begin_trial(0.5, 0.5);
     require(state.refresh_trial());
     // Exactly one rank poisons a valid cell, including in the one-box layout.
-    if (pd::MyProc() == mesh.DistributionMap(0)[0]) {
+    if (amrex::ParallelDescriptor::MyProc() == mesh.DistributionMap(0)[0]) {
         state.edit_trial(0).pressure.setVal(std::numeric_limits<double>::quiet_NaN(), 0, 1, 0);
     }
     require(!state.finish_trial(true));
@@ -330,9 +339,9 @@ void check(const avwis::Inputs& in, std::ostream& out)
     if (trials) {
         errors[4] = check_trials(in, mesh, state, rollbacks);
     }
-    pd::ReduceRealMax(errors, 5);
-    pd::ReduceLongSum(measured.parents);
-    pd::ReduceIntMin(rollbacks);
+    amrex::ParallelDescriptor::ReduceRealMax(errors, 5);
+    amrex::ParallelDescriptor::ReduceLongSum(measured.parents);
+    amrex::ParallelDescriptor::ReduceIntMin(rollbacks);
     out << std::setprecision(17) << " field_error=" << errors[0] << " volume_error=" << errors[1]
         << " area_error=" << errors[2] << " flux_error=" << errors[3]
         << " state_error=" << errors[4] << " parents=" << measured.parents
@@ -341,17 +350,18 @@ void check(const avwis::Inputs& in, std::ostream& out)
 
 void local_failure(const avwis::Inputs&, std::ostream&)
 {
-    if (pd::MyProc() == 1) {
+    if (amrex::ParallelDescriptor::MyProc() == 1) {
         throw std::invalid_argument("injected local failure");
     }
-    pd::Barrier(); // A catch-time reduction or a lone Finalize would hang here.
+    amrex::ParallelDescriptor::
+        Barrier(); // A catch-time reduction or a lone Finalize would hang here.
 }
 
 int rejection_rank = -1;
 
 void agreed_failure(const avwis::Inputs&, std::ostream&)
 {
-    rejection_rank = pd::MyProc();
+    rejection_rank = amrex::ParallelDescriptor::MyProc();
     avwis::reject_if_any(rejection_rank == 1 ? "injected collective rejection" : "");
 }
 
