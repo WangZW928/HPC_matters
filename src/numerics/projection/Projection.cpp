@@ -7,7 +7,9 @@ using amrex::IntVect;
 
 namespace {
 
-void coefficients(const Hierarchy& mesh, std::array<amrex::MultiFab, 3>& conductance,
+using FaceFields = std::array<amrex::MultiFab, 3>;
+
+void coefficients(const Hierarchy& mesh, FaceFields& conductance,
                   amrex::Array<amrex::LinOpBCType, 3>& bc, amrex::Array<amrex::MultiFab, 3>& beta)
 {
     const auto& geom = mesh.Geom(0);
@@ -48,6 +50,79 @@ void coefficients(const Hierarchy& mesh, std::array<amrex::MultiFab, 3>& conduct
     }
 }
 
+void synchronize_fluxes(FaceFields& fluxes, const amrex::Geometry& geom)
+{
+    for (auto& flux : fluxes) {
+        flux.OverrideSync(geom.periodicity());
+    }
+}
+
+void assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt)
+{
+    // MLMG applies -DG. Use the net outward volume flux, without dividing by cell volume.
+    for (amrex::MFIter it(rhs_field); it.isValid(); ++it) {
+        const auto qx = fluxes[0].const_array(it);
+        const auto qy = fluxes[1].const_array(it);
+        const auto qz = fluxes[2].const_array(it);
+        const auto rhs = rhs_field.array(it);
+
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
+            const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
+            const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
+
+            rhs(i, j, k) = -(flux_x + flux_y + flux_z) / dt;
+        });
+    }
+}
+
+double check_compatibility(const amrex::MultiFab& rhs, amrex::Long cells)
+{
+    // Periodic and Neumann faces leave a constant nullspace. Bound the global
+    // mean imbalance relative to the maximum absolute cell RHS.
+    constexpr double compatibility_tol = 1.0e-13;
+    if (rhs.contains_nan() || rhs.contains_inf()) {
+        throw CollectiveError("nonfinite projection RHS");
+    }
+    const double rhs_norm = rhs.norm0();
+    if (rhs_norm == 0.0) {
+        return 0.0;
+    }
+    if (!std::isfinite(rhs_norm) || std::abs(rhs.sum(0)) > compatibility_tol * rhs_norm * cells) {
+        throw CollectiveError("incompatible projection RHS");
+    }
+    return rhs_norm;
+}
+
+void remove_mean_pressure(amrex::MultiFab& pressure, amrex::Long cells)
+{
+    pressure.plus(-pressure.sum(0) / cells, 0, 1, 0);
+}
+
+void correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, const FaceFields& conductance,
+                    const amrex::Geometry& geom, double dt)
+{
+    for (int d = 0; d < 3; ++d) {
+        const auto step = IntVect::TheDimensionVector(d);
+        auto interior = amrex::surroundingNodes(geom.Domain(), d);
+        if (!geom.isPeriodic(d)) {
+            // Preserve the prescribed normal flux at both physical boundaries.
+            interior.grow(d, -1);
+        }
+        auto& flux = fluxes[d];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto pressure = phi.const_array(it);
+            const auto weight = conductance[d].const_array(it);
+            const auto q = flux.array(it);
+            amrex::ParallelFor(
+                it.validbox() & interior, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    const IntVect face(i, j, k);
+                    q(face) -= dt * weight(face) * (pressure(face) - pressure(face - step));
+                });
+        }
+    }
+}
+
 } // namespace
 
 Projection::Projection(const Hierarchy& mesh)
@@ -73,62 +148,24 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)
 {
     const double dt = options.dt;
     const auto& geom = mesh_.Geom(0);
-    for (auto& flux : predictor.flux) {
-        flux.OverrideSync(geom.periodicity());
-    }
+    const auto cells = geom.Domain().numPts();
+    auto& pressure = predictor.pressure;
 
-    for (amrex::MFIter it(rhs_); it.isValid(); ++it) {
-        const auto qx = predictor.flux[0].const_array(it);
-        const auto qy = predictor.flux[1].const_array(it);
-        const auto qz = predictor.flux[2].const_array(it);
-        const auto rhs = rhs_.array(it);
+    synchronize_fluxes(predictor.flux, geom);
+    assemble_rhs(predictor.flux, rhs_, dt);
 
-        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
-            const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
-            const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
-
-            rhs(i, j, k) = -(flux_x + flux_y + flux_z) / dt;
-        });
-    }
-
-    auto& phi = predictor.pressure;
-    phi.setVal(0.0);
-    if (rhs_.contains_nan() || rhs_.contains_inf()) {
-        throw CollectiveError("nonfinite projection RHS");
-    }
-    const double scale = rhs_.norm0();
-    if (scale == 0.0) {
+    pressure.setVal(0.0);
+    const double rhs_norm = check_compatibility(rhs_, cells);
+    if (rhs_norm == 0.0) {
         return {};
     }
-    const auto cells = geom.Domain().numPts();
-    if (!std::isfinite(scale) || std::abs(rhs_.sum(0)) > 1.0e-13 * scale * cells) {
-        throw CollectiveError("incompatible projection RHS");
-    }
 
-    const auto result = solve(*solver_, phi, rhs_, scale, options);
+    const auto result = solve(*solver_, pressure, rhs_, rhs_norm, options);
 
-    phi.plus(-phi.sum(0) / cells, 0, 1, 0);
-    phi.FillBoundary(geom.periodicity());
+    remove_mean_pressure(pressure, cells);
+    pressure.FillBoundary(geom.periodicity());
+    correct_fluxes(predictor.flux, pressure, conductance_, geom, dt);
 
-    for (int d = 0; d < 3; ++d) {
-        const auto step = IntVect::TheDimensionVector(d);
-        auto interior = amrex::surroundingNodes(geom.Domain(), d);
-        if (!geom.isPeriodic(d)) {
-            interior.grow(d, -1);
-        }
-        auto& flux = predictor.flux[d];
-        for (amrex::MFIter it(flux); it.isValid(); ++it) {
-            const auto pressure = phi.const_array(it);
-            const auto weight = conductance_[d].const_array(it);
-            const auto q = flux.array(it);
-            amrex::ParallelFor(
-                it.validbox() & interior, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    const IntVect face(i, j, k);
-                    q(face) -= dt * weight(face) * (pressure(face) - pressure(face - step));
-                });
-        }
-    }
     return result;
 }
 

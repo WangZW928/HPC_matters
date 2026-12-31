@@ -10,6 +10,9 @@ namespace avwis {
 class Projection {
 public:
     explicit Projection(const Hierarchy& mesh);
+
+    // Collective, in place. Euler stores the non-incremental kinematic pressure
+    // at half time with zero arithmetic mean. Refresh the trial before using halos.
     SolveInfo apply(LevelFields& predictor, const RunOptions& options);
 
 private:
