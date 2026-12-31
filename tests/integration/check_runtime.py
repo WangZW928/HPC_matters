@@ -65,6 +65,22 @@ def restart(directory):
     rows = run("vortex", "avwis.max_grid_size=4", "restart="+src, "snapshot="+resumed)
     check([int(d["step"]) for d in rows] == [3, 4], rows)
     compare(base+".4.h5", resumed+".4.h5")
+    # A single Box leaves an empty rank. A size of six creates 27 Boxes with
+    # uneven ownership. Both layouts must drain every collective, including
+    # the extra reads that reconstruct periodic upper faces.
+    one = str(directory / "one")
+    uneven = str(directory / "uneven")
+    run("vortex", "avwis.max_grid_size=16", "steps=2", "checkpoint="+one)
+    run("vortex", "avwis.max_grid_size=6", "restart="+one+".2.h5", "steps=3",
+        "rtol=5e-13", "max_iter=250", "div_tol=4e-11", "checkpoint="+uneven)
+    run("vortex", "avwis.max_grid_size=16", "restart="+uneven+".3.h5", "snapshot="+one)
+    compare(base+".4.h5", one+".4.h5")
+    with h5py.File(one+".2.h5", "r+") as f:
+        meta = f["metadata"]
+        raw = bytes(meta[:])
+        check(raw.startswith(b"avwis-euler-v2 "), raw)
+        meta[raw.index(b" bc=")+4] = ord("1")
+    run("vortex", "restart="+one+".2.h5", fail="metadata")
     # Overwriting a completed output would lose the previous restart point.
     previous = Path(split+".1.h5").read_bytes()
     run("vortex", "checkpoint="+split, "steps=1", fail="cannot publish")
@@ -113,6 +129,9 @@ if not launcher:
 rows = run("vortex")
 check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
+check([int(r["step"]) for r in run("vortex", "log_interval=3")] == [3, 4], rows)
+run("vortex", "log_interval=0", fail="log_interval")
+run("vortex", "log_interval=3", "max_iter=1", fail="rejected at step=0")
 for i, row in enumerate(rows, 1):
     expected = sum(.001*(.25+2*j*.001) for j in range(i))
     check(abs(float(row["mean_w"]) - expected) <= 5.e-12, row)

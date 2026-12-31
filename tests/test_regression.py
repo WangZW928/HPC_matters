@@ -17,6 +17,7 @@ class Checks(unittest.TestCase):
         xml = """<testsuite>
 <testcase status="run" name="startup_cli"/>
 <testcase status="run" name="channel"/>
+<testcase status="run" name="projection"/>
 <testcase status="run" name="startup"><system-out>AVWiS metrics {"serial_checks":24}</system-out></testcase>
 <testcase status="run" name="mesh_state"><system-out>AVWiS metrics {"serial_complete":1}</system-out></testcase>
 <testcase status="run" name="boundary"><system-out>AVWiS metrics {"serial_channels":2}</system-out></testcase>
@@ -27,6 +28,21 @@ class Checks(unittest.TestCase):
             self.assertEqual(regress.results(path,"serial")["startup"]["serial_checks"],24)
             with self.assertRaisesRegex(ValueError, "runtime"):
                 regress.results(path, "serial", hdf5=True)
+            path.write_text(xml.replace('name="projection"', 'name="other"'))
+            with self.assertRaisesRegex(ValueError, "projection"):
+                regress.results(path, "serial")
+            mpi = ("startup_mpi", "mesh_state_mpi", "boundary_mpi", "startup_mismatch",
+                   "channel_mpi", "boundary_four", "runtime", "runtime_mpi")
+            path.write_text(xml.replace("</testsuite>", "".join(
+                f'<testcase status="run" name="{name}"/>' for name in mpi) + "</testsuite>"))
+            with self.assertRaisesRegex(ValueError, "projection_mpi"):
+                regress.results(path, "mpi", hdf5=True)
+            single = ('<testcase status="run" name="projection_mpi"><system-out>'
+                      'AVWiS check app=test_projection backend=mpi ranks=1 precision=fp64'
+                      '</system-out></testcase>')
+            path.write_text(path.read_text().replace("</testsuite>", single + "</testsuite>"))
+            with self.assertRaisesRegex(ValueError, "expected two MPI ranks"):
+                regress.results(path, "mpi", hdf5=True)
             path.write_text(xml.replace('"serial_checks":24', '"serial_upper":-0.06'))
             with patch.object(gate, "contract", return_value=({}, {"serial_upper": {"signed": True}})):
                 self.assertEqual(regress.results(path, "serial")["startup"]["serial_upper"], -.06)
