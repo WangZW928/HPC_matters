@@ -1,5 +1,7 @@
 #include "numerics/projection/Projection.H"
 #include "execution/Collective.H"
+#include <AMReX_Reduce.H>
+#include <limits>
 
 namespace avwis {
 
@@ -57,8 +59,13 @@ void synchronize_fluxes(FaceFields& fluxes, const amrex::Geometry& geom)
     }
 }
 
-void assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt)
+std::pair<double, double> assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field,
+                                       double dt, const MaxAndSums& reduction)
 {
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum> ops;
+    amrex::ReduceData<double, CompensatedSum> data(ops);
+    using Result = decltype(data)::Type;
+
     // MLMG applies -DG. Use the net outward volume flux, without dividing by cell volume.
     for (amrex::MFIter it(rhs_field); it.isValid(); ++it) {
         const auto qx = fluxes[0].const_array(it);
@@ -66,32 +73,37 @@ void assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double d
         const auto qz = fluxes[2].const_array(it);
         const auto rhs = rhs_field.array(it);
 
-        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
             const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
             const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
             const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
 
-            rhs(i, j, k) = -(flux_x + flux_y + flux_z) / dt;
+            const double value = -(flux_x + flux_y + flux_z) / dt;
+            rhs(i, j, k) = value;
+            // Map both NaN and infinity to a maximum that cannot be lost by max().
+            const bool valid = amrex::Math::isfinite(value);
+            const double norm = valid ? std::abs(value) : std::numeric_limits<double>::infinity();
+            // Construct both parts on device. NVCC 11.8 can leave the tuple's
+            // correction uninitialized on implicit conversion from double.
+            return {norm, CompensatedSum(valid ? value : 0.0)};
         });
     }
+    const auto local = data.value(ops);
+    const auto result = reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), 0.0);
+    return {result[0], result[1]};
 }
 
-double check_compatibility(const amrex::MultiFab& rhs, amrex::Long cells)
+void check_compatibility(double rhs_norm, double sum, amrex::Long cells)
 {
-    // Periodic and Neumann faces leave a constant nullspace. Bound the global
-    // mean imbalance relative to the maximum absolute cell RHS.
+    // Allow roundoff in the global sum on the square-root scale. A coherent
+    // imbalance grows linearly with the number of cells and must be rejected.
     constexpr double compatibility_tol = 1.0e-13;
-    if (rhs.contains_nan() || rhs.contains_inf()) {
+    if (!std::isfinite(rhs_norm) || !std::isfinite(sum)) {
         throw CollectiveError("nonfinite projection RHS");
     }
-    const double rhs_norm = rhs.norm0();
-    if (rhs_norm == 0.0) {
-        return 0.0;
-    }
-    if (!std::isfinite(rhs_norm) || std::abs(rhs.sum(0)) > compatibility_tol * rhs_norm * cells) {
+    if (std::abs(sum) > compatibility_tol * std::sqrt(double(cells)) * rhs_norm) {
         throw CollectiveError("incompatible projection RHS");
     }
-    return rhs_norm;
 }
 
 void remove_mean_pressure(amrex::MultiFab& pressure, amrex::Long cells)
@@ -152,10 +164,10 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
-    assemble_rhs(predictor.flux, rhs_, dt);
+    const auto [rhs_norm, sum] = assemble_rhs(predictor.flux, rhs_, dt, reduction_);
 
     pressure.setVal(0.0);
-    const double rhs_norm = check_compatibility(rhs_, cells);
+    check_compatibility(rhs_norm, sum, cells);
     if (rhs_norm == 0.0) {
         return {};
     }

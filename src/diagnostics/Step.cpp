@@ -8,7 +8,8 @@
 
 namespace avwis {
 
-Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::MultiFab& velocity)
+Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::MultiFab& velocity,
+                const MaxAndSums& reduction)
 {
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpSum> ops;
     amrex::ReduceData<double, double, double> data(ops);
@@ -28,11 +29,9 @@ Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::M
         });
     }
     const auto result = data.value(ops);
-    double maximum = amrex::get<0>(result);
-    double sums[]{amrex::get<1>(result), amrex::get<2>(result)};
-    amrex::ParallelDescriptor::ReduceRealMax(maximum);
-    amrex::ParallelDescriptor::ReduceRealSum(sums, 2);
-    return {maximum, sums[0], sums[1] / mesh.metrics(0).quality().volume};
+    const auto [maximum, net, integral] =
+        reduction.reduce(amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result));
+    return {maximum, net, integral / mesh.metrics(0).quality().volume};
 }
 
 void log_step(const Snapshot& current, Balance balance, SolveInfo solve_info, double elapsed)
@@ -46,8 +45,9 @@ void log_step(const Snapshot& current, Balance balance, SolveInfo solve_info, do
         peaks[1] = static_cast<amrex::Long>(usage.ru_maxrss) * 1024;
     }
 #endif
-    amrex::ParallelDescriptor::ReduceLongMax(peaks, 2);
-    amrex::ParallelDescriptor::ReduceRealMax(elapsed);
+    const int root = amrex::ParallelDescriptor::IOProcessorNumber();
+    amrex::ParallelDescriptor::ReduceLongMax(peaks, 2, root);
+    amrex::ParallelDescriptor::ReduceRealMax(elapsed, root);
     amrex::Print() << std::setprecision(17) << "AVWiS step step=" << clock.step
                    << " ranks=" << amrex::ParallelDescriptor::NProcs() << " time=" << clock.time
                    << " pressure_time=" << clock.pressure_time << " dt=" << clock.dt

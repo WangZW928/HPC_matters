@@ -31,7 +31,7 @@ build/check/avwis --run cases/runtime/vortex avwis.run.stop_time=0.002
 build/check/avwis --run cases/runtime/inlet
 ```
 
-通道默认从解析剖面推进 100 步。周期涡的步长为 0.001，上面的停止时刻对应第 2 步。每个已接受步输出一行 `AVWiS step`，列出质量收支、最大散度、投影迭代次数、残差、耗时和内存。若求解失败，所有进程撤回本次试算并退出。配置、用户函数、并行 HDF5 与换分区续算见[运行说明](DEVELOPMENT.md#单层研究运行)。本阶段的[运行计划](plans/runtime.toml)和[层流试点](plans/laminar_channel.toml)均为研究用途。
+通道默认从解析剖面推进 100 步。周期涡的步长为 0.001，上面的停止时刻对应第 2 步。默认每个已接受步输出一行 `AVWiS step`，列出质量收支、最大散度、投影迭代次数、残差、耗时和内存。设置 `avwis.run.log_interval=10` 可只记录步号为 10 的倍数的步和最后一步，程序仍逐步检查收支。若求解失败，所有进程撤回本次试算并退出。配置、用户函数、并行 HDF5 与换分区续算见[运行说明](DEVELOPMENT.md#单层研究运行)。本阶段的[运行计划](plans/runtime.toml)和[层流试点](plans/laminar_channel.toml)均为研究用途。
 
 [公共算子基准](tests/performance/README.md)给出从快照复算空间和时间误差、比较整步耗时的方法。[首轮实测](tests/performance/baseline.md)列出相同网格下的串行、MPI 与单卡结果，并单独核对通信及数据搬运。
 
@@ -90,7 +90,7 @@ python3 tools/regress.py --serial "$SERIAL_PREFIX" --mpi "$MPI_PREFIX"
 
 只克隆了 `dev` 时，可先用 `git fetch origin main` 取得清单里的旧版提交。`--base HEAD` 检查暂存区，比较整批变更时改用起点提交。记录检查中的 `PENDING` 表示还要运行回归。
 
-最后一条命令需要 CMake 3.24 以上、Open MPI 或 Hydra 和两套三维双精度 AMReX 安装前缀。它编译并运行串行与 MPI 全部 CTest，再按判据核对本次结果。`build/regression/` 保存日志、JUnit 报告和本次测量。改动共享代码后直接重跑，不必逐份更新候选证据。
+最后一条命令需要 CMake 3.24 以上、Open MPI 或 Hydra 和两套三维双精度 AMReX 安装前缀。它编译并运行串行与 MPI 的 CTest，再按判据核对本次结果。加上 `--hdf5` 可按 CI 的配置检查快照和换分区续算，需要串行和并行 HDF5，以及运行脚本的 Python 环境中的 h5py 和 NumPy。`build/regression/` 保存日志、JUnit 报告和本次测量。改动共享代码后直接重跑，不必逐份更新候选证据。
 
 要判断某项能力能否交付，运行 `python3 tools/gate.py --require laminar_channel`。在试点通过全部必需检查并获准支持前，这条命令应返回非零。规则单测使用合成记录。实际程序由上面的 CTest 用例启动。
 

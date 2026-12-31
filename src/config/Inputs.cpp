@@ -110,6 +110,10 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
     scalar(pp, "run.checkpoint", run.checkpoint);
     scalar(pp, "run.restart", run.restart);
     scalar(pp, "run.interval", run.interval);
+    scalar(pp, "run.log_interval", run.log_interval);
+    if (run.log_interval < 1) {
+        throw std::invalid_argument("run.log_interval must be positive");
+    }
     if (!(run.dt > 0 && run.steps > 0 && std::isfinite(run.dt * run.steps)) || run.viscosity < 0
         || run.max_iter < 1 || !(run.rtol > 0 && run.rtol < 1) || run.div_tol <= 0) {
         throw std::invalid_argument("invalid run.dt, steps, nu, max_iter, rtol or div_tol");

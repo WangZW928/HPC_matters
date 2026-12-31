@@ -16,6 +16,7 @@ inputs = [
     "src/conditions/UserFunctions.H",
     "src/diagnostics/Step.H",
     "src/diagnostics/Step.cpp",
+    "src/execution/MaxAndSums.H",
     "src/io/Fields.H",
     "src/io/Fields.cpp",
     "src/numerics/linear/Solve.H",

@@ -10,14 +10,14 @@
 namespace avwis {
 namespace {
 
-bool valid(Balance balance, double limit)
+bool valid(Balance balance, double volume, double limit)
 {
-    return balance.divergence <= limit && std::abs(balance.net_flux) <= limit
+    return balance.divergence <= limit && std::abs(balance.net_flux) / volume <= limit
            && std::isfinite(balance.mean_w);
 }
 
 void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const RunOptions& run,
-             Balance& balance, SolveInfo& solve_info)
+             const MaxAndSums& reduction, Balance& balance, SolveInfo& solve_info)
 {
     state.begin_fixed_trial(run.dt);
     try {
@@ -25,8 +25,8 @@ void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const R
         if (!state.refresh_trial()) {
             throw CollectiveError("invalid projected state");
         }
-        balance = measure(mesh, state.trial(0), state.trial_velocity(0));
-        if (!valid(balance, run.div_tol)) {
+        balance = measure(mesh, state.trial(0), state.trial_velocity(0), reduction);
+        if (!valid(balance, mesh.metrics(0).quality().volume, run.div_tol)) {
             throw CollectiveError("mass or divergence outside tolerance");
         }
     } catch (const CollectiveError& error) {
@@ -44,19 +44,24 @@ void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const R
 void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
 {
     const auto& run = in.run;
-    const auto initial = measure(mesh, state.current().level(0), state.velocity(0));
-    if (!valid(initial, run.div_tol)) {
+    const MaxAndSums reduction;
+    const auto initial = measure(mesh, state.current().level(0), state.velocity(0), reduction);
+    if (!valid(initial, mesh.metrics(0).quality().volume, run.div_tol)) {
         throw CollectiveError("invalid initial mass or divergence");
     }
     Euler integrator(mesh);
     while (state.current().clock().step < run.steps) {
-        amrex::Gpu::streamSynchronizeAll();
-        const auto start = amrex::second();
+        const auto step = state.current().clock().step + 1;
+        const bool report = step == run.steps || step % run.log_interval == 0;
+        double start = 0.0;
+        if (report) {
+            amrex::Gpu::streamSynchronizeAll();
+            start = amrex::second();
+        }
         Balance balance{};
         SolveInfo solve_info;
-        advance(mesh, state, integrator, run, balance, solve_info);
+        advance(mesh, state, integrator, run, reduction, balance, solve_info);
 #ifdef AVWIS_HDF5
-        const auto step = state.current().clock().step;
         if (step == run.steps || (run.interval && step % run.interval == 0)) {
             if (!run.snapshot.empty()) {
                 save_fields(mesh, state, in, run.snapshot, false);
@@ -66,8 +71,10 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
             }
         }
 #endif
-        amrex::Gpu::streamSynchronizeAll();
-        log_step(state.current(), balance, solve_info, amrex::second() - start);
+        if (report) {
+            amrex::Gpu::streamSynchronizeAll();
+            log_step(state.current(), balance, solve_info, amrex::second() - start);
+        }
     }
 }
 
@@ -92,6 +99,9 @@ void run_simulation(const Inputs& in, std::ostream& report)
         initialize_faces(hierarchy, fields, run);
     };
     FlowState state(mesh, in.velocity, in.pressure, 1, in.boundary, nullptr, seed);
+    // Euler overwrites the full trial. refresh_trial still validates all fields,
+    // reconstructed velocities and halos after synchronizing shared faces.
+    state.check_intermediate_values(false);
     evolve(mesh, state, in);
     const auto& clock = state.current().clock();
     report << std::setprecision(17) << " steps=" << clock.step << " time=" << clock.time

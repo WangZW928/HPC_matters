@@ -23,6 +23,7 @@ struct RunOptions {
     std::string checkpoint;
     std::string restart;
     int interval = 0;
+    int log_interval = 1;
 };
 
 } // namespace avwis

@@ -3,6 +3,7 @@
 #include "state/FlowState.H"
 #include <AMReX_MLABecLaplacian.H>
 #include "numerics/linear/Solve.H"
+#include "execution/MaxAndSums.H"
 
 namespace avwis {
 
@@ -20,6 +21,7 @@ private:
     amrex::MLABecLaplacian op_;
     std::array<amrex::MultiFab, 3> conductance_;
     amrex::MultiFab rhs_;
+    MaxAndSums reduction_;
     std::unique_ptr<amrex::MLMG> solver_;
 };
 } // namespace avwis

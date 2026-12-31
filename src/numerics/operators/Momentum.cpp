@@ -14,7 +14,7 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
     const amrex::RealVect force(run.force[0], run.force[1], run.force[2]);
     const amrex::RealVect rate(run.rate[0], run.rate[1], run.rate[2]);
     const auto extent = mesh.Geom(0).Domain().length();
-    const bool walls = !mesh.Geom(0).isPeriodic(1);
+    const auto periodic = mesh.Geom(0).isPeriodicArray();
     const auto& fields = state.current().level(0);
 
     for (amrex::MFIter it(acceleration); it.isValid(); ++it) {
@@ -39,16 +39,20 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
                     for (int sign = -1; sign <= 1; sign += 2) {
                         const auto neighbor = cell + sign * step;
                         const auto face = sign > 0 ? cell + step : cell;
-                        if (walls && d == 1 && (neighbor[d] < 0 || neighbor[d] >= extent[d])) {
+                        const bool outside = neighbor[d] < 0 || neighbor[d] >= extent[d];
+                        if (!periodic[d] && d == 1 && outside) {
                             const auto next = cell - sign * step;
                             const double next_distance = h + 0.5 * metrics.width(d, next);
                             rhs -=
                                 viscosity * area[d]
                                 * wall_gradient(0.5 * h, next_distance, value, u(next, component));
                         } else {
-                            auto wrapped = neighbor;
-                            wrapped[d] = (neighbor[d] + extent[d]) % extent[d];
-                            const double neighbor_width = metrics.width(d, wrapped);
+                            // Only the metric index changes. The velocity uses the filled halo.
+                            auto donor = neighbor;
+                            if (outside) {
+                                donor[d] = periodic[d] ? (sign < 0 ? extent[d] - 1 : 0) : cell[d];
+                            }
+                            const double neighbor_width = metrics.width(d, donor);
                             const double other = u(neighbor, component);
                             const double transported =
                                 (neighbor_width * value + h * other) / (h + neighbor_width);
