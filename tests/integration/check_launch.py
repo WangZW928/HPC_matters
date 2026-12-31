@@ -27,6 +27,8 @@ if not launcher:
                        "sensei.typo=0", "fab.not_used=1"):
             rejected([app, "--check", inputs, option], "unknown input")
         rejected([app, "--check", inputs, "avwis.pressure=+-1"], "invalid number")
+        for invalid in ("1e-325", "1e-308x", "1e400"):
+            rejected([app, "--check", inputs, f"avwis.pressure={invalid}"], "invalid number")
         rejected([app, "--check", boundary, "avwis.periodic=2 0 1"], "periodic entries")
         rejected([app, "--check", boundary, "avwis.bc.yhi.velocity=0 1 0"], "tangential")
         rejected([app, "--check", inputs, "avwsi.max_grid_size=4"], "unknown input: avwsi.max_grid_size")
@@ -39,6 +41,11 @@ if not launcher:
         rejected([app, "--check", inputs + ".missing"], "cannot read")
     rejected([flow, "--check", boundary, "avwis.bc.xlo.velocity=-1 0 0",
               "avwis.velocity=1e13 0 0"], "negative balance target")
+    # The run profile accepts zero pressure only. A parsed subnormal must
+    # reach that check as a nonzero value.
+    vortex = str(Path(inputs).parents[1]/"runtime"/"vortex")
+    rejected([flow, "--check", vortex, "avwis.pressure=4.9406564584124654e-324"],
+             "zero initial pressure")
     for length, pressure in (("1e80", "1e80"), ("1e-85", "1e-70"), ("1", "4.9406564584124654e-324")):
         result = run_checked([flow, "--check", boundary, f"avwis.pressure={pressure}",
                               "avwis.length="+" ".join([length]*3)], timeout=30)

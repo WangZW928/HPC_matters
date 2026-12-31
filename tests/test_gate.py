@@ -273,6 +273,19 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate check"):
             gate.contract(self.root, "sample")
 
+    def test_cuda_matrix_preserves_cpu_requirements(self):
+        self.setup_measurements()
+        raw = self.oracle.read_text()
+        self.oracle.write_text('backends = ["serial","mpi","cuda"]\n' + raw)
+        _, checks = gate.contract(self.root, "sample")
+        self.assertEqual(set(checks), {b+"_"+k for b in ("serial", "mpi", "cuda")
+                                      for k in gate.GATES})
+        for matrix in (["cuda"], ["serial", "cuda"], ["serial", "mpi", "mpi"],
+                       ["serial", "mpi", "unknown"], []):
+            self.oracle.write_text("backends = " + json.dumps(matrix) + "\n" + raw)
+            with self.assertRaisesRegex(ValueError, "backend matrix"):
+                gate.contract(self.root, "sample")
+
     def test_live_candidate_can_be_promoted(self):
         self.setup_measurements("candidate")
         self.record.unlink()

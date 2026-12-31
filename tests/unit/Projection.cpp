@@ -1,4 +1,6 @@
 #include "numerics/projection/Projection.H"
+#include "numerics/operators/Momentum.H"
+#include "simulation/Run.H"
 #include "execution/Collective.H"
 #include "execution/Launch.H"
 #include <cstdlib>
@@ -123,6 +125,72 @@ void check_rank_cancellation(double offset)
     expect_rejection(projection, trial, in.run, "incompatible projection RHS");
 }
 
+void check_schedule(avwis::Inputs in)
+{
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh, in);
+    const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
+    for (int field = 0; field < 3; ++field) {
+        auto test = in;
+        if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
+            if (field == 0) {
+                test.run.dt = serial ? 0.0 : 0.5 * in.run.dt;
+            } else if (field == 1) {
+                test.run.steps = serial ? -1 : in.run.steps + 1;
+            } else {
+                test.run.log_interval = serial ? 0 : 2;
+            }
+        }
+        int rejected = 0;
+        try {
+            avwis::evolve(mesh, state, test);
+        } catch (const avwis::CollectiveError& error) {
+            rejected = std::string_view(error.what()) == "invalid or inconsistent fixed schedule";
+        }
+        amrex::ParallelDescriptor::ReduceIntMin(rejected);
+        if (!rejected || state.current().clock().step != 0 || state.previous()) {
+            throw avwis::CollectiveError("fixed schedule changed the accepted state");
+        }
+    }
+}
+
+// Rotate a quadratic tangential velocity between two wall orientations.
+// u_z = 2 + s(1-s), so both walls have speed 2 and d²u_z/ds² = -2.
+void check_wall(int axis)
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 8};
+    in.max_grid_size = 4;
+    in.periodic = {1, 1, 1};
+    in.periodic[axis] = 0;
+    in.run.viscosity = 0.5;
+    for (int s = 2 * axis; s < 2 * axis + 2; ++s) {
+        in.boundary[s].kind = avwis::BoundaryKind::wall;
+        in.boundary[s].value.velocity[2] = 2.0;
+    }
+    avwis::Hierarchy mesh(in);
+    const auto seed = [axis](
+                          const avwis::Hierarchy&, int, avwis::LevelFields& fields, avwis::Clock&) {
+        auto& flux = fields.flux[2];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto q = flux.array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const double s = ((axis == 0 ? i : j) + 0.5) / 8.0;
+                q(i, j, k) = (2.0 + s * (1.0 - s)) / 64.0;
+            });
+        }
+    };
+    avwis::FlowState state(mesh, {}, 0.0, 1, in.boundary, nullptr, seed);
+    amrex::MultiFab rhs(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1);
+    avwis::momentum(mesh, state, rhs, in.run);
+    rhs.plus(1.0, 2, 1, 0);
+    const double error = rhs.norm0(2);
+    if (rhs.contains_nan(2, 1, 0) || !(error < 1.e-12)) {
+        throw avwis::CollectiveError("tangential momentum error on wall axis "
+                                     + std::to_string(axis) + ": " + std::to_string(error));
+    }
+}
+
 void check(const avwis::Inputs& in, std::ostream&)
 {
     if (std::getenv("AVWIS_TEST_TWO_RANKS") && amrex::ParallelDescriptor::NProcs() != 2) {
@@ -133,6 +201,9 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_cancellation(8);
     check_rank_cancellation(0.0);
     check_rank_cancellation(1.0);
+    check_schedule(in);
+    check_wall(0);
+    check_wall(1);
 }
 
 } // namespace

@@ -131,6 +131,7 @@ check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
 check([int(r["step"]) for r in run("vortex", "log_interval=3")] == [3, 4], rows)
 run("vortex", "log_interval=0", fail="log_interval")
+run("vortex", "bulk=1", fail="run.bulk")
 run("vortex", "log_interval=3", "max_iter=1", fail="rejected at step=0")
 for i, row in enumerate(rows, 1):
     expected = sum(.001*(.25+2*j*.001) for j in range(i))

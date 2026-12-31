@@ -9,10 +9,25 @@ import unittest
 
 from unittest.mock import patch
 
+from experiments.channel_projection.sweep import check_report
 from tools import arch_guard, gate, regress
 
 
 class Checks(unittest.TestCase):
+    def test_channel_recovery_report(self):
+        grid = (128, 24, 72)
+        line = ("AVWiS check app=channel_projection backend=cuda ranks=1 precision=fp64 "
+                "nx=128 ny=24 nz=72 max_aspect=10.357748604891803 iterations=9 relative_residual=3.3e-13 "
+                "pressure_error=1.1e-14 divergence=1e-15 face_speed=1e-16 cold_seconds=0.08\n")
+        check_report(line, grid)
+        for wrong in ("", line * 2, line.replace("channel_projection", "avwis_mesh"),
+                      line.replace("10.357748604891803", "1"),
+                      line.replace("nx=128", "nx=256"), line.replace("iterations=9", "iterations=0"),
+                      line.replace("1e-15", "nan"), line.replace("1e-16", "1e-5"),
+                      line.replace("3.3e-13", "1e-10"), line.replace("0.08", "inf")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                check_report(wrong, grid)
+
     def test_require_real_tests_and_one_record(self):
         xml = """<testsuite>
 <testcase status="run" name="startup_cli"/>
@@ -43,6 +58,16 @@ class Checks(unittest.TestCase):
             path.write_text(path.read_text().replace("</testsuite>", single + "</testsuite>"))
             with self.assertRaisesRegex(ValueError, "expected two MPI ranks"):
                 regress.results(path, "mpi", hdf5=True)
+            cuda = xml.replace('name="projection"/>', 'name="projection"><system-out>'
+                               'AVWiS check app=test_projection backend=cuda ranks=1 precision=fp64'
+                               '</system-out></testcase>').replace('serial_', 'cuda_1_')
+            path.write_text(cuda)
+            self.assertEqual(regress.results(path, "cuda")["startup"], {"cuda_checks": 24})
+            for wrong in (cuda.replace("cuda_1_", "cuda_2_"), cuda.replace("ranks=1", "ranks=2"),
+                          cuda.replace("backend=cuda", "backend=serial")):
+                path.write_text(wrong)
+                with self.assertRaises(ValueError):
+                    regress.results(path, "cuda")
             path.write_text(xml.replace('"serial_checks":24', '"serial_upper":-0.06'))
             with patch.object(gate, "contract", return_value=({}, {"serial_upper": {"signed": True}})):
                 self.assertEqual(regress.results(path, "serial")["startup"]["serial_upper"], -.06)
@@ -79,6 +104,17 @@ class Checks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "host grid"):
                 arch_guard.inspect("src/Halo.cpp", f"void {name}() {{ BoxIterator b; }}")
 
+    def test_time_loop_diagnostics(self):
+        with contextlib.redirect_stderr(io.StringIO()) as out:
+            arch_guard.inspect("src/Run.cpp", "void evolve() { Gpu::streamSynchronizeAll(); }")
+            arch_guard.inspect("src/Run.cpp", "void check_compatibility() { f.norm0(); f.sum(0); }")
+            arch_guard.inspect("src/Step.cpp", "void log_step() { Bcast(a); ReduceRealMax(b); }")
+            arch_guard.inspect("src/simulation/Run.cpp", "class FixedSteps { public: "
+                               "void begin_fixed_trial() const { Bcast(a); ReduceIntMax(b); } };")
+        self.assertIn("evolve: scan or device fence", out.getvalue())
+        self.assertIn("begin_fixed_trial: repeated scans or collectives", out.getvalue())
+        self.assertEqual(out.getvalue().count("repeated scans or collectives"), 3)
+
     def test_pressure_growth_uses_raw_counts(self):
         checks = {"iterations_32": {}, "iterations_64": {},
                   "iteration_growth": {"gate":"verification", "op":"<=", "limit":1.3}}
@@ -88,3 +124,14 @@ class Checks(unittest.TestCase):
         values["iterations_32"] = 0
         with self.assertRaises(ValueError):
             gate.check_iteration_growth(checks, values)
+        matrix = {b+"_"+k: v for b in ("serial", "mpi", "cuda") for k,v in checks.items()}
+        measured = {k: 10 for k in matrix}
+        measured["cuda_iterations_64"] = 35
+        gate.check_iteration_growth(matrix, measured)
+        self.assertEqual(measured["cuda_iteration_growth"], 3.5)
+        with self.assertRaises(ValueError):
+            gate.check_iteration_growth({k:v for k,v in matrix.items() if k.startswith("cuda_")},
+                                        measured)
+        del measured["cuda_iterations_32"]
+        with self.assertRaises(ValueError):
+            gate.check_iteration_growth(matrix, measured)

@@ -17,4 +17,5 @@ inputs = [
     "tests/integration/check_startup.py",
     "tests/unit/MeshState.cpp",
     "cases/boundary/inputs",
+    "cases/runtime/vortex",
 ]

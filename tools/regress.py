@@ -1,4 +1,4 @@
-"""Build two CPU configurations and judge this run's CTest data, never a saved PASS."""
+"""Build both CPU variants and optional CUDA, then judge this run's CTest data."""
 import argparse
 import json
 from pathlib import Path
@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def results(xml, backend, hdf5=False):
+    gate.require(backend in ("serial", "mpi", "cuda"), "unknown regression backend")
     cases = {}
     for case in ET.parse(xml).iter("testcase"):
         name = case.get("name")
@@ -34,6 +35,9 @@ def results(xml, backend, hdf5=False):
     if backend == "mpi":
         gate.require("AVWiS check app=test_projection backend=mpi ranks=2 "
                      in cases["projection_mpi"], "projection_mpi: expected two MPI ranks")
+    if backend == "cuda":
+        gate.require("AVWiS check app=test_projection backend=cuda ranks=1 precision=fp64"
+                     in cases["projection"], "projection: expected single-rank CUDA")
     runs = {}
     for suite in gate.LIVE:
         case = suite + ("_mpi" if backend == "mpi" else "")
@@ -42,6 +46,11 @@ def results(xml, backend, hdf5=False):
         gate.require(len(lines) == 1, f"{case}: require exactly one measurement")
         data = json.loads(lines[0], object_pairs_hook=gate.unique_keys)
         _, checks = gate.contract(ROOT, suite)
+        if backend == "cuda":
+            # Integration probes label the actual rank count on CUDA.
+            gate.require(isinstance(data, dict) and data and
+                         all(k.startswith("cuda_1_") for k in data), f"{case}: expected cuda_1")
+            data = {"cuda_" + k.removeprefix("cuda_1_"): v for k, v in data.items()}
         gate.require(isinstance(data, dict) and data and
                      all(k.startswith(backend+"_") and gate.number(v)
                          and (v >= 0 or checks.get(k, {}).get("signed"))
@@ -63,7 +72,8 @@ def build_and_run(directory, prefix, backend, jobs, hdf5):
         config.append(f"-DPython3_EXECUTABLE={sys.executable}")
     with (directory / "regression.log").open("w", encoding="utf-8") as log:
         for command in (config, ["cmake", "--build", str(directory), "-j", jobs],
-                        ["ctest", "--test-dir", str(directory), "-j", jobs, "-V", "--no-tests=error",
+                        ["ctest", "--test-dir", str(directory), "-j", "1" if backend == "cuda" else jobs,
+                         "-V", "--no-tests=error",
                          "--test-output-size-passed", "1048576", "--output-junit", str(xml)]):
             print(" ".join(command), flush=True)
             test = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
@@ -77,6 +87,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for backend in ("serial", "mpi"):
         cli.add_argument("--"+backend, type=Path, required=True, help="AMReX installation prefix")
+    cli.add_argument("--cuda", type=Path, help="also run a CUDA AMReX installation on one GPU")
     cli.add_argument("--output", type=Path, default=ROOT/"build/regression")
     cli.add_argument("--hdf5", action="store_true", help="include snapshot and restart checks")
     cli.add_argument("-j", default="4")
@@ -85,10 +96,18 @@ def main():
     report = out/"measurements.json"
     report.unlink(missing_ok=True)
     runs = {name: {} for name in gate.LIVE}
-    for backend in ("serial", "mpi"):
+    observations = {}
+    for backend in ("serial", "mpi", "cuda"):
+        if backend == "cuda" and not args.cuda:
+            continue
         data = build_and_run(out/backend, getattr(args, backend).resolve(), backend, args.j,
                              args.hdf5)
         for name, values in data.items():
+            if backend == "cuda":
+                _, checks = gate.contract(ROOT, name)
+                if not any(k.startswith("cuda_") for k in gate.daily_checks(checks)):
+                    observations[name] = values
+                    continue
             runs[name].update(values)
     for name, values in runs.items():
         plan, checks = gate.contract(ROOT, name)
@@ -101,6 +120,8 @@ def main():
     record = dict(revision=gate.git(ROOT, "rev-parse", "HEAD").decode().strip(), hdf5=args.hdf5,
                   dirty=bool(gate.git(ROOT, "status", "--porcelain")), values=runs,
                   fingerprints={n: gate.fingerprint(ROOT, n, *gate.contract(ROOT,n)) for n in runs})
+    if observations:
+        record["unscored_cuda"] = observations
     report.write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
     print(report)
 

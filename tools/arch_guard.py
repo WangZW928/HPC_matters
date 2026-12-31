@@ -8,8 +8,11 @@ NONCODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'
 ROUTINE = re.compile(
     r'\b(\w+)\s*\([^;{}]*?\)\s*(?:(?:const|noexcept|override|final)\b\s*)*'
     r'(?::\s*(?:[\w:<>]+\s*(?:\([^;{}]*?\)|\{[^;{}]*\})\s*,?\s*)+)?\{')
-HOT = re.compile(r'advance|project|transfer|^(step|spread|sample|synchronize|impose|measure|'
+HOT = re.compile(r'advance|project|transfer|^(step|evolve|log_step|begin_fixed_trial|start_trial|finish_trial|'
+                 r'assemble_rhs|check_compatibility|spread|sample|synchronize|impose|measure|'
                  r'prolong_ghosts|reconstruct|momentum|predict|refresh_trial|fill_physical|fill_velocity)$', re.I)
+COLLECTIVE = re.compile(r'\b(?:Bcast|Reduce(?:Real|Int|Long)(?:Sum|Max|Min)|MPI_(?:Allreduce|Bcast|Reduce))\s*\(')
+SCAN = re.compile(r'\b(?:finite_state|contains_nan|contains_inf|norm0|sum)\s*\(')
 
 
 def inspect(path, source):
@@ -43,3 +46,5 @@ def inspect(path, source):
                 print(f"review {where}: possible hot allocation", file=sys.stderr)
             if re.search(r"\b(is_finite|streamSynchronizeAll)\s*\(", body):
                 print(f"review {where}: scan or device fence", file=sys.stderr)
+            if len(SCAN.findall(body)) > 1 or len(COLLECTIVE.findall(body)) > 1:
+                print(f"review {where}: repeated scans or collectives", file=sys.stderr)

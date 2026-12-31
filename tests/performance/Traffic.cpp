@@ -61,11 +61,22 @@ cudaError_t count_copy(void* dst, const void* src, size_t size, cudaMemcpyKind k
 
 namespace {
 long reductions = 0;
+long broadcasts = 0;
 long sends = 0;
 unsigned long long bytes = 0;
 } // namespace
 
 extern "C" {
+int MPI_Bcast(void* buffer, int count, MPI_Datatype type, int root, MPI_Comm comm)
+{
+    int size = 0;
+    PMPI_Comm_size(comm, &size);
+    if (size > 1) {
+        ++broadcasts;
+    }
+    return PMPI_Bcast(buffer, count, type, root, comm);
+}
+
 int MPI_Allreduce(const void* src, void* dst, int count, MPI_Datatype type, MPI_Op op,
                   MPI_Comm comm)
 {
@@ -95,8 +106,8 @@ int MPI_Finalize()
 {
     int rank = 0;
     PMPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    std::printf("traffic rank=%d allreduce=%ld isend=%ld isend_bytes=%llu\n", rank, reductions,
-                sends, bytes);
+    std::printf("traffic rank=%d allreduce=%ld bcast=%ld isend=%ld isend_bytes=%llu\n", rank,
+                reductions, broadcasts, sends, bytes);
     return PMPI_Finalize();
 }
 }

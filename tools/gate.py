@@ -119,7 +119,9 @@ def contract(root, name, tree=None):
         return plan, {}
     oracle = toml(path, tree)
     backends = oracle.pop("backends", None)
-    require(backends is None or backends == ["serial", "mpi"], "invalid backend matrix")
+    require(backends in (None, ["serial", "mpi"], ["serial", "mpi", "cuda"]),
+            "invalid backend matrix")
+    prefixes = [backend + "_" for backend in backends] if backends else [""]
     fields(oracle, (), ("checks",))
     require(isinstance(oracle["checks"], list) and oracle["checks"], "empty oracle")
     checks = {}
@@ -132,7 +134,7 @@ def contract(root, name, tree=None):
         require(ID.fullmatch(key), f"invalid or duplicate check: {key}")
         require(check["gate"] in groups(plan) and check["op"] in OPS and number(check["limit"]),
                 f"invalid gate, comparison or threshold: {key}")
-        for prefix in (["serial_", "mpi_"] if backends else [""]):
+        for prefix in prefixes:
             require(prefix + key not in checks, f"duplicate check: {key}")
             checks[prefix + key] = dict(check, name=prefix + key)
     return plan, checks
@@ -172,14 +174,20 @@ def verify_record(root, name, record):
 def check_iteration_growth(checks, values):
     # A sweep must provide both raw counts. Derive the comparison instead
     # of trusting a reported ratio. Its bound belongs to the specific oracle.
-    keys = ("iterations_32", "iterations_64")
-    for k in keys:
-        require(k in checks and type(values.get(k)) is int and values[k] > 0,
-                "projection requires measured iterations_32 and iterations_64")
-    spec = checks.get("iteration_growth", {})
-    require(spec.get("gate") == "verification" and spec.get("op") == "<=",
-            "register the pressure refinement budget before promotion")
-    values["iteration_growth"] = values[keys[1]] / values[keys[0]]
+    prefixes = [p for p in ("", "serial_", "mpi_", "cuda_")
+                if any(p + k in checks for k in ("iterations_32", "iterations_64", "iteration_growth"))]
+    require(prefixes in ([""], ["serial_", "mpi_"], ["serial_", "mpi_", "cuda_"]),
+            "register the full pressure refinement budget before promotion")
+    for prefix in prefixes:
+        small, large = prefix+"iterations_32", prefix+"iterations_64"
+        for key in (small, large):
+            require(key in checks and type(values.get(key)) is int and values[key] > 0,
+                    "projection requires measured iterations_32 and iterations_64")
+        growth = prefix+"iteration_growth"
+        spec = checks.get(growth, {})
+        require(spec.get("gate") == "verification" and spec.get("op") == "<=",
+                "register the pressure refinement budget before promotion")
+        values[growth] = values[large] / values[small]
 
 
 def daily_checks(checks):
