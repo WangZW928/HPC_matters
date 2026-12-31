@@ -1,7 +1,7 @@
-#include "Projection.H"
+#include "numerics/projection/Projection.H"
 #include "execution/Collective.H"
 
-namespace avwis::channel {
+namespace avwis {
 
 using amrex::IntVect;
 
@@ -69,8 +69,9 @@ Projection::Projection(const Hierarchy& mesh)
     solver_->setThrowException(true);
 }
 
-int Projection::apply(LevelFields& predictor, double dt)
+SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)
 {
+    const double dt = options.dt;
     const auto& geom = mesh_.Geom(0);
     for (auto& flux : predictor.flux) {
         flux.OverrideSync(geom.periodicity());
@@ -92,19 +93,20 @@ int Projection::apply(LevelFields& predictor, double dt)
     }
 
     auto& phi = predictor.pressure;
-    relative_residual_ = 0.0;
     phi.setVal(0.0);
+    if (rhs_.contains_nan() || rhs_.contains_inf()) {
+        throw CollectiveError("nonfinite projection RHS");
+    }
     const double scale = rhs_.norm0();
     if (scale == 0.0) {
-        return 0;
+        return {};
     }
     const auto cells = geom.Domain().numPts();
     if (!std::isfinite(scale) || std::abs(rhs_.sum(0)) > 1.0e-13 * scale * cells) {
         throw CollectiveError("incompatible projection RHS");
     }
 
-    solver_->solve({&phi}, {&rhs_}, 1.0e-12, 0.0);
-    relative_residual_ = solver_->getFinalResidual() / scale;
+    const auto result = solve(*solver_, phi, rhs_, scale, options);
 
     phi.plus(-phi.sum(0) / cells, 0, 1, 0);
     phi.FillBoundary(geom.periodicity());
@@ -127,7 +129,7 @@ int Projection::apply(LevelFields& predictor, double dt)
                 });
         }
     }
-    return solver_->getNumIters();
+    return result;
 }
 
-} // namespace avwis::channel
+} // namespace avwis

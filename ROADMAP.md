@@ -18,7 +18,7 @@
 
 ## 首个试点
 
-[正交拉伸层流通道](plans/laminar_channel.toml)处于 `research` 阶段。[试验程序](experiments/laminar_channel/)复用网格、状态和边界，采用显式 Euler、中心对流通量和黏性通量，壁面导数由壁值和两个内点的二次插值给出。
+[正交拉伸层流通道](plans/laminar_channel.toml)处于 `research` 阶段。[试验程序](experiments/laminar_channel/Pilot.cpp)与 `avwis --run` 共用[单层推进](src/simulation/Run.cpp)、网格、状态和边界，采用显式 Euler、中心对流通量和黏性通量，壁面导数由壁值和两个内点的二次插值给出。
 
 取单位通道，$x,z$ 周期，$y=0,1$ 静止无滑移。运动黏度 $\nu=0.01$，沿 $z$ 的加速度为 $0.12$。稳态方程 $\nu w''+0.12=0$ 给出
 

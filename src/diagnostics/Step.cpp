@@ -1,0 +1,62 @@
+#include "diagnostics/Step.H"
+#include <AMReX_Print.H>
+#include <AMReX_Reduce.H>
+#include <iomanip>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
+namespace avwis {
+
+Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::MultiFab& velocity)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpSum> ops;
+    amrex::ReduceData<double, double, double> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(velocity); it.isValid(); ++it) {
+        const auto qx = fields.flux[0].const_array(it);
+        const auto qy = fields.flux[1].const_array(it);
+        const auto qz = fields.flux[2].const_array(it);
+        const auto u = velocity.const_array(it);
+        const auto metrics = mesh.metrics(0).view(it);
+        ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+            const amrex::IntVect p(i, j, k);
+            const double v = metrics.volume(p);
+            const double net =
+                (qx(i + 1, j, k) - qx(p)) + (qy(i, j + 1, k) - qy(p)) + (qz(i, j, k + 1) - qz(p));
+            return {std::abs(net) / v, net, v * u(p, 2)};
+        });
+    }
+    const auto result = data.value(ops);
+    double maximum = amrex::get<0>(result);
+    double sums[]{amrex::get<1>(result), amrex::get<2>(result)};
+    amrex::ParallelDescriptor::ReduceRealMax(maximum);
+    amrex::ParallelDescriptor::ReduceRealSum(sums, 2);
+    return {maximum, sums[0], sums[1] / mesh.metrics(0).quality().volume};
+}
+
+void log_step(const Snapshot& current, Balance balance, SolveInfo solve_info, double elapsed)
+{
+    const auto& clock = current.clock();
+    const auto& flux = current.budget();
+    amrex::Long peaks[]{amrex::TotalBytesAllocatedInFabsHWM(), 0};
+#ifdef __linux__
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        peaks[1] = static_cast<amrex::Long>(usage.ru_maxrss) * 1024;
+    }
+#endif
+    amrex::ParallelDescriptor::ReduceLongMax(peaks, 2);
+    amrex::ParallelDescriptor::ReduceRealMax(elapsed);
+    amrex::Print() << std::setprecision(17) << "AVWiS step step=" << clock.step
+                   << " ranks=" << amrex::ParallelDescriptor::NProcs() << " time=" << clock.time
+                   << " pressure_time=" << clock.pressure_time << " dt=" << clock.dt
+                   << " divergence=" << balance.divergence << " mass=" << balance.net_flux
+                   << " mean_w=" << balance.mean_w << " inflow=" << flux.inflow
+                   << " outflow=" << flux.outflow << " iterations=" << solve_info.iterations
+                   << " relative_residual=" << solve_info.relative_residual
+                   << " seconds=" << elapsed << " peak_fab_bytes=" << peaks[0]
+                   << " peak_rss_bytes=" << peaks[1] << '\n';
+}
+
+} // namespace avwis

@@ -1,0 +1,15 @@
+#pragma once
+#include "state/FlowState.H"
+
+namespace avwis {
+
+// Positive inward derivative, no slip at x=0, center samples at x=a,b.
+AMREX_GPU_HOST_DEVICE inline double wall_gradient(double a, double b, double ua, double ub) noexcept
+{
+    return (b * ua / a - a * ub / b) / (b - a);
+}
+
+void momentum(const Hierarchy&, const FlowState&, amrex::MultiFab&, const RunOptions&);
+void predict(const Hierarchy&, const amrex::MultiFab&, const LevelFields&, LevelFields&, double dt);
+
+} // namespace avwis

@@ -1,3 +1,4 @@
+#include "conditions/Profiles.H"
 #include "numerics/operators/Halo.H"
 
 namespace avwis {
@@ -14,6 +15,7 @@ struct Domain {
     amrex::GpuArray<BoundaryKind, 6> kind;
     amrex::GpuArray<RealVect, 6> velocity;
     amrex::GpuArray<double, 6> pressure;
+    amrex::GpuArray<bool, 6> parabolic;
 
     Domain(const amrex::Geometry& geom, const Boundary& bc) : extent(geom.Domain().length())
     {
@@ -23,6 +25,7 @@ struct Domain {
         for (int side = 0; side < 6; ++side) {
             const auto& u = bc[side].value.velocity;
             kind[side] = bc[side].kind;
+            parabolic[side] = bc[side].parabolic;
             velocity[side] = RealVect(u[0], u[1], u[2]);
             pressure[side] = bc[side].value.pressure;
         }
@@ -60,7 +63,11 @@ struct Domain {
                                            RealVect u) const noexcept
     {
         if (kind[side] == BoundaryKind::wall || kind[side] == BoundaryKind::inlet) {
-            return 2.0 * velocity[side] - u;
+            const double factor =
+                parabolic[side]
+                    ? profiles::inlet(metrics.axis[1][source[1]] + 0.5 * metrics.width(1, source))
+                    : 1.0;
+            return (2.0 * factor) * velocity[side] - u;
         }
         if (kind[side] != BoundaryKind::slip) {
             return u;
@@ -266,7 +273,12 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
                         sum += q(source);
                         ++count;
                     } else if (kind == BoundaryKind::wall || kind == BoundaryKind::inlet) {
-                        sum += domain.velocity[side].dotProduct(area);
+                        double factor = 1.0;
+                        if (domain.parabolic[side] && d != 1) {
+                            factor = profiles::inlet(metrics.axis[1][source[1]]
+                                                     + 0.5 * metrics.width(1, source));
+                        }
+                        sum += factor * domain.velocity[side].dotProduct(area);
                         ++count;
                     } else if (kind == BoundaryKind::slip && u) {
                         skew_slip = true;

@@ -1,12 +1,18 @@
-#include "Advance.H"
+#include "numerics/operators/Momentum.H"
+#include AVWIS_USER_FUNCTIONS
 
-namespace avwis::channel {
+namespace avwis {
 
 using amrex::IntVect;
 
 void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& acceleration,
-              double forcing)
+              const RunOptions& run)
 {
+    const double viscosity = run.viscosity;
+    const bool user_source = run.user_source;
+    const double time = state.current().clock().time;
+    const amrex::RealVect force(run.force[0], run.force[1], run.force[2]);
+    const amrex::RealVect rate(run.rate[0], run.rate[1], run.rate[2]);
     const auto extent = mesh.Geom(0).Domain().length();
     const bool walls = !mesh.Geom(0).isPeriodic(1);
     const auto& fields = state.current().level(0);
@@ -53,15 +59,18 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
                     }
                 }
 
-                result(cell, component) =
-                    rhs / metrics.volume(cell) + (component == 2 ? forcing : 0.0);
+                const double source = user_source
+                                          ? user::source(component, metrics.center(cell), time,
+                                                         force[component], rate[component])
+                                          : force[component] + time * rate[component];
+                result(cell, component) = rhs / metrics.volume(cell) + source;
             });
     }
     acceleration.FillBoundary(mesh.Geom(0).periodicity());
 }
 
 void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields& current,
-             LevelFields& next)
+             LevelFields& next, double dt)
 {
     for (int d = 0; d < 3; ++d) {
         const auto step = IntVect::TheDimensionVector(d);
@@ -76,7 +85,7 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const IntVect face(i, j, k);
                 if (!periodic && (face[d] == 0 || face[d] == n)) {
-                    predicted_flux(face) = 0.0;
+                    predicted_flux(face) = current_flux(face);
                     return;
                 }
 
@@ -100,4 +109,4 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
     }
 }
 
-} // namespace avwis::channel
+} // namespace avwis

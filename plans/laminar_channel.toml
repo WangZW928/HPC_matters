@@ -8,15 +8,29 @@ budget = "第一轮建议串行 CPU 双精度，8 × Ny × 8，Ny 取 16、32、
 promote_if = "先确认独立解析误差、稳态残差、壁面符号、加密阶及旧版差异判据。通过实现和数值验证后才考虑候选，性能预算未定前不承诺正式支持。"
 stop_if = "坐标、体力、压力时间层或归一化无法对齐时暂停比较。保留输入和差异报告，不通过修改阈值消除差异。"
 review_at = "接入生产推进器、改变时间离散或扩展到变系数非正交投影前复核。"
-decision = "以独立研究算例执行。串行、MPI 和可用的 CUDA 构建分别核对加密趋势和非零散度投影。未申请正式支持。"
+decision = "用共享推进器执行，附加制造解和误差检查保留在研究目录。串行、MPI 和可用的 CUDA 构建分别核对加密趋势和非零散度投影。未申请正式支持。"
 inputs = [
     "@core",
+    "src/conditions/Initial.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/UserFunctions.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/time/Euler.H",
+    "src/numerics/time/Euler.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
     "cases/laminar_channel/inputs",
     "cases/laminar_channel/periodic",
     "tests/integration/check_channel.py",
-    "experiments/laminar_channel/Advance.H",
-    "experiments/laminar_channel/Advance.cpp",
+    "experiments/laminar_channel/Fixture.H",
     "experiments/laminar_channel/Pilot.cpp",
-    "experiments/laminar_channel/Projection.H",
-    "experiments/laminar_channel/Projection.cpp",
 ]

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "conditions/Boundary.H"
+#include "config/RunOptions.H"
 #include <array>
 #include <string>
 
@@ -26,8 +26,9 @@ struct Inputs {
     Point velocity{};
     double pressure = 0.0;
     Boundary boundary{};
+    RunOptions run;
 };
 
-Inputs read_inputs();
+Inputs read_inputs(bool running = false);
 
 } // namespace avwis

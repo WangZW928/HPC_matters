@@ -1,3 +1,7 @@
 avwis.n_cell = 32 32 32
 avwis.periodic = 1 1 1
 avwis.max_grid_size = 16
+avwis.run.initial = shear
+avwis.run.nu = 0.01
+avwis.run.dt = 0.0001
+avwis.run.steps = 1

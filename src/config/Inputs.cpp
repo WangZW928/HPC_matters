@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -94,6 +95,99 @@ void read_boundary(const amrex::ParmParse& pp, Inputs& in)
     }
 }
 
+void read_run(const amrex::ParmParse& pp, Inputs& in)
+{
+    auto& run = in.run;
+    scalar(pp, "run.dt", run.dt, true);
+    scalar(pp, "run.steps", run.steps, true);
+    scalar(pp, "run.nu", run.viscosity, true);
+    read(pp, "run.force", run.force);
+    read(pp, "run.rate", run.rate);
+    scalar(pp, "run.max_iter", run.max_iter);
+    scalar(pp, "run.rtol", run.rtol);
+    scalar(pp, "run.div_tol", run.div_tol);
+    scalar(pp, "run.snapshot", run.snapshot);
+    scalar(pp, "run.checkpoint", run.checkpoint);
+    scalar(pp, "run.restart", run.restart);
+    scalar(pp, "run.interval", run.interval);
+    if (!(run.dt > 0 && run.steps > 0 && std::isfinite(run.dt * run.steps)) || run.viscosity < 0
+        || run.max_iter < 1 || !(run.rtol > 0 && run.rtol < 1) || run.div_tol <= 0) {
+        throw std::invalid_argument("invalid run.dt, steps, nu, max_iter, rtol or div_tol");
+    }
+    if (pp.contains("run.stop_time")) {
+        double stop_time = 0;
+        scalar(pp, "run.stop_time", stop_time);
+        const double count = stop_time / run.dt;
+        const double nearest = std::round(count);
+        if (!(nearest >= 1 && nearest <= std::numeric_limits<int>::max()
+              && std::abs(count - nearest)
+                     <= 8.0 * std::numeric_limits<double>::epsilon() * nearest)) {
+            throw std::invalid_argument("run.stop_time must lie on a positive fixed step");
+        }
+        run.steps = std::min(run.steps, static_cast<int>(nearest));
+    }
+    if (run.interval < 0 || (run.interval && run.checkpoint.empty() && run.snapshot.empty())
+        || (!run.snapshot.empty() && run.snapshot == run.checkpoint)) {
+        throw std::invalid_argument("invalid output interval or duplicate prefix");
+    }
+    if (in.refined() || in.grid_format != "analytic" || in.shear != 0.0
+        || in.length != Point{1, 1, 1} || in.origin != Point{} || in.pressure != 0
+        || !in.periodic[0] || in.stretch[0] || in.stretch[2]
+        || (in.periodic[1] && (in.stretch[1] || !in.periodic[2]))
+        || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {
+        throw std::invalid_argument(
+            "run requires one orthogonal unit grid, nx,ny,nz >= 4, zero initial pressure, periodic x");
+    }
+    if (!in.periodic[1]) {
+        for (int side : {2, 3}) {
+            const auto& wall = in.boundary[side];
+            if (wall.kind != BoundaryKind::wall || wall.value.velocity != Point{}) {
+                throw std::invalid_argument("run requires stationary y walls");
+            }
+        }
+    }
+    std::string source = "linear";
+    scalar(pp, "run.source", source);
+    if (source != "linear" && source != "user") {
+        throw std::invalid_argument("unknown run.source");
+    }
+    run.user_source = source == "user";
+    std::string mode = "uniform";
+    scalar(pp, "run.initial", mode);
+    if (mode == "poiseuille" && !in.periodic[1]) {
+        run.initial = Initial::poiseuille;
+        scalar(pp, "run.bulk", run.bulk, true);
+    } else if (mode == "shear" && in.periodic[1]) {
+        run.initial = Initial::shear;
+    } else if (mode == "vortex" && in.periodic[1] && in.cells[0] == in.cells[1]) {
+        run.initial = Initial::vortex;
+    } else if (mode == "user") {
+        run.initial = Initial::user;
+    } else if (mode != "uniform") {
+        throw std::invalid_argument("unsupported run.initial or periodicity");
+    }
+    if ((run.initial != Initial::uniform && in.velocity != Point{})
+        || (!in.periodic[1] && in.velocity[1] != 0)) {
+        throw std::invalid_argument("incompatible initial velocity");
+    }
+    if (!in.periodic[2]) {
+        if (run.bulk <= 0.0) {
+            throw std::invalid_argument("parabolic inlet requires positive bulk velocity");
+        }
+        std::string inlet;
+        scalar(pp, "run.inlet", inlet, true);
+        for (int side : {4, 5}) {
+            auto& bc = in.boundary[side];
+            if (inlet != "parabolic" || run.initial != Initial::poiseuille
+                || bc.kind != BoundaryKind::inlet || bc.value.velocity != Point{0, 0, run.bulk}) {
+                throw std::invalid_argument(
+                    "run requires paired parabolic z sections with run.bulk");
+            }
+            bc.parabolic = true;
+        }
+    }
+}
+
 void validate(const Inputs& in, bool refine)
 {
     const int side = in.max_grid_size;
@@ -146,7 +240,7 @@ void validate(const Inputs& in, bool refine)
 
 } // namespace
 
-Inputs read_inputs()
+Inputs read_inputs(bool running)
 {
     const amrex::ParmParse pp("avwis");
     Inputs in;
@@ -193,6 +287,9 @@ Inputs read_inputs()
                     "refinement may touch only walls, slip or paired periodic ends");
             }
         }
+    }
+    if (running || pp.contains("run.dt")) {
+        read_run(pp, in);
     }
     // Both entry points own the hierarchy. A namespace alone is no evidence
     // that an option has a consumer in this build.

@@ -1,6 +1,6 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [层流通道试点](ROADMAP.md#首个试点)已在研究目录实现单层显式推进和压力投影，两个安装入口仍只做启动检查。
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [单层研究运行](DEVELOPMENT.md#单层研究运行)已接入 `avwis --run`。可在单位正交网格上推进流场，按需启用 HDF5 输出和续算。多层网格仍只做启动检查。
 
 ## 编译和启动
 
@@ -15,11 +15,23 @@ build/check/avwis --check cases/startup/inputs
 ctest --test-dir build/check -V -R '^channel$'
 ```
 
-[输入示例](cases/startup/inputs)将单位立方体划分为 16 × 12 × 8 个单元，x、z 周期。`avwis_mesh` 应报告 4 个 Box 和 1,536 个单元。`avwis` 还应报告 `pressure_cells=1536 faces=1536,1664,1536`。y 方向两端各有独立边界面。两个入口均只执行启动检查，不生成流场文件。
+[输入示例](cases/startup/inputs)将单位立方体划分为 16 × 12 × 8 个单元，x、z 周期。`avwis_mesh` 应报告 4 个 Box 和 1,536 个单元。`avwis` 还应报告 `pressure_cells=1536 faces=1536,1664,1536`。y 方向两端各有独立边界面。两条 `--check` 命令只检查启动状态，不生成流场文件。
 
 [局部加密示例](cases/mesh_state/inputs)在拉伸、斜切的网格中加密 32 个粗单元。运行 `build/check/avwis --check cases/mesh_state/inputs` 应得到 416 个有效单元、总体积 24 和 `faces=440,472,464`。原版坐标文件、度量和场的约定见[启动检查](DEVELOPMENT.md#启动检查的范围)。
 
 [边界示例](cases/boundary/inputs)使用速度入口、流量平衡出口、滑移面和移动壁，展向周期。运行 `build/check/avwis --check cases/boundary/inputs`，进出流量应各为 12，出口法向速度修正为 0.75。初场与入口速度不同，局部单元仍有净流量。详见[边界设置](DEVELOPMENT.md#外边界和一层邻域)。
+
+## 运行流场
+
+启用线性求解器的 AMReX 默认构建 `avwis --run`。先运行[层流通道](cases/laminar_channel/inputs)，再用[全周期涡](cases/runtime/vortex)检查非零压力右端和时变体力。
+
+```bash
+build/check/avwis --run cases/laminar_channel/inputs
+build/check/avwis --run cases/runtime/vortex avwis.run.stop_time=0.002
+build/check/avwis --run cases/runtime/inlet
+```
+
+通道默认从解析剖面推进 100 步。周期涡的步长为 0.001，上面的停止时刻对应第 2 步。每个已接受步输出一行 `AVWiS step`，列出质量收支、最大散度、投影迭代次数、残差、耗时和内存。若求解失败，所有进程撤回本次试算并退出。配置、用户函数、并行 HDF5 与换分区续算见[运行说明](DEVELOPMENT.md#单层研究运行)。本阶段的[运行计划](plans/runtime.toml)和[层流试点](plans/laminar_channel.toml)均为研究用途。
 
 ## 目录导航
 

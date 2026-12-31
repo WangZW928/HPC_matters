@@ -45,7 +45,7 @@ bash tools/format.sh --tidy build/regression/serial   # 用 CPU 回归生成的�
 
 [`.clang-tidy`](.clang-tidy) 检查编译单元及其引用的项目头文件。类型用 `PascalCase`，函数、变量和枚举值用 `snake_case`，私有数据成员以 `_` 结尾。每条语句声明一个变量。AMReX 调用写明 `amrex::`，常用类型可单独引入，如 `using amrex::IntVect;`。`--tidy` 只报告问题。CI 使用串行构建，CUDA 专用分支仍需在相应后端编译和复核。
 
-审查数值代码时，按物理量和计算阶段核对读写关系。网格下标可用 `i`、`j`、`k`，跨阶段的量写明含义，如 `outward_flux`。浮点常量写成 `0.0`、`0.5`、`1.0e-12`。可参照[通道投影](experiments/laminar_channel/Projection.cpp)，用空行分隔通量同步、右端项组装、压力求解和通量修正。拆分公式时保留浮点运算分组、归约次序和同步位置。
+审查数值代码时，按物理量和计算阶段核对读写关系。网格下标可用 `i`、`j`、`k`，跨阶段的量写明含义，如 `outward_flux`。浮点常量写成 `0.0`、`0.5`、`1.0e-12`。可参照[通道投影](src/numerics/projection/Projection.cpp)，用空行分隔通量同步、右端项组装、压力求解和通量修正。拆分公式时保留浮点运算分组、归约次序和同步位置。
 
 ## 仓库目录
 
@@ -132,11 +132,11 @@ for mpi in OFF ON; do
 done
 ```
 
-运行 CTest 需要 Python 3.7 以上版本。各构建都执行启动、网格、边界和通道回归。MPI 构建另跑双进程，CPU MPI 增加四进程边界回归。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
+运行 CTest 需要 Python 3.7 以上版本。各构建都执行启动、网格、边界和通道回归。MPI 构建另跑双进程，CPU MPI 增加四进程边界回归。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。仅需启动检查时可同时指定 `-DAVWIS_RUN=OFF`。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
 
 ### 启动检查的范围
 
-两个入口均要求 `--check INPUT`。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。两个入口均拒绝此时仍未读取的输入，包括未使用的 `amr.*`、`geometry.*` 和 `mlmg.*`。已有消费者的运行时参数如 `amrex.verbose=0` 可继续使用。
+两个入口均可用 `--check INPUT` 检查网格和初始布局。AMReX ParmParse 读取[样例](cases/startup/inputs)，文件后的参数可覆盖同名值。每项覆盖作为一个命令行参数传入，例如 `avwis.max_grid_size=4` 或 `"avwis.periodic=1 0 0"`。同一次并行启动中，各进程的入口、命令行参数和 `AMREX_DEFAULT_INIT` 必须一致。以下参数只用于当前检查，前三项必填。两个入口均拒绝此时仍未读取的输入，包括未使用的 `amr.*`、`geometry.*` 和 `mlmg.*`。已有消费者的运行时参数如 `amrex.verbose=0` 可继续使用。
 
 **并行失败处理。** 输入解析、坐标检查等局部阶段结束时，所有进程共同决定是否继续。已通过广播或归约确认的错误可共同退出。进入试算后各进程用成功标记决定接受或回退。若回调意外抛出局部异常，其他进程可能已在不同的通信中，程序会报告出错进程并终止整个作业。启动参数不一致时在解析环境参数之前终止。
 
@@ -194,6 +194,50 @@ done
 原版的 `control.dat`、`bcs.dat` 和数字选项在兼容入口翻译。比如，旧 `-inlet` 同时包含入口分布和某些全域初场，新配置分别描述。方向、旧步号和首步例外要随转换结果列出。有歧义的输入应报告，不能猜测默认值后继续计算。参数文件语法和完整旧键映射待算例清点后确定。
 
 C++ 用户函数在算例构建时接入。声明读取哪些场、在哪个时刻和位置求值、是否依赖历史、能在哪些后端执行。局部函数由公共算子调度，不能在逐点调用中发起全局通信或私自推进时间。扰动发生器应说明随机种子和分区变化后的可复现范围。含历史的函数需说明如何试算、回退与续算。
+
+## 单层研究运行
+
+`avwis --run INPUT` 显式启动[仿真控制](src/simulation/Run.cpp)。当前研究范围为单位立方体上的单层正交网格，每个方向至少 4 格。x 周期，y 为周期或两侧静止无滑移壁。三向周期时采用均匀网格。有壁面时可以沿 y 拉伸，z 可选周期或两端给定相同的充分发展速度剖面。初始压力为零。斜切、一般曲线网格、复合投影及自由出口尚未接入。原有 `--check` 仍只检查网格、给定常量初场和边界布局。
+
+同一次 MPI 运行中，各进程须使用同一构建。执行 `avwis --run` 时，程序在解析输入前核对后端、运行功能、HDF5 开关及用户函数头文件摘要。外部依赖和其他编译选项仍需自行核对。
+
+下表各键均带 `avwis.run.` 前缀。输入文件后的同名参数优先。
+
+| 参数 | 含义和取值 |
+|---|---|
+| `dt`、`steps`、`nu` | 必填。固定正步长（s）、目标总步号和非负运动黏度（m²/s）。续算沿用原步长。 |
+| `stop_time` | 可选的绝对停止时刻（s），必须落在正的整步上。与 `steps` 取先到者。 |
+| `initial` | 默认 `uniform`，采用 `avwis.velocity`。有壁面时可用 `poiseuille` 并给出 `bulk`（m/s）。全周期可用 `shear` 或 `vortex`，后者要求 x、y 格数相同。另可选 `user`。 |
+| `inlet` | [给定截面算例](cases/runtime/inlet)取 `parabolic`。z 两端均设为 `inlet`，给定相同的正 z 方向速度分量，与 `bulk` 一致。程序按各面中心的 $6y(1-y)$ 缩放。两端通量都受约束，不能据此推断自由出口行为。 |
+| `force`、`rate`、`source` | 两个三分量向量默认为零，单位分别为 m/s² 和 m/s³。`linear` 在已接受时刻 $t_n$ 计算 $a=a_0+t_n r$。`user` 调用编译时指定的函数。 |
+| `max_iter`、`rtol`、`div_tol` | MLMG 迭代上限、相对残差和最大散度限值，默认 200、$10^{-12}$、$5×10^{-11}$ s⁻¹。固定步长由算例选择，程序没有自动稳定性控制。 |
+| `snapshot`、`checkpoint`、`interval` | 两种文件各给出路径前缀。默认不写。指定前缀后必写最后一个新接受步，正整数间隔还会在全局步号为其倍数时写出。 |
+| `restart` | 完整的检查点文件路径。恢复时可以改变分盒、进程数、输出选项和终止条件。 |
+
+**一步如何接受。** [显式 Euler](src/numerics/time/Euler.cpp)在单元中心组装动量项，预测面体积流率。压力求解采用非增量投影，初猜为零。保存的压力是去掉单元算术均值的本步解，时刻标为 $t_n+Δt/2$，该标记不保证压力具有二阶时间精度。同步共享面并刷新邻域后，程序用实际面流率复算逐格散度与总体积流率收支。所有进程共同接受后才更新步号、输出文件。非有限值、投影不收敛或质量检查超限都会拒步并停止，保留上一个完整检查点。
+
+`AVWiS step` 中的 `mass` 是全域单元净流出之和（m³/s），`divergence` 是净流出除以单元体积后的最大绝对值（s⁻¹）。`mean_w` 为体积加权 z 向均速。零右端直接返回零次迭代。其余步的 `relative_residual` 取 MLMG 最终残差与右端无穷范数之比。`seconds` 取各进程从开始试算至完成本步输出和设备同步的最长用时，不含初始化及日志打印。`peak_fab_bytes` 取各进程 AMReX FAB 分配峰值的最大值。`peak_rss_bytes` 记录 Linux 进程常驻内存峰值，在其他系统上填零。两项均不代表整卡显存峰值。
+
+**用户函数。** 参考 [UserFunctions.H](src/conditions/UserFunctions.H)，用 `-DAVWIS_USER_FUNCTIONS=/绝对路径/MyFlow.H` 重新配置并编译。只有 `initial=user` 和 `source=user` 分别选用自定义的面法向初速和中心加速度。函数接收物理坐标，在相应执行设备上调用，须为无历史的纯函数。检查点记录所用头文件的摘要，外部依赖或编译选项改变时还需人工复核。
+
+### 并行 HDF5 与续算
+
+默认构建关闭文件输出。启用时需要与 AMReX 一致的串行或并行 HDF5 C 库。带文件检查的 CTest 另需 Python 的 h5py 和 NumPy。下例使用 MPI 版 AMReX 与支持同一 MPI 实现的 HDF5，先单进程写出，再用双进程恢复。
+
+```bash
+cmake -S . -B build/flow -DCMAKE_BUILD_TYPE=Release -DAVWIS_HDF5=ON \
+  -DCMAKE_PREFIX_PATH="$MPI_PREFIX" -DHDF5_ROOT="$HDF5_PREFIX"
+cmake --build build/flow --parallel 4
+out=$(mktemp -d "$PWD/build/vortex.XXXXXX")
+build/flow/avwis --run cases/runtime/vortex avwis.run.steps=2 avwis.run.checkpoint="$out/state"
+mpiexec -n 2 build/flow/avwis --run cases/runtime/vortex avwis.max_grid_size=4 \
+  avwis.run.restart="$out/state.2.h5" avwis.run.snapshot="$out/flow"
+ctest --test-dir build/flow -R '^runtime(_mpi)?$' --output-on-failure --no-tests=error
+```
+
+研究格式 `avwis-euler-v1` 按 k、j、i 排列。每个单元负责其低端面，非周期方向另存最外侧高端面。压力和 `qx`、`qy`、`qz` 采用双精度，`clock` 依次保存步号、流场时刻、步长和压力时刻。`metadata` 标识物性、解析坐标、周期性、驱动力及求解条件。单步 Euler 和无历史函数只需要当前已接受状态。快照另含中心速度 `u`、`v`、`w`，恢复时只接受检查点。
+
+各进程按本地 Box 读写同一文件的不同区域，空进程也参与元数据操作。CPU 直接访问场，GPU 按 Box 复用页锁定主机缓冲。文件关闭成功后由 I/O 进程在同目录建立硬链接发布，要求共享文件系统支持硬链接。已有同名文件保留，写出返回错误。步号参与主场校验，流场和压力时刻分别由步号与固定步长直接计算。读入时核对版本、参数、时钟、数据集形状、有限性和校验和，再同步共享面、恢复邻域和中心速度。带历史的积分格式、多层网格和旧版文件另行设计。
 
 ## 检查点与统计
 

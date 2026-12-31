@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mesh/Hierarchy.H"
+#include <functional>
 
 namespace avwis {
 
@@ -42,7 +43,8 @@ private:
 
 // The immutable mesh outlives the state. Views expire at the next accepted step.
 enum class TrialStart { copy_valid, overwrite };
-using InitialField = void (*)(const Hierarchy&, int, LevelFields&);
+// Only during construction. A checkpoint may also supply the accepted clock.
+using InitialField = std::function<void(const Hierarchy&, int, LevelFields&, Clock&)>;
 
 class FlowState {
 public:
@@ -59,6 +61,8 @@ public:
 
     // All ranks enter together. Only the trial can be edited.
     void begin_trial(double dt, double pressure_time, TrialStart start = TrialStart::copy_valid);
+    // Fixed Euler runs use absolute grid times, including after a restart.
+    void begin_fixed_trial(double dt);
     // A mutable view expires on refresh or finish. Reacquire before editing.
     LevelFields& edit_trial(int lev);
     const LevelFields& trial(int lev) const;
@@ -85,6 +89,7 @@ private:
     Velocities velocity_;
     Velocities trial_velocity_;
 
+    void start_trial(double dt, double pressure_time, TrialStart start, bool fixed);
     const char* synchronize(Snapshot& state, Velocities& velocity);
 };
 

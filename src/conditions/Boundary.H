@@ -15,6 +15,7 @@ struct BoundaryValue {
 struct BoundarySide {
     BoundaryKind kind = BoundaryKind::extrapolate;
     BoundaryValue value{};
+    bool parabolic = false;
 };
 
 using Boundary = std::array<BoundarySide, 6>; // xlo, xhi, ylo, yhi, zlo, zhi

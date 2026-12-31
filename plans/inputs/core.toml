@@ -3,6 +3,8 @@ inputs = [
     "applications/avwis/main.cpp",
     "src/conditions/Boundary.H",
     "src/conditions/Boundary.cpp",
+    "src/conditions/Profiles.H",
+    "src/config/RunOptions.H",
     "src/config/Inputs.H",
     "src/config/Inputs.cpp",
     "src/execution/Collective.H",

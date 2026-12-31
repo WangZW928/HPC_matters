@@ -51,12 +51,62 @@ function(avwis_compile_options target)
 endfunction()
 avwis_compile_options(avwis_core)
 
+option(AVWIS_RUN "Build the opt-in single-level simulation driver" ${AMReX_LSOLVERS})
+option(AVWIS_HDF5 "Enable research field output and restart" OFF)
+if(AVWIS_HDF5 AND NOT AVWIS_RUN)
+    message(FATAL_ERROR "AVWIS_HDF5 requires AVWIS_RUN")
+endif()
+if(AVWIS_RUN OR BUILD_TESTING)
+    if(NOT AMReX_LSOLVERS)
+        message(FATAL_ERROR "Simulation and channel tests require AMReX_LINEAR_SOLVERS")
+    endif()
+    add_library(avwis_solver STATIC
+        src/conditions/Initial.cpp
+        src/numerics/operators/Momentum.cpp
+        src/numerics/time/Euler.cpp
+        src/numerics/linear/Solve.cpp
+        src/numerics/projection/Projection.cpp
+        src/diagnostics/Step.cpp
+        src/simulation/Run.cpp)
+    set(AVWIS_USER_FUNCTIONS "${CMAKE_CURRENT_SOURCE_DIR}/src/conditions/UserFunctions.H"
+        CACHE FILEPATH "Header with avwis::user::initial and avwis::user::source")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AVWIS_USER_FUNCTIONS}")
+    file(SHA256 "${AVWIS_USER_FUNCTIONS}" user_revision)
+    target_compile_definitions(avwis_solver PRIVATE
+        AVWIS_USER_FUNCTIONS="${AVWIS_USER_FUNCTIONS}" AVWIS_USER_REVISION="${user_revision}")
+    if(AVWIS_HDF5)
+        set(HDF5_PREFER_PARALLEL ${AMReX_MPI})
+        find_package(HDF5 REQUIRED COMPONENTS C)
+        if(AMReX_MPI AND NOT HDF5_IS_PARALLEL)
+            message(FATAL_ERROR "MPI runs require a parallel HDF5 installation")
+        elseif(NOT AMReX_MPI AND HDF5_IS_PARALLEL)
+            message(FATAL_ERROR "Serial runs require serial HDF5")
+        endif()
+        target_compile_definitions(avwis_solver PRIVATE AVWIS_HDF5)
+        target_sources(avwis_solver PRIVATE src/io/Fields.cpp)
+        target_link_libraries(avwis_solver PRIVATE HDF5::HDF5)
+    endif()
+    target_link_libraries(avwis_solver PUBLIC avwis_core)
+    avwis_compile_options(avwis_solver)
+endif()
+
 foreach(app IN ITEMS avwis avwis_mesh)
     add_executable(${app} applications/${app}/main.cpp)
     target_link_libraries(${app} PRIVATE avwis_core)
     avwis_compile_options(${app})
     install(TARGETS ${app} RUNTIME DESTINATION bin)
 endforeach()
+if(AVWIS_RUN)
+    target_compile_definitions(avwis PRIVATE AVWIS_RUN)
+    target_link_libraries(avwis PRIVATE avwis_solver)
+    install(DIRECTORY cases/runtime cases/laminar_channel DESTINATION share/avwis/cases)
+    set(run_profile "run-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+else()
+    set(run_profile "check-only")
+endif()
+# Agree on run capabilities before any rank can enter a different collective.
+set_property(SOURCE src/execution/Launch.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    AVWIS_RUN_PROFILE="${run_profile}")
 install(FILES cases/startup/inputs DESTINATION share/avwis/cases/startup)
 
 install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
@@ -64,11 +114,8 @@ install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
 install(FILES cases/boundary/inputs DESTINATION share/avwis/cases/boundary)
 
 if(BUILD_TESTING)
-    add_executable(test_channel
-        experiments/laminar_channel/Advance.cpp
-        experiments/laminar_channel/Projection.cpp
-        experiments/laminar_channel/Pilot.cpp)
-    target_link_libraries(test_channel PRIVATE avwis_core)
+    add_executable(test_channel experiments/laminar_channel/Pilot.cpp)
+    target_link_libraries(test_channel PRIVATE avwis_solver)
     avwis_compile_options(test_channel)
     add_executable(test_boundary tests/unit/Boundary.cpp)
     target_link_libraries(test_boundary PRIVATE avwis_core)
@@ -77,6 +124,17 @@ if(BUILD_TESTING)
     target_link_libraries(test_mesh_state PRIVATE avwis_core)
     avwis_compile_options(test_mesh_state)
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    if(AVWIS_RUN)
+        set(runtime_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_runtime.py"
+            $<TARGET_FILE:avwis> $<TARGET_FILE:test_channel>
+            "${CMAKE_CURRENT_SOURCE_DIR}/cases/runtime" $<IF:$<BOOL:${AVWIS_HDF5}>,ON,OFF>)
+        add_test(NAME runtime COMMAND ${runtime_command} 1)
+        if(AMReX_MPI)
+            add_test(NAME runtime_mpi COMMAND ${runtime_command} 2
+                "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+            set_tests_properties(runtime_mpi PROPERTIES PROCESSORS 2)
+        endif()
+    endif()
     set(channel_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_channel.py"
         $<TARGET_FILE:test_channel> "${CMAKE_CURRENT_SOURCE_DIR}/cases/laminar_channel" ${backend})
     add_test(NAME channel COMMAND ${channel_command} 1)

@@ -31,7 +31,7 @@ constexpr auto backend = "serial";
 
 // ParmParse reads both rank-local overrides and a file broadcast by the IO rank.
 // Agree on the inputs before any rank can enter a different file or grid collective.
-bool same_command(int argc, char** argv, const char* app)
+bool same_command(int argc, char** argv, const char* app, bool running)
 {
     if (amrex::ParallelDescriptor::NProcs() == 1) {
         return true;
@@ -44,6 +44,8 @@ bool same_command(int argc, char** argv, const char* app)
         local.push_back('\0');
     };
     append(app);
+    append(backend);
+    append(running ? AVWIS_RUN_PROFILE : "check");
     append(defaults ? defaults : "");
     for (int i = 1; i < argc; ++i) {
         append(argv[i]);
@@ -57,13 +59,13 @@ bool same_command(int argc, char** argv, const char* app)
     return !mismatch;
 }
 
-std::string check_command(int argc, char** argv, const char* app)
+std::string check_command(int argc, char** argv, const char* app, bool running)
 {
-    if (!same_command(argc, argv, app)) {
+    if (!same_command(argc, argv, app, running)) {
         // Even argc=1 would still parse FILE directives from inconsistent
         // environments. All peers agreed on this fatal error before ParmParse.
         if (amrex::ParallelDescriptor::IOProcessor()) {
-            std::cerr << "AVWiS error: all ranks must use the same program, "
+            std::cerr << "AVWiS error: all ranks must use the same program, build options, "
                          "arguments and AMREX_DEFAULT_INIT"
                       << std::endl;
         }
@@ -74,7 +76,7 @@ std::string check_command(int argc, char** argv, const char* app)
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         return {};
     }
-    if (argc < 3 || std::string_view(argv[1]) != "--check" || argv[2][0] == '-'
+    if (argc < 3 || (!running && std::string_view(argv[1]) != "--check") || argv[2][0] == '-'
         || std::string_view(argv[2]).find('=') != std::string_view::npos) {
         return "expected --check and an input file";
     }
@@ -96,12 +98,12 @@ std::string check_command(int argc, char** argv, const char* app)
     return readable ? std::string{} : "cannot read input file: " + std::string(argv[2]);
 }
 
-Inputs agreed_inputs()
+Inputs agreed_inputs(bool running)
 {
     Inputs inputs;
     std::string error;
     try {
-        inputs = read_inputs();
+        inputs = read_inputs(running);
     } catch (const std::invalid_argument& e) {
         error = e.what();
     }
@@ -132,13 +134,14 @@ void reject_if_any(std::string message)
     throw CollectiveError(message);
 }
 
-int launch(int argc, char** argv, const char* app, Check& check)
+int launch(int argc, char** argv, const char* app, Check& check, Check* run)
 {
     std::string error;
+    const bool running = run && argc > 1 && std::string_view(argv[1]) == "--run";
     const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
     // AMReX calls this hook after StartParallel and before initializing ParmParse.
     amrex::ExecOnInitialize([&] {
-        error = check_command(argc, argv, app);
+        error = check_command(argc, argv, app, running);
         if (help || !error.empty()) {
             argc = 1;
         } else {
@@ -154,13 +157,18 @@ int launch(int argc, char** argv, const char* app, Check& check)
         amrex::Print()
             << "Usage: " << app << " --check INPUT [avwis.key=value ...]\n"
             << "Check the static mesh and initial layout. No time steps or file output.\n";
+        if (run) {
+            amrex::Print() << "       " << app
+                           << " --run INPUT [avwis.key=value ...] (single-level research run)\n";
+        }
     } else {
         try {
-            const auto inputs = agreed_inputs();
+            const auto inputs = agreed_inputs(running);
             std::ostringstream report;
-            report << "AVWiS check app=" << app << " backend=" << backend
-                   << " ranks=" << amrex::ParallelDescriptor::NProcs() << " precision=fp64";
-            check(inputs, report);
+            report << (running ? "AVWiS run app=" : "AVWiS check app=") << app
+                   << " backend=" << backend << " ranks=" << amrex::ParallelDescriptor::NProcs()
+                   << " precision=fp64";
+            (running ? *run : check)(inputs, report);
             amrex::Print() << report.str() << '\n';
         } catch (const CollectiveError& e) {
             error = e.what();

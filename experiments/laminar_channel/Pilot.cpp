@@ -1,5 +1,7 @@
-#include "Advance.H"
-#include "Projection.H"
+#include "Fixture.H"
+#include "simulation/Run.H"
+#include "conditions/Initial.H"
+#include "numerics/time/Euler.H"
 #include "execution/Launch.H"
 #include "execution/Collective.H"
 #include <iomanip>
@@ -12,33 +14,8 @@ using amrex::IntVect;
 
 constexpr double tau = 6.28318530717958647693;
 
-void initial(const Hierarchy& mesh, int lev, LevelFields& fields)
-{
-    const bool periodic = mesh.Geom(lev).isAllPeriodic();
-    for (int d = 0; d < 3; ++d) {
-        auto& flux = fields.flux[d];
-        for (amrex::MFIter it(flux); it.isValid(); ++it) {
-            const auto q = flux.array(it);
-            const auto metrics = mesh.metrics(lev).view(it);
-            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                const IntVect p(i, j, k);
-                const auto area = metrics.area(d, p);
-                if (periodic) {
-                    const double x =
-                        metrics.axis[0][i] + 0.5 * (d == 1 ? metrics.width(0, p) : 0.0);
-                    q(p) = area[d] * (d == 0 ? 1.0 : (d == 1 ? std::sin(tau * x) : 0.0));
-                } else {
-                    const double y =
-                        metrics.axis[1][j] + 0.5 * (d == 2 ? metrics.width(1, p) : 0.0);
-                    q(p) = d == 2 ? 6.0 * y * (1.0 - y) * area[d] : 0.0;
-                }
-            });
-        }
-    }
-}
-
 void channel_report(const Hierarchy& mesh, const FlowState& state,
-                    const amrex::MultiFab& acceleration, std::ostream& out)
+                    const amrex::MultiFab& acceleration, double viscosity, std::ostream& out)
 {
     const int ny = mesh.Geom(0).Domain().length(1);
     amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
@@ -94,15 +71,17 @@ void channel_report(const Hierarchy& mesh, const FlowState& state,
 
 // A translating transverse sine exercises nonzero advection. Superpose a
 // known discrete gradient in all directions on the predicted face fluxes.
-void periodic_test(const Hierarchy& mesh, FlowState& state, Projection& projection,
-                   amrex::MultiFab& acceleration, std::ostream& out)
+SolveInfo periodic_test(const Hierarchy& mesh, FlowState& state, Projection& projection,
+                        const RunOptions& options, amrex::MultiFab& acceleration, std::ostream& out)
 {
     const int n = mesh.Geom(0).Domain().length(0);
     const double h = 1.0 / n;
-    momentum(mesh, state, acceleration, 0.0);
+    const double dt = options.dt;
+    const double viscosity = options.viscosity;
+    momentum(mesh, state, acceleration, options);
     state.begin_trial(dt, 0.5 * dt, TrialStart::overwrite);
     auto& trial = state.edit_trial(0);
-    predict(mesh, acceleration, state.current().level(0), trial);
+    predict(mesh, acceleration, state.current().level(0), trial, dt);
 
     for (int d = 0; d < 3; ++d) {
         auto& flux = trial.flux[d];
@@ -116,7 +95,7 @@ void periodic_test(const Hierarchy& mesh, FlowState& state, Projection& projecti
         }
     }
 
-    const int iterations = projection.apply(trial, dt);
+    const auto result_info = projection.apply(trial, options);
     if (!state.finish_trial(true)) {
         throw CollectiveError("projection rejected");
     }
@@ -153,15 +132,17 @@ void periodic_test(const Hierarchy& mesh, FlowState& state, Projection& projecti
     const auto result = data.value(ops);
     double error[]{amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result)};
     amrex::ParallelDescriptor::ReduceRealMax(error, 3);
-    out << " iterations=" << iterations << " pressure=" << error[0] << " velocity=" << error[1]
-        << " divergence=" << error[2];
+    out << " iterations=" << result_info.iterations << " pressure=" << error[0]
+        << " velocity=" << error[1] << " divergence=" << error[2];
+    return result_info;
 }
 
 // Antisymmetry about y=1/2 gives zero pressure mean on the stretched mesh.
 // Inject a discrete gradient after the channel run and discard this trial.
-void wall_projection(const Hierarchy& mesh, FlowState& state, Projection& projection,
-                     std::ostream& out)
+SolveInfo wall_projection(const Hierarchy& mesh, FlowState& state, Projection& projection,
+                          const RunOptions& options, std::ostream& out)
 {
+    const double dt = options.dt;
     const int n = mesh.Geom(0).Domain().length(1);
     state.begin_trial(dt, state.current().clock().time + 0.5 * dt);
     auto& trial = state.edit_trial(0);
@@ -179,7 +160,7 @@ void wall_projection(const Hierarchy& mesh, FlowState& state, Projection& projec
         });
     }
 
-    const int iterations = projection.apply(trial, dt);
+    const auto result_info = projection.apply(trial, options);
 
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax> ops;
     amrex::ReduceData<double, double, double> data(ops);
@@ -205,9 +186,10 @@ void wall_projection(const Hierarchy& mesh, FlowState& state, Projection& projec
     const auto result = data.value(ops);
     double error[]{amrex::get<0>(result), amrex::get<1>(result), amrex::get<2>(result)};
     amrex::ParallelDescriptor::ReduceRealMax(error, 3);
-    out << " iterations=" << iterations << " pressure=" << error[0] << " wall_flux=" << error[1]
-        << " projected_divergence=" << error[2];
+    out << " iterations=" << result_info.iterations << " pressure=" << error[0]
+        << " wall_flux=" << error[1] << " projected_divergence=" << error[2];
     state.finish_trial(false);
+    return result_info;
 }
 
 double initial_residual(const Hierarchy& mesh, const amrex::MultiFab& acceleration)
@@ -252,39 +234,34 @@ bool supported_fixture(const Inputs& in, bool periodic)
 void run(const Inputs& in, std::ostream& out)
 {
     const bool periodic = in.periodic == Index{1, 1, 1};
-    if (!supported_fixture(in, periodic)) {
+    const auto& options = in.run;
+    if (!supported_fixture(in, periodic) || !matches_reference(options, periodic)) {
         throw CollectiveError("unsupported research fixture");
     }
 
     Hierarchy mesh(in);
-    FlowState state(mesh, Point{}, 0.0, 1, in.boundary, nullptr, initial);
+    FlowState state(mesh, Point{}, 0.0, 1, in.boundary, nullptr,
+                    [&](const Hierarchy& hierarchy, int, LevelFields& fields, Clock&) {
+                        initialize_faces(hierarchy, fields, options);
+                    });
     state.check_intermediate_values(false);
-    Projection projection(mesh);
+    SolveInfo info;
     amrex::MultiFab acceleration(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1);
 
     out << std::setprecision(17);
     if (periodic) {
-        periodic_test(mesh, state, projection, acceleration, out);
+        Projection projection(mesh);
+        info = periodic_test(mesh, state, projection, options, acceleration, out);
     } else {
-        for (int step = 0; step < 100; ++step) {
-            momentum(mesh, state, acceleration, 0.12);
-            if (step == 0) {
-                out << " initial_residual=" << initial_residual(mesh, acceleration);
-            }
-
-            state.begin_trial(dt, (step + 0.5) * dt, TrialStart::overwrite);
-            auto& trial = state.edit_trial(0);
-            predict(mesh, acceleration, state.current().level(0), trial);
-            projection.apply(trial, dt);
-            if (!state.finish_trial(true)) {
-                throw CollectiveError("channel step rejected");
-            }
-        }
-        momentum(mesh, state, acceleration, 0.12);
-        channel_report(mesh, state, acceleration, out);
-        wall_projection(mesh, state, projection, out);
+        momentum(mesh, state, acceleration, options);
+        out << " initial_residual=" << initial_residual(mesh, acceleration);
+        evolve(mesh, state, in);
+        momentum(mesh, state, acceleration, options);
+        channel_report(mesh, state, acceleration, options.viscosity, out);
+        Projection projection(mesh);
+        info = wall_projection(mesh, state, projection, options, out);
     }
-    out << " relative_residual=" << projection.relative_residual();
+    out << " relative_residual=" << info.relative_residual;
     out << " steps=" << state.current().clock().step;
 }
 
