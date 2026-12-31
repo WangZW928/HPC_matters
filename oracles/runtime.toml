@@ -1,0 +1,33 @@
+backends = ["serial", "mpi"]
+
+[[checks]]
+name = "rejection"
+gate = "implementation"
+reference = "16³ 周期涡的第一次投影仅允许一次迭代。全体拒绝，已接受步号仍为零，不发布新文件。"
+unit = "次"
+op = "=="
+limit = 1
+
+[[checks]]
+name = "inlet"
+gate = "verification"
+reference = "16 个等距中点积分 6y(1-y)，进、出流率与 1+1/(2×16²) 的最大绝对差。"
+unit = "m³/s"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "forcing"
+gate = "verification"
+reference = "周期盒 z 向均速与 dt 乘各已接受步左端加速度 0.25+2t 之和的绝对差。"
+unit = "m/s"
+op = "<="
+limit = 5e-12
+
+[[checks]]
+name = "restart"
+gate = "verification"
+reference = "周期涡连续四步与两步后换分盒恢复至第四步。压力、三向面流率及中心速度各自最大绝对差的最大值，按单位尺度归一化。"
+unit = "无量纲"
+op = "<="
+limit = 5e-11

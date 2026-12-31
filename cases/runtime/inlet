@@ -1,0 +1,17 @@
+avwis.n_cell = 8 16 8
+avwis.max_grid_size = 8
+avwis.periodic = 1 0 0
+avwis.bc.ylo = wall
+avwis.bc.yhi = wall
+# Prescribe the fully developed velocity at both sections.
+avwis.bc.zlo = inlet
+avwis.bc.zlo.velocity = 0 0 1
+avwis.bc.zhi = inlet
+avwis.bc.zhi.velocity = 0 0 1
+avwis.run.inlet = parabolic
+avwis.run.initial = poiseuille
+avwis.run.bulk = 1
+avwis.run.nu = 0.01
+avwis.run.force = 0 0 0.12
+avwis.run.dt = 0.0001
+avwis.run.steps = 3
