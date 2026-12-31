@@ -33,6 +33,8 @@ build/check/avwis --run cases/runtime/inlet
 
 通道默认从解析剖面推进 100 步。周期涡的步长为 0.001，上面的停止时刻对应第 2 步。每个已接受步输出一行 `AVWiS step`，列出质量收支、最大散度、投影迭代次数、残差、耗时和内存。若求解失败，所有进程撤回本次试算并退出。配置、用户函数、并行 HDF5 与换分区续算见[运行说明](DEVELOPMENT.md#单层研究运行)。本阶段的[运行计划](plans/runtime.toml)和[层流试点](plans/laminar_channel.toml)均为研究用途。
 
+[公共算子基准](tests/performance/README.md)给出从快照复算空间和时间误差、比较整步耗时的方法。[首轮实测](tests/performance/baseline.md)列出相同网格下的串行、MPI 与单卡结果，并单独核对通信及数据搬运。
+
 ## 目录导航
 
 新增算例、修改算法或准备验收时，可按目录查找对应模块。具体分工和示例见[各目录的职责与边界](DEVELOPMENT.md#仓库目录)。
