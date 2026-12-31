@@ -25,6 +25,8 @@ class Checks(unittest.TestCase):
             path = Path(temp)/"tests.xml"
             path.write_text(xml)
             self.assertEqual(regress.results(path,"serial")["startup"]["serial_checks"],24)
+            with self.assertRaisesRegex(ValueError, "runtime"):
+                regress.results(path, "serial", hdf5=True)
             path.write_text(xml.replace('"serial_checks":24', '"serial_upper":-0.06'))
             with patch.object(gate, "contract", return_value=({}, {"serial_upper": {"signed": True}})):
                 self.assertEqual(regress.results(path, "serial")["startup"]["serial_upper"], -.06)

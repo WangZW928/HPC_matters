@@ -14,7 +14,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def results(xml, backend):
+def results(xml, backend, hdf5=False):
     cases = {}
     for case in ET.parse(xml).iter("testcase"):
         name = case.get("name")
@@ -23,6 +23,10 @@ def results(xml, backend):
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
     required = {"startup_cli", "channel", *gate.LIVE}
+    if hdf5:
+        required.add("runtime")
+        if backend == "mpi":
+            required.add("runtime_mpi")
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
         required.update(("startup_mismatch", "channel_mpi", "boundary_four"))
@@ -43,14 +47,17 @@ def results(xml, backend):
     return runs
 
 
-def build_and_run(directory, prefix, backend, jobs):
+def build_and_run(directory, prefix, backend, jobs, hdf5):
     directory.mkdir(parents=True, exist_ok=True)
     xml = directory / "results.xml"
     xml.unlink(missing_ok=True)
     config = ["cmake", "-S", str(ROOT), "-B", str(directory), "-DBUILD_TESTING=ON",
               "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-Werror",
               "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-              "-DCMAKE_CXX_EXTENSIONS=OFF", f"-DAMReX_DIR={prefix}/lib/cmake/AMReX"]
+              "-DCMAKE_CXX_EXTENSIONS=OFF", f"-DAMReX_DIR={prefix}/lib/cmake/AMReX",
+              "-DAVWIS_HDF5=" + ("ON" if hdf5 else "OFF")]
+    if hdf5:
+        config.append(f"-DPython3_EXECUTABLE={sys.executable}")
     with (directory / "regression.log").open("w", encoding="utf-8") as log:
         for command in (config, ["cmake", "--build", str(directory), "-j", jobs],
                         ["ctest", "--test-dir", str(directory), "-j", jobs, "-V", "--no-tests=error",
@@ -60,7 +67,7 @@ def build_and_run(directory, prefix, backend, jobs):
             if test.returncode:
                 print((directory/"regression.log").read_text()[-4000:], file=sys.stderr)
                 test.check_returncode()
-    return results(xml, backend)
+    return results(xml, backend, hdf5)
 
 
 def main():
@@ -68,6 +75,7 @@ def main():
     for backend in ("serial", "mpi"):
         cli.add_argument("--"+backend, type=Path, required=True, help="AMReX installation prefix")
     cli.add_argument("--output", type=Path, default=ROOT/"build/regression")
+    cli.add_argument("--hdf5", action="store_true", help="include snapshot and restart checks")
     cli.add_argument("-j", default="4")
     args = cli.parse_args()
     out = args.output.resolve()
@@ -75,7 +83,8 @@ def main():
     report.unlink(missing_ok=True)
     runs = {name: {} for name in gate.LIVE}
     for backend in ("serial", "mpi"):
-        data = build_and_run(out/backend, getattr(args, backend).resolve(), backend, args.j)
+        data = build_and_run(out/backend, getattr(args, backend).resolve(), backend, args.j,
+                             args.hdf5)
         for name, values in data.items():
             runs[name].update(values)
     for name, values in runs.items():
@@ -86,7 +95,7 @@ def main():
             check = checks[key]
             gate.require(gate.OPS[check["op"]](value, check["limit"]), f"{key} failed: {value}")
     gate.require(gate.audit(ROOT, runs=runs), "regression failed")
-    record = dict(revision=gate.git(ROOT, "rev-parse", "HEAD").decode().strip(),
+    record = dict(revision=gate.git(ROOT, "rev-parse", "HEAD").decode().strip(), hdf5=args.hdf5,
                   dirty=bool(gate.git(ROOT, "status", "--porcelain")), values=runs,
                   fingerprints={n: gate.fingerprint(ROOT, n, *gate.contract(ROOT,n)) for n in runs})
     report.write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")

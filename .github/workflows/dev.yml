@@ -42,11 +42,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install MPI and identify the toolchain
+      - name: Install MPI and both HDF5 variants
         id: compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libopenmpi-dev openmpi-bin
+          sudo apt-get install -y --no-install-recommends libopenmpi-dev openmpi-bin \
+            libhdf5-dev libhdf5-openmpi-dev python3-h5py python3-numpy
+          /usr/bin/python3 -c 'import numpy, h5py'
           echo "key=$( (g++ --version; cmake --version; mpiexec --version) | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         id: amrex
@@ -64,9 +66,11 @@ jobs:
         if: steps.amrex.outputs.cache-hit != 'true'
         run: bash tools/build_amrex.sh build/amrex-src
       - name: Build and verify serial and MPI runs
-        run: python3 tools/regress.py --serial build/prefix/serial --mpi build/prefix/mpi
+        run: /usr/bin/python3 tools/regress.py --hdf5 --serial build/prefix/serial --mpi build/prefix/mpi
       - name: Check C++ declarations and naming
-        run: bash tools/format.sh --tidy build/regression/serial
+        run: |
+          bash tools/format.sh --tidy build/regression/serial
+          bash tools/format.sh --tidy build/regression/mpi
       - name: Check host memory and undefined behavior
         env:
           UBSAN_OPTIONS: halt_on_error=1
@@ -74,8 +78,9 @@ jobs:
           for backend in serial mpi; do
             dir=build/sanitize/$backend
             cmake -S . -B "$dir" -DCMAKE_PREFIX_PATH="$PWD/build/prefix/$backend" \
+              -DAVWIS_HDF5=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
               -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_EXTENSIONS=OFF \
-              -DCMAKE_CXX_FLAGS="-DAMREX_USE_ASSERTION -DAMREX_BOUND_CHECK -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
+              -DCMAKE_CXX_FLAGS="-O1 -DAMREX_USE_ASSERTION -DAMREX_BOUND_CHECK -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
               -DCMAKE_EXE_LINKER_FLAGS=-no-pie
             cmake --build "$dir" -j 4
             # Open MPI keeps global allocations until process exit.
