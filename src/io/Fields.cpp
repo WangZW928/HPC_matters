@@ -1,6 +1,7 @@
 #include "io/Fields.H"
 #include "conditions/Profiles.H"
 #include "execution/Collective.H"
+#include "RunProfile.H"
 #include <AMReX_Utility.H>
 #include <hdf5.h>
 
@@ -117,7 +118,8 @@ std::string metadata(const Inputs& in, bool checkpoint)
            << " force=" << run.force[d] << " rate=" << run.rate[d];
     }
     for (const auto& side : in.boundary) {
-        os << " bc=" << static_cast<int>(side.kind) << " parabolic=" << side.parabolic
+        os << " bc=" << static_cast<int>(side.kind)
+           << " parabolic=" << (side.profile == VelocityProfile::parabolic_y)
            << " pressure=" << side.value.pressure;
         for (const double u : side.value.velocity) {
             os << " u=" << u;

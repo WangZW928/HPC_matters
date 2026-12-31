@@ -1,10 +1,12 @@
 #include "config/Inputs.H"
+#include "conditions/RunConditions.H"
 
 #include <AMReX_ParmParse.H>
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -37,6 +39,19 @@ void read(const amrex::ParmParse& pp, const char* key, std::array<T, N>& values,
                 throw std::invalid_argument(std::string("invalid number for avwis.") + key);
             }
             const auto result = std::from_chars(first, end, values[d]);
+            if constexpr (std::is_same_v<T, double>) {
+                // libstdc++ 11 reports ERANGE even for representable subnormals.
+                // Keep from_chars' grammar and reject underflow to zero.
+                if (result.ec == std::errc::result_out_of_range && result.ptr == end) {
+                    char* tail = nullptr;
+                    const double tiny = std::strtod(first, &tail);
+                    if (tail == end && tiny != 0.0
+                        && std::abs(tiny) <= std::numeric_limits<double>::min()) {
+                        values[d] = tiny;
+                        continue;
+                    }
+                }
+            }
             if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(values[d])) {
                 throw std::invalid_argument(std::string("invalid number for avwis.") + key);
             }
@@ -134,22 +149,6 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
         || (!run.snapshot.empty() && run.snapshot == run.checkpoint)) {
         throw std::invalid_argument("invalid output interval or duplicate prefix");
     }
-    if (in.refined() || in.grid_format != "analytic" || in.shear != 0.0
-        || in.length != Point{1, 1, 1} || in.origin != Point{} || in.pressure != 0
-        || !in.periodic[0] || in.stretch[0] || in.stretch[2]
-        || (in.periodic[1] && (in.stretch[1] || !in.periodic[2]))
-        || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {
-        throw std::invalid_argument(
-            "run requires one orthogonal unit grid, nx,ny,nz >= 4, zero initial pressure, periodic x");
-    }
-    if (!in.periodic[1]) {
-        for (int side : {2, 3}) {
-            const auto& wall = in.boundary[side];
-            if (wall.kind != BoundaryKind::wall || wall.value.velocity != Point{}) {
-                throw std::invalid_argument("run requires stationary y walls");
-            }
-        }
-    }
     std::string source = "linear";
     scalar(pp, "run.source", source);
     if (source != "linear" && source != "user") {
@@ -158,38 +157,16 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
     run.user_source = source == "user";
     std::string mode = "uniform";
     scalar(pp, "run.initial", mode);
-    if (mode == "poiseuille" && !in.periodic[1]) {
-        run.initial = Initial::poiseuille;
-        scalar(pp, "run.bulk", run.bulk, true);
-    } else if (mode == "shear" && in.periodic[1]) {
-        run.initial = Initial::shear;
-    } else if (mode == "vortex" && in.periodic[1] && in.cells[0] == in.cells[1]) {
-        run.initial = Initial::vortex;
-    } else if (mode == "user") {
-        run.initial = Initial::user;
-    } else if (mode != "uniform") {
-        throw std::invalid_argument("unsupported run.initial or periodicity");
+    double bulk = 0.0;
+    const bool has_bulk = pp.contains("run.bulk");
+    if (has_bulk) {
+        scalar(pp, "run.bulk", bulk, true);
     }
-    if ((run.initial != Initial::uniform && in.velocity != Point{})
-        || (!in.periodic[1] && in.velocity[1] != 0)) {
-        throw std::invalid_argument("incompatible initial velocity");
-    }
+    std::string inlet;
     if (!in.periodic[2]) {
-        if (run.bulk <= 0.0) {
-            throw std::invalid_argument("parabolic inlet requires positive bulk velocity");
-        }
-        std::string inlet;
         scalar(pp, "run.inlet", inlet, true);
-        for (int side : {4, 5}) {
-            auto& bc = in.boundary[side];
-            if (inlet != "parabolic" || run.initial != Initial::poiseuille
-                || bc.kind != BoundaryKind::inlet || bc.value.velocity != Point{0, 0, run.bulk}) {
-                throw std::invalid_argument(
-                    "run requires paired parabolic z sections with run.bulk");
-            }
-            bc.parabolic = true;
-        }
     }
+    configure_conditions(in, mode, has_bulk ? std::optional<double>(bulk) : std::nullopt, inlet);
 }
 
 void validate(const Inputs& in, bool refine)

@@ -31,7 +31,7 @@ void prescribe(const Hierarchy& mesh, LevelFields& fields, int level, int side,
     const auto& u = condition.value.velocity;
     const RealVect velocity(u[0], u[1], u[2]);
     const auto kind = condition.kind;
-    const bool parabolic = condition.parabolic;
+    const auto profile = condition.profile;
     const IntVect step = IntVect::TheDimensionVector(dir) * outward_sign;
     auto& flux = fields.flux[dir];
 
@@ -47,9 +47,7 @@ void prescribe(const Hierarchy& mesh, LevelFields& fields, int level, int side,
             if (kind == BoundaryKind::balance) {
                 q(face) = outward_sign * amrex::max(0.0, outward_sign * q(face - step));
             } else if (kind == BoundaryKind::inlet) {
-                const double factor =
-                    parabolic ? profiles::inlet(metrics.axis[1][j] + 0.5 * metrics.width(1, face))
-                              : 1.0;
+                const double factor = profiles::scale(profile, metrics, face, dir);
                 q(face) = factor * velocity.dotProduct(metrics.area(dir, face));
             } else {
                 q(face) = 0.0;

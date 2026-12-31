@@ -3,7 +3,7 @@
 
 namespace avwis {
 
-// Positive inward derivative, no slip at x=0, center samples at x=a,b.
+// Positive inward derivative. Samples at distances a,b are relative to the wall.
 AMREX_GPU_HOST_DEVICE inline double wall_gradient(double a, double b, double ua, double ub) noexcept
 {
     return (b * ua / a - a * ub / b) / (b - a);

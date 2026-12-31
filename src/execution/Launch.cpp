@@ -1,6 +1,7 @@
 #include "execution/Launch.H"
 #include "execution/Collective.H"
 #include "config/Inputs.H"
+#include "RunProfile.H"
 
 #include <AMReX.H>
 #include <AMReX_ParallelDescriptor.H>

@@ -15,7 +15,7 @@ struct Domain {
     amrex::GpuArray<BoundaryKind, 6> kind;
     amrex::GpuArray<RealVect, 6> velocity;
     amrex::GpuArray<double, 6> pressure;
-    amrex::GpuArray<bool, 6> parabolic;
+    amrex::GpuArray<VelocityProfile, 6> profile;
 
     Domain(const amrex::Geometry& geom, const Boundary& bc) : extent(geom.Domain().length())
     {
@@ -25,7 +25,7 @@ struct Domain {
         for (int side = 0; side < 6; ++side) {
             const auto& u = bc[side].value.velocity;
             kind[side] = bc[side].kind;
-            parabolic[side] = bc[side].parabolic;
+            profile[side] = bc[side].profile;
             velocity[side] = RealVect(u[0], u[1], u[2]);
             pressure[side] = bc[side].value.pressure;
         }
@@ -63,10 +63,7 @@ struct Domain {
                                            RealVect u) const noexcept
     {
         if (kind[side] == BoundaryKind::wall || kind[side] == BoundaryKind::inlet) {
-            const double factor =
-                parabolic[side]
-                    ? profiles::inlet(metrics.axis[1][source[1]] + 0.5 * metrics.width(1, source))
-                    : 1.0;
+            const double factor = profiles::scale(profile[side], metrics, source);
             return (2.0 * factor) * velocity[side] - u;
         }
         if (kind[side] != BoundaryKind::slip) {
@@ -273,11 +270,8 @@ void fill_physical(const Hierarchy& mesh, int level, LevelFields& fields, const 
                         sum += q(source);
                         ++count;
                     } else if (kind == BoundaryKind::wall || kind == BoundaryKind::inlet) {
-                        double factor = 1.0;
-                        if (domain.parabolic[side] && d != 1) {
-                            factor = profiles::inlet(metrics.axis[1][source[1]]
-                                                     + 0.5 * metrics.width(1, source));
-                        }
+                        const double factor =
+                            profiles::scale(domain.profile[side], metrics, source, d);
                         sum += factor * domain.velocity[side].dotProduct(area);
                         ++count;
                     } else if (kind == BoundaryKind::slip && u) {

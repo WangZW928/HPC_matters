@@ -32,6 +32,7 @@ message(STATUS "AVWiS: 3D FP64 ${backend}, MPI=${AMReX_MPI}, OpenMP=${AMReX_OMP}
 add_library(avwis_core STATIC
     src/config/Inputs.cpp
     src/conditions/Boundary.cpp
+    src/conditions/RunConditions.cpp
     src/numerics/operators/Physical.cpp
     src/numerics/operators/Prolong.cpp
     src/execution/Launch.cpp
@@ -83,8 +84,7 @@ if(AVWIS_RUN OR BUILD_TESTING)
         CACHE FILEPATH "Header with avwis::user::initial and avwis::user::source")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AVWIS_USER_FUNCTIONS}")
     file(SHA256 "${AVWIS_USER_FUNCTIONS}" user_revision)
-    target_compile_definitions(avwis_solver PRIVATE
-        AVWIS_USER_FUNCTIONS="${AVWIS_USER_FUNCTIONS}" AVWIS_USER_REVISION="${user_revision}")
+    target_include_directories(avwis_solver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     if(AVWIS_HDF5)
         set(HDF5_PREFER_PARALLEL ${AMReX_MPI})
         find_package(HDF5 REQUIRED COMPONENTS C)
@@ -115,9 +115,15 @@ if(AVWIS_RUN)
 else()
     set(run_profile "check-only")
 endif()
-# Agree on run capabilities before any rank can enter a different collective.
-set_property(SOURCE src/execution/Launch.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-    AVWIS_RUN_PROFILE="${run_profile}")
+# Source-specific definitions still invalidate the target-wide flags.make.
+# Keep the changing digest on the four translation units that consume it.
+target_include_directories(avwis_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/RunProfile.H" CONTENT
+"#pragma once
+#define AVWIS_RUN_PROFILE \"${run_profile}\"
+#define AVWIS_USER_REVISION \"${user_revision}\"
+#define AVWIS_USER_FUNCTIONS \"${AVWIS_USER_FUNCTIONS}\"
+")
 install(FILES cases/startup/inputs DESTINATION share/avwis/cases/startup)
 
 install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
@@ -125,6 +131,9 @@ install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
 install(FILES cases/boundary/inputs DESTINATION share/avwis/cases/boundary)
 
 if(BUILD_TESTING)
+    add_executable(channel_projection EXCLUDE_FROM_ALL experiments/channel_projection/Probe.cpp)
+    target_link_libraries(channel_projection PRIVATE avwis_solver)
+    avwis_compile_options(channel_projection)
     add_executable(test_channel experiments/laminar_channel/Pilot.cpp)
     target_link_libraries(test_channel PRIVATE avwis_solver)
     avwis_compile_options(test_channel)

@@ -1,4 +1,5 @@
 #include "numerics/operators/Momentum.H"
+#include "RunProfile.H"
 #include AVWIS_USER_FUNCTIONS
 
 namespace avwis {
@@ -16,6 +17,14 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
     const auto extent = mesh.Geom(0).Domain().length();
     const auto periodic = mesh.Geom(0).isPeriodicArray();
     const auto& fields = state.current().level(0);
+    amrex::GpuArray<bool, 6> wall;
+    amrex::GpuArray<amrex::RealVect, 6> wall_velocity;
+    for (int side = 0; side < 6; ++side) {
+        const auto& bc = state.current().boundary()[side];
+        wall[side] = bc.kind == BoundaryKind::wall;
+        const auto& u = bc.value.velocity;
+        wall_velocity[side] = amrex::RealVect(u[0], u[1], u[2]);
+    }
 
     for (amrex::MFIter it(acceleration); it.isValid(); ++it) {
         const auto u = state.velocity(0).const_array(it);
@@ -26,49 +35,58 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
             flux[d] = fields.flux[d].const_array(it);
         }
 
-        amrex::ParallelFor(
-            it.validbox(), 3, [=] AMREX_GPU_DEVICE(int i, int j, int k, int component) noexcept {
-                const IntVect cell(i, j, k);
-                const double value = u(cell, component);
-                double rhs = 0.0;
+        // All components use the same face geometry, donor and normal flux.
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const IntVect cell(i, j, k);
+            const amrex::RealVect value(u(cell, 0), u(cell, 1), u(cell, 2));
+            amrex::RealVect rhs(0.0);
 
-                for (int d = 0; d < 3; ++d) {
-                    const auto step = IntVect::TheDimensionVector(d);
-                    const double h = metrics.width(d, cell);
-                    const auto area = metrics.area(d, cell);
-                    for (int sign = -1; sign <= 1; sign += 2) {
-                        const auto neighbor = cell + sign * step;
-                        const auto face = sign > 0 ? cell + step : cell;
-                        const bool outside = neighbor[d] < 0 || neighbor[d] >= extent[d];
-                        if (!periodic[d] && d == 1 && outside) {
-                            const auto next = cell - sign * step;
-                            const double next_distance = h + 0.5 * metrics.width(d, next);
-                            rhs -=
-                                viscosity * area[d]
-                                * wall_gradient(0.5 * h, next_distance, value, u(next, component));
-                        } else {
-                            // Only the metric index changes. The velocity uses the filled halo.
-                            auto donor = neighbor;
-                            if (outside) {
-                                donor[d] = periodic[d] ? (sign < 0 ? extent[d] - 1 : 0) : cell[d];
-                            }
-                            const double neighbor_width = metrics.width(d, donor);
-                            const double other = u(neighbor, component);
+            for (int d = 0; d < 3; ++d) {
+                const auto step = IntVect::TheDimensionVector(d);
+                const double h = metrics.width(d, cell);
+                const auto area = metrics.area(d, cell);
+                for (int sign = -1; sign <= 1; sign += 2) {
+                    const auto neighbor = cell + sign * step;
+                    const auto face = sign > 0 ? cell + step : cell;
+                    const bool outside = neighbor[d] < 0 || neighbor[d] >= extent[d];
+                    const int side = 2 * d + (sign > 0);
+                    if (outside && !periodic[d] && wall[side]) {
+                        const auto next = cell - sign * step;
+                        const double next_distance = h + 0.5 * metrics.width(d, next);
+                        for (int c = 0; c < 3; ++c) {
+                            const double speed = wall_velocity[side][c];
+                            rhs[c] -= viscosity * area[d]
+                                      * wall_gradient(0.5 * h, next_distance, value[c] - speed,
+                                                      u(next, c) - speed);
+                        }
+                    } else {
+                        // Only the metric index changes. The velocity uses the filled halo.
+                        auto donor = neighbor;
+                        if (outside) {
+                            donor[d] = periodic[d] ? (sign < 0 ? extent[d] - 1 : 0) : cell[d];
+                        }
+                        const double neighbor_width = metrics.width(d, donor);
+                        const double outward = sign * flux[d](face);
+                        for (int c = 0; c < 3; ++c) {
+                            const double other = u(neighbor, c);
                             const double transported =
-                                (neighbor_width * value + h * other) / (h + neighbor_width);
-                            rhs +=
-                                viscosity * area[d] * 2.0 * (other - value) / (h + neighbor_width)
-                                - sign * flux[d](face) * transported;
+                                (neighbor_width * value[c] + h * other) / (h + neighbor_width);
+                            rhs[c] += viscosity * area[d] * 2.0 * (other - value[c])
+                                          / (h + neighbor_width)
+                                      - outward * transported;
                         }
                     }
                 }
+            }
 
-                const double source = user_source
-                                          ? user::source(component, metrics.center(cell), time,
-                                                         force[component], rate[component])
-                                          : force[component] + time * rate[component];
-                result(cell, component) = rhs / metrics.volume(cell) + source;
-            });
+            const double volume = metrics.volume(cell);
+            for (int c = 0; c < 3; ++c) {
+                const double source =
+                    user_source ? user::source(c, metrics.center(cell), time, force[c], rate[c])
+                                : force[c] + time * rate[c];
+                result(cell, c) = rhs[c] / volume + source;
+            }
+        });
     }
     acceleration.FillBoundary(mesh.Geom(0).periodicity());
 }

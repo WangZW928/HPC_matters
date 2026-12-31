@@ -1,5 +1,6 @@
 #pragma once
 
+#include "conditions/ProfileKind.H"
 #include <array>
 
 namespace avwis {
@@ -15,7 +16,7 @@ struct BoundaryValue {
 struct BoundarySide {
     BoundaryKind kind = BoundaryKind::extrapolate;
     BoundaryValue value{};
-    bool parabolic = false;
+    VelocityProfile profile = VelocityProfile::uniform;
 };
 
 using Boundary = std::array<BoundarySide, 6>; // xlo, xhi, ylo, yhi, zlo, zhi

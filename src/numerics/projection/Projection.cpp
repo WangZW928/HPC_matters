@@ -154,6 +154,13 @@ Projection::Projection(const Hierarchy& mesh)
     solver_->setVerbose(0);
     solver_->setBottomVerbose(0);
     solver_->setThrowException(true);
+    // The stretched-grid sweep in experiments/channel_projection diverged
+    // with two sweeps per side of the V-cycle at aspect ratios above ten.
+    // Mesh quality is already reduced across all ranks during construction.
+    if (mesh.metrics(0).quality().max_aspect >= 10.0) {
+        solver_->setPreSmooth(12);
+        solver_->setPostSmooth(12);
+    }
 }
 
 SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)

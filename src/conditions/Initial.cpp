@@ -1,5 +1,6 @@
 #include "conditions/Profiles.H"
 #include "conditions/Initial.H"
+#include "RunProfile.H"
 #include AVWIS_USER_FUNCTIONS
 
 namespace avwis {

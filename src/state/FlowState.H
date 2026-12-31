@@ -31,6 +31,7 @@ public:
     Snapshot(const Hierarchy& mesh, int ghosts);
     const LevelFields& level(int lev) const { return fields_.at(lev); }
     const FluxBudget& budget() const { return budget_; }
+    const Boundary& boundary() const { return boundary_; }
     const Clock& clock() const { return clock_; }
 
 private:
@@ -61,8 +62,6 @@ public:
 
     // All ranks enter together. Only the trial can be edited.
     void begin_trial(double dt, double pressure_time, TrialStart start = TrialStart::copy_valid);
-    // Fixed Euler runs use absolute grid times, including after a restart.
-    void begin_fixed_trial(double dt);
     // A mutable view expires on refresh or finish. Reacquire before editing.
     LevelFields& edit_trial(int lev);
     const LevelFields& trial(int lev) const;
@@ -72,6 +71,7 @@ public:
     bool finish_trial(bool local_success);
 
 private:
+    friend class FixedSteps;
     const Hierarchy& mesh_;
     int ghosts_;
     Boundary base_;
@@ -89,7 +89,7 @@ private:
     Velocities velocity_;
     Velocities trial_velocity_;
 
-    void start_trial(double dt, double pressure_time, TrialStart start, bool fixed);
+    void start_trial(const Clock& next, TrialStart start);
     const char* synchronize(Snapshot& state, Velocities& velocity);
 };
 

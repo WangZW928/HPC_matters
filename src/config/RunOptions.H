@@ -5,8 +5,6 @@
 
 namespace avwis {
 
-enum class Initial { uniform, poiseuille, shear, vortex, user };
-
 struct RunOptions {
     Initial initial = Initial::uniform;
     double bulk = 1.0;

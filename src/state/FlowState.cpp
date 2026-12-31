@@ -336,38 +336,30 @@ const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
 
 void FlowState::begin_trial(double dt, double pressure_time, TrialStart start)
 {
-    start_trial(dt, pressure_time, start, false);
-}
-
-void FlowState::begin_fixed_trial(double dt)
-{
-    start_trial(dt, (current_->clock().step + 0.5) * dt, TrialStart::overwrite, true);
-}
-
-void FlowState::start_trial(double dt, double pressure_time, TrialStart start, bool fixed)
-{
-    if (active_) {
-        throw std::logic_error("a trial is already active");
-    }
     const auto& now = current_->clock();
-    const double next = fixed ? (now.step + 1.0) * dt : now.time + dt;
-    double args[]{dt, pressure_time, double(start), double(fixed), next};
-    amrex::ParallelDescriptor::Bcast(args, 5, amrex::ParallelDescriptor::IOProcessorNumber());
-    int bad =
-        !(dt > 0.0 && next > now.time && std::isfinite(next) && std::isfinite(pressure_time)
-          && args[0] == dt && args[1] == pressure_time && args[2] == double(start)
-          && args[3] == double(fixed) && args[4] == next
-          && (!fixed
-              || (now.time == now.step * dt && pressure_time > now.time && pressure_time < next)));
+    const double next = now.time + dt;
+    double args[]{dt, pressure_time, double(start), next};
+    amrex::ParallelDescriptor::Bcast(args, 4, amrex::ParallelDescriptor::IOProcessorNumber());
+    int bad = !(dt > 0.0 && next > now.time && std::isfinite(next) && std::isfinite(pressure_time)
+                && args[0] == dt && args[1] == pressure_time && args[2] == double(start)
+                && args[3] == next);
     amrex::ParallelDescriptor::ReduceIntMax(bad);
     if (bad) {
         throw CollectiveError("invalid or inconsistent trial times");
     }
 
+    start_trial({now.step + 1, next, dt, pressure_time}, start);
+}
+
+void FlowState::start_trial(const Clock& next, TrialStart start)
+{
+    if (active_) {
+        throw std::logic_error("a trial is already active");
+    }
     if (!spare_) {
         spare_ = std::make_unique<Snapshot>(mesh_, ghosts_);
     }
-    spare_->clock_ = {now.step + 1, next, dt, pressure_time};
+    spare_->clock_ = next;
     if (start == TrialStart::copy_valid) {
         for (int lev = 0; lev <= mesh_.finestLevel(); ++lev) {
             const auto& src = current_->level(lev);

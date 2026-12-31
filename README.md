@@ -92,6 +92,8 @@ python3 tools/regress.py --serial "$SERIAL_PREFIX" --mpi "$MPI_PREFIX"
 
 最后一条命令需要 CMake 3.24 以上、Open MPI 或 Hydra 和两套三维双精度 AMReX 安装前缀。它编译并运行串行与 MPI 的 CTest，再按判据核对本次结果。加上 `--hdf5` 可按 CI 的配置检查快照和换分区续算，需要串行和并行 HDF5，以及运行脚本的 Python 环境中的 h5py 和 NumPy。`build/regression/` 保存日志、JUnit 报告和本次测量。改动共享代码后直接重跑，不必逐份更新候选证据。
 
+在并行云的单卡作业中，可另加 `--cuda "$CUDA_PREFIX"`。CUDA 用例按顺序运行，避免多个测试同时占用同一张卡。判据可在原有串行和 MPI 基础上声明 `backends = ["serial", "mpi", "cuda"]`。此时缺少单卡测量会使对应的候选回归失败。尚未声明 CUDA 判据的候选只在报告的 `unscored_cuda` 中保留单卡观测值。
+
 要判断某项能力能否交付，运行 `python3 tools/gate.py --require laminar_channel`。在试点通过全部必需检查并获准支持前，这条命令应返回非零。规则单测使用合成记录。实际程序由上面的 CTest 用例启动。
 
 ## 如何从 main 接回一项能力

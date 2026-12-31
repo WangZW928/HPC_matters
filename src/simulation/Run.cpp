@@ -8,6 +8,48 @@
 #include <iomanip>
 
 namespace avwis {
+
+// A restart supplies the first accepted clock. From then on only a collective
+// finish_trial can change the step, so the fixed schedule needs one agreement.
+class FixedSteps {
+public:
+    FixedSteps(FlowState& state, const RunOptions& run)
+        : state_(state), dt_(run.dt), stop_(run.steps)
+    {
+        const auto& now = state_.current().clock();
+        double args[]{
+            dt_, double(stop_), double(now.step), double(run.log_interval), double(run.interval)};
+        amrex::ParallelDescriptor::Bcast(args, 5, amrex::ParallelDescriptor::IOProcessorNumber());
+        int bad =
+            !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
+              && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
+              && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_ && args[2] == now.step
+              && args[3] == run.log_interval && args[4] == run.interval);
+        amrex::ParallelDescriptor::ReduceIntMax(bad);
+        if (bad) {
+            throw CollectiveError("invalid or inconsistent fixed schedule");
+        }
+    }
+
+    bool done() const { return state_.current().clock().step == stop_; }
+
+    void begin_fixed_trial() const
+    {
+        const auto& now = state_.current().clock();
+        const double next = (now.step + 1.0) * dt_;
+        const double half = (now.step + 0.5) * dt_;
+        if (!(now.time == now.step * dt_ && now.time < half && half < next)) {
+            throw CollectiveError("invalid or inconsistent trial times");
+        }
+        state_.start_trial({now.step + 1, next, dt_, half}, TrialStart::overwrite);
+    }
+
+private:
+    FlowState& state_;
+    const double dt_;
+    const int stop_;
+};
+
 namespace {
 
 bool valid(Balance balance, double volume, double limit)
@@ -19,7 +61,6 @@ bool valid(Balance balance, double volume, double limit)
 void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const RunOptions& run,
              const MaxAndSums& reduction, Balance& balance, SolveInfo& solve_info)
 {
-    state.begin_fixed_trial(run.dt);
     try {
         solve_info = integrator.advance(state, state.edit_trial(0), run);
         if (!state.refresh_trial()) {
@@ -44,13 +85,14 @@ void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const R
 void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
 {
     const auto& run = in.run;
+    const FixedSteps steps(state, run);
     const MaxAndSums reduction;
     const auto initial = measure(mesh, state.current().level(0), state.velocity(0), reduction);
     if (!valid(initial, mesh.metrics(0).quality().volume, run.div_tol)) {
         throw CollectiveError("invalid initial mass or divergence");
     }
     Euler integrator(mesh);
-    while (state.current().clock().step < run.steps) {
+    while (!steps.done()) {
         const auto step = state.current().clock().step + 1;
         const bool report = step == run.steps || step % run.log_interval == 0;
         double start = 0.0;
@@ -60,6 +102,7 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
         }
         Balance balance{};
         SolveInfo solve_info;
+        steps.begin_fixed_trial();
         advance(mesh, state, integrator, run, reduction, balance, solve_info);
 #ifdef AVWIS_HDF5
         if (step == run.steps || (run.interval && step % run.interval == 0)) {
