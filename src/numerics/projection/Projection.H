@@ -4,6 +4,7 @@
 #include <AMReX_MLABecLaplacian.H>
 #include "numerics/linear/Solve.H"
 #include "execution/MaxAndSums.H"
+#include <optional>
 
 namespace avwis {
 
@@ -18,7 +19,14 @@ public:
     SolveInfo apply(LevelFields& predictor, const RunOptions& options,
                     const amrex::MultiFab* previous = nullptr);
 
+    // Use the accepted pressure gradient in the predictor, solve for its
+    // increment and leave the full, mean-free pressure in the trial.
+    SolveInfo increment(LevelFields& predictor, const RunOptions&, const amrex::MultiFab& base);
+
 private:
+    // An identically zero RHS needs no solve, halo exchange or flux correction.
+    std::optional<SolveInfo> solve_pressure(LevelFields&, const RunOptions&,
+                                            const amrex::MultiFab* guess);
     const Hierarchy& mesh_;
     std::unique_ptr<amrex::MLABecLaplacian> op_;
     std::array<amrex::MultiFab, 3> conductance_;

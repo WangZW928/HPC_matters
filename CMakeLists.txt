@@ -75,7 +75,7 @@ if(AVWIS_RUN OR BUILD_TESTING)
     add_library(avwis_solver STATIC
         src/conditions/Initial.cpp
         src/numerics/operators/Momentum.cpp
-        src/numerics/time/Euler.cpp
+        src/numerics/time/Explicit.cpp
         src/numerics/linear/Solve.cpp
         src/numerics/projection/Projection.cpp
         src/diagnostics/Step.cpp
@@ -111,7 +111,7 @@ if(AVWIS_RUN)
     target_compile_definitions(avwis PRIVATE AVWIS_RUN)
     target_link_libraries(avwis PRIVATE avwis_solver)
     install(DIRECTORY cases/runtime cases/laminar_channel DESTINATION share/avwis/cases)
-    set(run_profile "run-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "explicit-v1-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
     set(run_profile "check-only")
 endif()

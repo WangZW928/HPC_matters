@@ -13,8 +13,9 @@ using FaceFields = std::array<amrex::MultiFab, 3>;
 
 // Compare the strongest inverse-square spacing with the combined transverse
 // coupling. Use the actual physical axes, independent of the logical grid.
-int configure_coarsening(const Metrics& metrics, amrex::LPInfo& info)
+int configure_coarsening(const Hierarchy& mesh, amrex::LPInfo& info)
 {
+    const auto& metrics = mesh.metrics(0);
     std::array<double, 3> h{};
     for (int d = 0; d < 3; ++d) {
         const auto& x = metrics.axis(d);
@@ -40,7 +41,24 @@ int configure_coarsening(const Metrics& metrics, amrex::LPInfo& info)
     }
     const double a = h[d] / h[(d + 1) % 3];
     const double b = h[d] / h[(d + 2) % 3];
-    return a * a + b * b < 1.0 ? d : -1;
+    if (a * a + b * b >= 1.0) {
+        return -1;
+    }
+    if (mesh.Geom(0).isPeriodic(d)) {
+        // A line sweep freezes both end ghosts, even when the line closes
+        // on itself. Stop before the transverse spacing exceeds half a
+        // period. See the split periodic lines in experiments/channel_projection.
+        const auto& line = metrics.axis(d);
+        const double half_period = 0.5 * (line.back() - line.front());
+        double spacing = h[weak];
+        int depth = 0;
+        while (depth < info.max_coarsening_level && 2.0 * spacing <= half_period) {
+            spacing *= 2.0;
+            ++depth;
+        }
+        info.setMaxCoarseningLevel(depth);
+    }
+    return d;
 }
 
 // MLMG supplies fresh Box halos before each color. Solve along the dominant
@@ -211,6 +229,7 @@ AMREX_GPU_DEVICE inline double initial_residual(const amrex::Array4<const double
     return finite_magnitude(rhs - applied);
 }
 
+template <bool CompensateFaces = false>
 MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt,
                                 const MaxAndSums& reduction, const FaceFields& conductance,
                                 const amrex::MultiFab* previous)
@@ -230,11 +249,22 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
                              conductance[2].const_array(it)};
 
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
-            const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
-            const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
-            const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
-
-            const double value = -(flux_x + flux_y + flux_z) / dt;
+            double net;
+            if (CompensateFaces) {
+                CompensatedSum balance(qx(i + 1, j, k));
+                balance += -qx(i, j, k);
+                balance += qy(i, j + 1, k);
+                balance += -qy(i, j, k);
+                balance += qz(i, j, k + 1);
+                balance += -qz(i, j, k);
+                net = balance.sum + balance.correction;
+            } else {
+                const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
+                const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
+                const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
+                net = flux_x + flux_y + flux_z;
+            }
+            const double value = -net / dt;
             rhs(i, j, k) = value;
             const double residual = p ? initial_residual(p, weight, {i, j, k}, value) : 0.0;
             // Construct both parts on device. NVCC 11.8 can leave the tuple's
@@ -247,7 +277,7 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
     return reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local));
 }
 
-void check_compatibility(double rhs_norm, double sum, amrex::Long cells)
+bool compatible(double rhs_norm, double sum, amrex::Long cells)
 {
     // Allow roundoff in the global sum on the square-root scale. A coherent
     // imbalance grows linearly with the number of cells and must be rejected.
@@ -255,9 +285,7 @@ void check_compatibility(double rhs_norm, double sum, amrex::Long cells)
     if (!std::isfinite(rhs_norm) || !std::isfinite(sum)) {
         throw CollectiveError("nonfinite projection RHS");
     }
-    if (std::abs(sum) > compatibility_tol * std::sqrt(double(cells)) * rhs_norm) {
-        throw CollectiveError("incompatible projection RHS");
-    }
+    return std::abs(sum) <= compatibility_tol * std::sqrt(double(cells)) * rhs_norm;
 }
 
 void remove_mean_pressure(amrex::MultiFab& pressure, amrex::Long cells)
@@ -298,8 +326,22 @@ Projection::Projection(const Hierarchy& mesh)
         throw CollectiveError("projection requires one orthogonal grid");
     }
     amrex::LPInfo info;
-    const int axis = configure_coarsening(mesh.metrics(0), info);
+    const int axis = configure_coarsening(mesh, info);
     if (axis >= 0) {
+#ifdef AMREX_USE_GPU
+        const auto& domain = mesh.Geom(0).Domain();
+        constexpr int default_edge = amrex::LPInfo::getDefaultAgglomerationGridSize();
+        // At the first 2:1 coarsening, join adjacent line segments if the
+        // default Box would cut them and each rank still has a full tile
+        // of work on average. Keep the fine layout and semi-coarsening intact.
+        constexpr int edge = 2 * default_edge;
+        const auto coarse_cells = domain.numPts() / 8;
+        if (!info.do_semicoarsening && info.max_coarsening_level > 0
+            && domain.length(axis) / 2 > default_edge
+            && coarse_cells / amrex::ParallelDescriptor::NProcs() >= edge * edge * edge) {
+            info.setAgglomerationGridSize(edge);
+        }
+#endif
         op_ = std::make_unique<LineRelaxation>(mesh, axis, info);
     } else {
         op_.reset(new amrex::MLABecLaplacian(
@@ -320,6 +362,11 @@ Projection::Projection(const Hierarchy& mesh)
     solver_->setBottomVerbose(0);
     solver_->setThrowException(true);
     if (axis >= 0) {
+#ifdef AMREX_USE_GPU
+        // The orthogonal -DG is positive on the mean-free subspace. CG
+        // needs fewer bottom-level reductions. MLMG retries with BiCGStab.
+        solver_->setBottomSolver(amrex::BottomSolver::cgbicg);
+#endif
         // Three line sweeps per side gave 9, 10, 10 cycles on the channel
         // refinement study. See experiments/channel_projection.
         solver_->setPreSmooth(3);
@@ -327,8 +374,9 @@ Projection::Projection(const Hierarchy& mesh)
     }
 }
 
-SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
-                            const amrex::MultiFab* previous)
+std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
+                                                    const RunOptions& options,
+                                                    const amrex::MultiFab* previous)
 {
     const double dt = options.dt;
     const auto& geom = mesh_.Geom(0);
@@ -336,10 +384,16 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
-    const auto [rhs_norm, sum, residual] =
-        assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
-
-    check_compatibility(rhs_norm, sum, cells);
+    auto stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+    const auto& [rhs_norm, sum, residual] = stats;
+    if (!compatible(rhs_norm, sum, cells)) {
+        // Large face differences may cancel after subtracting the old pressure
+        // gradient. Recover low bits before division and retest the same bound.
+        stats = assemble_rhs<true>(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+        if (!compatible(rhs_norm, sum, cells)) {
+            throw CollectiveError("incompatible projection RHS");
+        }
+    }
     if (previous && residual < rhs_norm) {
         amrex::MultiFab::Copy(pressure, *previous, 0, 0, 1, 0);
         pressure.setBndry(0.0);
@@ -347,16 +401,43 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
         pressure.setVal(0.0);
     }
     if (rhs_norm == 0.0) {
-        return {};
+        return std::nullopt;
     }
 
-    const auto result = solve(*solver_, pressure, rhs_, rhs_norm, options);
+    return solve(*solver_, pressure, rhs_, rhs_norm, options);
+}
 
-    remove_mean_pressure(pressure, cells);
+SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
+                            const amrex::MultiFab* previous)
+{
+    const auto result = solve_pressure(predictor, options, previous);
+    if (!result) {
+        return {};
+    }
+    const auto& geom = mesh_.Geom(0);
+    auto& pressure = predictor.pressure;
+    remove_mean_pressure(pressure, geom.Domain().numPts());
     pressure.FillBoundary(geom.periodicity());
-    correct_fluxes(predictor.flux, pressure, conductance_, geom, dt);
+    correct_fluxes(predictor.flux, pressure, conductance_, geom, options.dt);
+    return *result;
+}
 
-    return result;
+SolveInfo Projection::increment(LevelFields& predictor, const RunOptions& options,
+                                const amrex::MultiFab& base)
+{
+    const auto& geom = mesh_.Geom(0);
+    correct_fluxes(predictor.flux, base, conductance_, geom, options.dt);
+    const auto result = solve_pressure(predictor, options, nullptr);
+    auto& delta = predictor.pressure;
+    if (result) {
+        delta.FillBoundary(geom.periodicity());
+        correct_fluxes(predictor.flux, delta, conductance_, geom, options.dt);
+    }
+
+    // Reuse the increment storage. The trial refresh will fill the full pressure halos.
+    amrex::MultiFab::Add(delta, base, 0, 0, 1, 0);
+    remove_mean_pressure(delta, geom.Domain().numPts());
+    return result.value_or(SolveInfo{});
 }
 
 } // namespace avwis

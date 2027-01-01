@@ -9,25 +9,32 @@ using amrex::IntVect;
 void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& acceleration,
               const RunOptions& run)
 {
+    const auto& current = state.current();
+    momentum(mesh, current.level(0), state.velocity(0), current.boundary(), current.clock().time,
+             acceleration, run);
+}
+
+void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::MultiFab& velocity,
+              const Boundary& boundary, double time, amrex::MultiFab& acceleration,
+              const RunOptions& run)
+{
     const double viscosity = run.viscosity;
     const bool user_source = run.user_source;
-    const double time = state.current().clock().time;
     const amrex::RealVect force(run.force[0], run.force[1], run.force[2]);
     const amrex::RealVect rate(run.rate[0], run.rate[1], run.rate[2]);
     const auto extent = mesh.Geom(0).Domain().length();
     const auto periodic = mesh.Geom(0).isPeriodicArray();
-    const auto& fields = state.current().level(0);
     amrex::GpuArray<bool, 6> wall;
     amrex::GpuArray<amrex::RealVect, 6> wall_velocity;
     for (int side = 0; side < 6; ++side) {
-        const auto& bc = state.current().boundary()[side];
+        const auto& bc = boundary[side];
         wall[side] = bc.kind == BoundaryKind::wall;
         const auto& u = bc.value.velocity;
         wall_velocity[side] = amrex::RealVect(u[0], u[1], u[2]);
     }
 
     for (amrex::MFIter it(acceleration); it.isValid(); ++it) {
-        const auto u = state.velocity(0).const_array(it);
+        const auto u = velocity.const_array(it);
         const auto metrics = mesh.metrics(0).view(it);
         const auto result = acceleration.array(it);
         amrex::GpuArray<MetricView::Field, 3> flux;

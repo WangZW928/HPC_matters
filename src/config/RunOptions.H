@@ -5,7 +5,10 @@
 
 namespace avwis {
 
+enum class Integrator { euler, midpoint };
+
 struct RunOptions {
+    Integrator integrator = Integrator::euler;
     Initial initial = Initial::uniform;
     double bulk = 1.0;
     double viscosity = 0.0;

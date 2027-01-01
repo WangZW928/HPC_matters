@@ -1,10 +1,11 @@
 #include "simulation/Run.H"
 #include "conditions/Initial.H"
 #include "diagnostics/Step.H"
-#include "numerics/time/Euler.H"
+#include "numerics/time/Explicit.H"
 #include "execution/Collective.H"
 #include "io/Fields.H"
 #include <AMReX_Utility.H>
+#include <algorithm>
 #include <iomanip>
 
 namespace avwis {
@@ -17,14 +18,19 @@ public:
         : state_(state), dt_(run.dt), stop_(run.steps)
     {
         const auto& now = state_.current().clock();
-        double args[]{
-            dt_, double(stop_), double(now.step), double(run.log_interval), double(run.interval)};
-        amrex::ParallelDescriptor::Bcast(args, 5, amrex::ParallelDescriptor::IOProcessorNumber());
-        int bad =
-            !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
-              && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
-              && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_ && args[2] == now.step
-              && args[3] == run.log_interval && args[4] == run.interval);
+        const bool midpoint = run.integrator == Integrator::midpoint;
+        double args[]{dt_,
+                      double(stop_),
+                      double(now.step),
+                      double(run.log_interval),
+                      double(run.interval),
+                      double(midpoint)};
+        amrex::ParallelDescriptor::Bcast(args, 6, amrex::ParallelDescriptor::IOProcessorNumber());
+        int bad = !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
+                    && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
+                    && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_
+                    && args[2] == now.step && args[3] == run.log_interval && args[4] == run.interval
+                    && args[5] == midpoint && (!midpoint || (!state_.profile_ && 0.5 * dt_ > 0.0)));
         amrex::ParallelDescriptor::ReduceIntMax(bad);
         if (bad) {
             throw CollectiveError("invalid or inconsistent fixed schedule");
@@ -58,17 +64,32 @@ bool valid(Balance balance, double volume, double limit)
            && std::isfinite(balance.mean_w);
 }
 
-void advance(const Hierarchy& mesh, FlowState& state, Euler& integrator, const RunOptions& run,
-             const MaxAndSums& reduction, Balance& balance, SolveInfo& solve_info)
+Balance check_stage(const Hierarchy& mesh, FlowState& state, const RunOptions& run,
+                    const MaxAndSums& reduction)
+{
+    if (!state.refresh_trial()) {
+        throw CollectiveError("invalid projected state");
+    }
+    const auto balance = measure(mesh, state.trial(0), state.trial_velocity(0), reduction);
+    if (!valid(balance, mesh.metrics(0).quality().volume, run.div_tol)) {
+        throw CollectiveError("mass or divergence outside tolerance");
+    }
+    return balance;
+}
+
+void advance(const Hierarchy& mesh, FlowState& state, ExplicitStepper& integrator,
+             const RunOptions& run, const MaxAndSums& reduction, Balance& balance,
+             SolveInfo& solve_info)
 {
     try {
-        solve_info = integrator.advance(state, state.edit_trial(0), run);
-        if (!state.refresh_trial()) {
-            throw CollectiveError("invalid projected state");
-        }
-        balance = measure(mesh, state.trial(0), state.trial_velocity(0), reduction);
-        if (!valid(balance, mesh.metrics(0).quality().volume, run.div_tol)) {
-            throw CollectiveError("mass or divergence outside tolerance");
+        solve_info = integrator.first_stage(state);
+        balance = check_stage(mesh, state, run, reduction);
+        if (run.integrator == Integrator::midpoint) {
+            const auto last = integrator.finish_midpoint(state);
+            solve_info.iterations += last.iterations;
+            solve_info.relative_residual =
+                std::max(solve_info.relative_residual, last.relative_residual);
+            balance = check_stage(mesh, state, run, reduction);
         }
     } catch (const CollectiveError& error) {
         state.finish_trial(false);
@@ -91,7 +112,7 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
     if (!valid(initial, mesh.metrics(0).quality().volume, run.div_tol)) {
         throw CollectiveError("invalid initial mass or divergence");
     }
-    Euler integrator(mesh);
+    ExplicitStepper integrator(mesh, run);
     while (!steps.done()) {
         const auto step = state.current().clock().step + 1;
         const bool report = step == run.steps || step % run.log_interval == 0;
@@ -142,14 +163,16 @@ void run_simulation(const Inputs& in, std::ostream& report)
         initialize_faces(hierarchy, fields, run);
     };
     FlowState state(mesh, in.velocity, in.pressure, 1, in.boundary, nullptr, seed);
-    // Euler overwrites the full trial. refresh_trial still validates all fields,
+    // Each stage overwrites the full trial. refresh_trial still validates all fields,
     // reconstructed velocities and halos after synchronizing shared faces.
     state.check_intermediate_values(false);
     evolve(mesh, state, in);
     const auto& clock = state.current().clock();
-    report << std::setprecision(17) << " steps=" << clock.step << " time=" << clock.time
-           << " dt=" << clock.dt << " nu=" << run.viscosity << " rtol=" << run.rtol
-           << " max_iter=" << run.max_iter << " div_tol=" << run.div_tol;
+    report << std::setprecision(17)
+           << " integrator=" << (run.integrator == Integrator::midpoint ? "midpoint" : "euler")
+           << " steps=" << clock.step << " time=" << clock.time << " dt=" << clock.dt
+           << " nu=" << run.viscosity << " rtol=" << run.rtol << " max_iter=" << run.max_iter
+           << " div_tol=" << run.div_tol;
 }
 
 } // namespace avwis

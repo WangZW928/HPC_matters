@@ -6,7 +6,7 @@
 
 namespace avwis {
 
-// Supported combinations for the single-level Euler experiments.
+// Supported combinations for single-level research runs.
 void configure_conditions(Inputs& in, std::string_view mode, std::optional<double> bulk,
                           std::string_view inlet);
 

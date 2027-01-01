@@ -28,6 +28,7 @@ ctest --test-dir build/check -V -R '^channel$'
 ```bash
 build/check/avwis --run cases/laminar_channel/inputs
 build/check/avwis --run cases/runtime/vortex avwis.run.stop_time=0.002
+build/check/avwis --run cases/runtime/lid avwis.run.integrator=midpoint avwis.run.steps=100
 build/check/avwis --run cases/runtime/inlet
 ```
 

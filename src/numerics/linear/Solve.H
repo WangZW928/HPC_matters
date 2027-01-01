@@ -4,7 +4,7 @@
 namespace avwis {
 
 struct SolveInfo {
-    int iterations = 0;
+    amrex::Long iterations = 0;
     double relative_residual = 0;
 };
 

@@ -10,6 +10,8 @@ AMREX_GPU_HOST_DEVICE inline double wall_gradient(double a, double b, double ua,
 }
 
 void momentum(const Hierarchy&, const FlowState&, amrex::MultiFab&, const RunOptions&);
+void momentum(const Hierarchy&, const LevelFields&, const amrex::MultiFab& velocity,
+              const Boundary&, double time, amrex::MultiFab& acceleration, const RunOptions&);
 void predict(const Hierarchy&, const amrex::MultiFab&, const LevelFields&, LevelFields&, double dt);
 
 } // namespace avwis

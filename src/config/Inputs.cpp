@@ -113,6 +113,13 @@ void read_boundary(const amrex::ParmParse& pp, Inputs& in)
 void read_run(const amrex::ParmParse& pp, Inputs& in)
 {
     auto& run = in.run;
+    std::string integrator = "euler";
+    scalar(pp, "run.integrator", integrator);
+    if (integrator == "midpoint") {
+        run.integrator = Integrator::midpoint;
+    } else if (integrator != "euler") {
+        throw std::invalid_argument("run.integrator must be euler or midpoint");
+    }
     scalar(pp, "run.dt", run.dt, true);
     scalar(pp, "run.steps", run.steps, true);
     scalar(pp, "run.nu", run.viscosity, true);
