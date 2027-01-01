@@ -34,6 +34,7 @@ class Checks(unittest.TestCase):
 <testcase status="run" name="channel"/>
 <testcase status="run" name="projection"/>
 <testcase status="run" name="mapped_pressure"/>
+<testcase status="run" name="mapped_momentum"/>
 <testcase status="run" name="startup"><system-out>AVWiS metrics {"serial_checks":24}</system-out></testcase>
 <testcase status="run" name="mesh_state"><system-out>AVWiS metrics {"serial_complete":1}</system-out></testcase>
 <testcase status="run" name="boundary"><system-out>AVWiS metrics {"serial_channels":2}</system-out></testcase>
@@ -47,7 +48,7 @@ class Checks(unittest.TestCase):
             extended = xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in ("science", "stability", "runtime"))
                 + "</testsuite>")
-            for required in ("science", "stability", "mapped_pressure"):
+            for required in ("science", "stability", "mapped_pressure", "mapped_momentum"):
                 path.write_text(extended.replace(f'name="{required}"', 'name="other"'))
                 with self.assertRaisesRegex(ValueError, required):
                     regress.results(path, "serial", hdf5=True)
@@ -56,7 +57,7 @@ class Checks(unittest.TestCase):
                 regress.results(path, "serial")
             mpi = ("startup_mpi", "mesh_state_mpi", "boundary_mpi", "startup_mismatch",
                    "channel_mpi", "boundary_four", "runtime", "runtime_mpi",
-                   "science", "stability", "mapped_pressure_mpi")
+                   "science", "stability", "mapped_pressure_mpi", "mapped_momentum_mpi")
             path.write_text(xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in mpi) + "</testsuite>"))
             with self.assertRaisesRegex(ValueError, "projection_mpi"):

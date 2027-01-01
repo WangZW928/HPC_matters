@@ -23,7 +23,7 @@ def results(xml, backend, hdf5=False):
         gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
-    required = {"startup_cli", "channel", "projection", "mapped_pressure", *gate.LIVE}
+    required = {"startup_cli", "channel", "projection", "mapped_pressure", "mapped_momentum", *gate.LIVE}
     if hdf5:
         required.update(("runtime", "science", "stability"))
         if backend == "mpi":
@@ -31,7 +31,7 @@ def results(xml, backend, hdf5=False):
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
         required.update(("startup_mismatch", "channel_mpi", "projection_mpi",
-                         "mapped_pressure_mpi", "boundary_four"))
+                         "mapped_pressure_mpi", "mapped_momentum_mpi", "boundary_four"))
     gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
     if backend == "mpi":
         gate.require("AVWiS check app=test_projection backend=mpi ranks=2 "

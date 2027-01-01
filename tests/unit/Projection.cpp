@@ -271,6 +271,89 @@ void check_rank_cancellation(double offset)
     expect_rejection(projection, trial, in.run, "incompatible projection RHS");
 }
 
+// A constant internal pressure difference has a known flux in all directions.
+// Keep an odd weak axis on the fine level to exercise the last row of a color.
+void check_segmented_lines(int axis, bool odd_rows)
+{
+    avwis::Inputs in;
+    in.cells = {12, 14, 18};
+    in.max_grid_size = 8;
+    if (odd_rows) {
+        const int weak = axis == 2 ? 1 : 2;
+        in.cells = {16, 16, 16};
+        in.cells[weak] = 13;
+        in.length[3 - axis - weak] = 0.5;
+    }
+    in.length[axis] = 0.25;
+    in.run.dt = 1.;
+    avwis::Hierarchy mesh(in);
+    avwis::Projection projection(mesh);
+    avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    const double step[]{1., -2., 3.};
+    for (int d = 0; d < 3; ++d) {
+        const int end = in.cells[d];
+        const int a = (d + 1) % 3;
+        const int b = (d + 2) % 3;
+        const double gradient = step[d] * (in.length[a] / in.cells[a])
+                                * (in.length[b] / in.cells[b]) / (in.length[d] / end);
+        for (amrex::MFIter it(fields.flux[d]); it.isValid(); ++it) {
+            const auto q = fields.flux[d].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const int f = amrex::IntVect(i, j, k)[d];
+                q(i, j, k) = f == 0 || f == end ? 0. : gradient;
+            });
+        }
+    }
+    const auto info = projection.apply(fields, in.run);
+    // Projection corrects valid faces. The trial refresh owns the halo exchange.
+    for (const auto& q : fields.flux) {
+        if (info.iterations < 1 || !(info.relative_residual <= in.run.rtol) || !q.is_finite(0, 1, 0)
+            || !(q.norm0() < 1.e-10)) {
+            throw avwis::CollectiveError("split line gradient recovery failed");
+        }
+    }
+}
+
+// Exercise the entry points independently of the manufactured wave's input checks.
+void check_mapped_walls()
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 8};
+    in.max_grid_size = 4;
+    in.shear = 0.25;
+    in.periodic = {1, 0, 1};
+    avwis::Hierarchy mesh(in);
+    const auto& boxes = mesh.boxArray(0);
+    const auto& owners = mesh.DistributionMap(0);
+    avwis::LevelFields fields(boxes, owners, 1);
+    avwis::LevelFields predicted(boxes, owners, 1);
+    for (auto& q : fields.flux) {
+        q.setVal(0.);
+    }
+    amrex::MultiFab velocity(boxes, owners, 3, 1);
+    amrex::MultiFab rhs(boxes, owners, 3, 1);
+    velocity.setVal(0.);
+    rhs.setVal(0.);
+    const auto must_reject = [](auto call) {
+        int rejected = 0;
+        try {
+            call();
+        } catch (const avwis::CollectiveError& error) {
+            rejected = std::string_view(error.what()).find("mapped momentum requires") == 0;
+        }
+        amrex::ParallelDescriptor::ReduceIntMin(rejected);
+        if (!rejected) {
+            throw avwis::CollectiveError("allowed mapped wall stencil");
+        }
+    };
+    must_reject([&] {
+        avwis::momentum(mesh, fields, velocity, in.boundary, 0., rhs, in.run);
+    });
+    must_reject([&] {
+        avwis::predict(mesh, rhs, fields, predicted, 1.);
+    });
+}
+
 void check_affine_domain()
 {
     avwis::Inputs in;
@@ -395,6 +478,8 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_thin_grid();
     for (int d = 0; d < 3; ++d) {
         check_guess(d);
+        check_segmented_lines(d, false);
+        check_segmented_lines(d, true);
     }
     check_guess(1, 16);
     check_guess(1, 32);
@@ -404,6 +489,7 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_rank_cancellation(1.0);
     check_schedule(in);
     check_affine_domain();
+    check_mapped_walls();
     check_wall(0);
     check_wall(1);
 }

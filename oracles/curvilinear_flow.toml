@@ -1,0 +1,33 @@
+backends = ["serial", "mpi", "cuda"]
+
+[[checks]]
+name = "free_stream"
+gate = "implementation"
+reference = "常量速度场的中心对流、扣除体力的黏性项和面法向加速度误差的最大值。"
+unit = "m/s²"
+op = "<="
+limit = 1e-10
+
+[[checks]]
+name = "balance"
+gate = "implementation"
+reference = "扣除体力后，中心加速度乘物理体积的全域和，各分量的最大绝对值。"
+unit = "m⁴/s²"
+op = "<="
+limit = 1e-11
+
+[[checks]]
+name = "order"
+gate = "verification"
+reference = "分别对三维扭曲网格和斜切网格上的中心对流、黏性和面法向加速度计算两次加密的最大误差阶，取最低值。"
+unit = "无量纲"
+op = ">="
+limit = 1.8
+
+[[checks]]
+name = "fine_error"
+gate = "verification"
+reference = "64³ 网格上三项加速度相对各自解析参照的最大绝对误差。"
+unit = "m/s²"
+op = "<="
+limit = 0.02
