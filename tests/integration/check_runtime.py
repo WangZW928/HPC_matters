@@ -65,9 +65,12 @@ def restart(directory):
     rows = run("vortex", "avwis.max_grid_size=4", "restart="+src, "snapshot="+resumed)
     check([int(d["step"]) for d in rows] == [3, 4], rows)
     compare(base+".4.h5", resumed+".4.h5")
-    # A single Box leaves an empty rank. A size of six creates 27 Boxes with
-    # uneven ownership. Both layouts must drain every collective, including
-    # the extra reads that reconstruct periodic upper faces.
+    # Restart reads the full state, independent of the seed used on step zero.
+    changed = str(directory / "changed")
+    run("vortex", "restart="+src, "initial=uniform", "avwis.velocity=1 2 3", "snapshot="+changed)
+    compare(base+".4.h5", changed+".4.h5")
+    # One Box leaves an empty rank. A size of six creates 27 Boxes with
+    # uneven ownership. Both layouts must reconstruct shared and periodic faces.
     one = str(directory / "one")
     uneven = str(directory / "uneven")
     run("vortex", "avwis.max_grid_size=16", "steps=2", "checkpoint="+one)
@@ -116,6 +119,72 @@ def restart(directory):
                 check(max(abs(f["qz"][k, j, :]*128 - 6*y*(1-y))) < 5.e-12, (j, k))
 
 
+def check_geometry(directory):
+    import h5py
+    import numpy as np
+    # Non-unit channel, shifted walls and explicit axes. The inlet depends
+    # on wall distance, not the coordinate origin or the number of Boxes.
+    xyz = directory / "channel.xyz"
+    axes = [np.linspace(0, 4, 9), np.linspace(-1, 1, 17), np.linspace(0, 3, 9)]
+    def write_grid():
+        with xyz.open("w") as f:
+            print(9, 17, 9, file=f)
+            for d, axis in enumerate(axes):
+                for value in axis:
+                    print(*(value if q == d else 0 for q in range(3)), file=f)
+    write_grid()
+    grid = ["avwis.grid_format=xyz", "avwis.grid_file="+str(xyz)]
+    out = str(directory / "channel")
+    run("inlet", *grid, "steps=1", "force=0 0 0.03", "checkpoint="+out)
+    run("inlet", *grid, "restart="+out+".1.h5", "force=0 0 0.03", "avwis.max_grid_size=4",
+        "initial=uniform", "avwis.velocity=1 2 3", "snapshot="+out)
+    run("inlet", *grid, "restart="+out+".1.h5", "force=0 0 0.03", "initial=uniform",
+        "bulk=2", "avwis.bc.zlo.velocity=0 0 2", "avwis.bc.zhi.velocity=0 0 2", fail="metadata")
+    with h5py.File(out+".3.h5") as f:
+        for d, key in enumerate(("x_nodes", "y_nodes", "z_nodes")):
+            check(np.array_equal(f[key][:], axes[d]), key)
+        eta = (np.arange(16)+.5)/16
+        expected = 6*eta*(1-eta)
+        for k in (0, -1):
+            check(np.max(np.abs(f["qz"][k, :, :]*16-expected[:, None])) < 5.e-12, k)
+    axes[1][1] += .01
+    write_grid()
+    run("inlet", *grid, "restart="+out+".1.h5", "force=0 0 0.03", fail="coordinate mismatch")
+    shifted = ["avwis.length=4 2 3", "avwis.origin=0 -1 0"]
+    run("inlet", *shifted, "steps=1", "force=0 0 0.03", "checkpoint="+out+"-analytic")
+    run("inlet", *shifted, "avwis.length=4 3 3", "force=0 0 0.03",
+        "restart="+out+"-analytic.1.h5", fail="metadata")
+
+    # Here a half-width is below the resolution of the absolute coordinate.
+    # All nodes are exact. Translating the grid must preserve both sections.
+    origin = 2**48
+    axes[:] = [np.arange(9)/8, origin + np.arange(17)/16, np.arange(9)/8]
+    write_grid()
+    for prefix, params in (("translated", [f"avwis.origin=0 {origin} 0"]), ("imported", grid)):
+        path = str(directory / prefix)
+        run("inlet", *params, "steps=1", "snapshot="+path)
+        with h5py.File(path+".1.h5") as f:
+            for k in (0, -1):
+                check(np.all(f["qz"][k, :, :]*128 == expected[:, None]), (prefix, k))
+
+    # A moving lid drives positive tangential flow and a nontrivial pressure.
+    rows = run("lid", "snapshot="+out)
+    check(int(rows[-1]["iterations"]) > 0, rows)
+    with h5py.File(out+".2.h5") as f:
+        check(np.mean(f["u"][:, -1, :]) > 0, "missing lid shear")
+        for key, d in (("qx", 2), ("qy", 1)):
+            check(np.all(np.take(f[key][:], [0, -1], axis=d) == 0), key)
+    run("lid", "avwis.bc.yhi.velocity=0 1 0", fail="tangential")
+
+
+# Roundoff from a different multiplication order on the end sections
+# is amplified by the short axial spacing when computing divergence.
+rows = run("inlet", "avwis.n_cell=8 8 8", "avwis.max_grid_size=4",
+           "avwis.length=1.5 1 1e-5", "bulk=1.1",
+           "avwis.bc.zlo.velocity=0 0 1.1", "avwis.bc.zhi.velocity=0 0 1.1",
+           "nu=0", "force=0 0 0", "dt=1e-8")
+check(all(float(row["divergence"]) == 0 for row in rows), rows)
+
 for speed in ("-1", "0"):
     run("inlet", "bulk="+speed, "avwis.bc.zlo.velocity=0 0 "+speed,
         "avwis.bc.zhi.velocity=0 0 "+speed, fail="positive bulk")
@@ -156,5 +225,6 @@ with TemporaryDirectory() as tmp:
             "checkpoint="+tmp+"/last", "interval=1", fail="rejected at step=1", accepted=1)
         check([p.name for p in Path(tmp).iterdir()] == ["last.1.h5"], tmp)
         restart(Path(tmp))
+        check_geometry(Path(tmp))
     else:
         run("vortex", "snapshot="+tmp+"/bad", fail="HDF5")

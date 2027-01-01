@@ -2,6 +2,8 @@
 #include "numerics/operators/Momentum.H"
 #include "simulation/Run.H"
 #include "execution/Collective.H"
+#include "diagnostics/Step.H"
+#include "conditions/Profiles.H"
 #include "execution/Launch.H"
 #include <cstdlib>
 #include <limits>
@@ -56,6 +58,110 @@ void check_rejection(const avwis::Inputs& in)
     const double pressure = trial.pressure.norm0();
     if (result.iterations != 0 || result.relative_residual != 0.0 || pressure != 0.0) {
         throw avwis::CollectiveError("zero projection after rejection");
+    }
+}
+
+void check_nonfinite()
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 8};
+    in.max_grid_size = 4;
+    in.periodic = {1, 1, 1};
+    avwis::Hierarchy mesh(in);
+    avwis::LevelFields trial(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    amrex::MultiFab u(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0);
+    u.setVal(0.0);
+    const bool last =
+        amrex::ParallelDescriptor::MyProc() == amrex::ParallelDescriptor::NProcs() - 1;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (auto& q : trial.flux) {
+        q.setVal(0.0);
+    }
+    if (last) {
+        trial.flux[0].setVal(nan);
+    }
+    avwis::MaxAndSums reduction;
+    const auto result = reduction.reduce(last ? nan : 1.0, 0.0, 0.0);
+    const auto balance = avwis::measure(mesh, trial, u, reduction);
+    if (!std::isinf(result[0]) || !std::isinf(balance.divergence)) {
+        throw avwis::CollectiveError("lost nonfinite maximum");
+    }
+}
+
+void check_guess(int axis)
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 8};
+    in.max_grid_size = 4;
+    in.periodic = {1, 1, 1};
+    in.length[axis] = 0.125;
+    in.run.dt = 1.0;
+    avwis::Hierarchy mesh(in);
+    avwis::Projection projection(mesh);
+    avwis::LevelFields trial(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    amrex::MultiFab previous(mesh.boxArray(0), mesh.DistributionMap(0), 1, 1);
+    // Unit face conductance along the short direction. The gradient of
+    // alternating cell pressures +1,-1 is exactly +2,-2 on successive faces.
+    for (amrex::MFIter it(previous); it.isValid(); ++it) {
+        const auto p = previous.array(it);
+        amrex::ParallelFor(it.fabbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            p(i, j, k) = (amrex::IntVect(i, j, k)[axis] & 1) ? -1.0 : 1.0;
+        });
+    }
+    const auto project = [&](double amplitude, const amrex::MultiFab* guess) {
+        for (auto& q : trial.flux) {
+            q.setVal(0.0);
+        }
+        auto& flux = trial.flux[axis];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto q = flux.array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                q(i, j, k) =
+                    (amrex::IntVect(i, j, k)[axis] & 1) ? -2.0 * amplitude : 2.0 * amplitude;
+            });
+        }
+        const auto result = projection.apply(trial, in.run, guess);
+        const double error = flux.norm0();
+        if (!(error <= 1.e-11 * amplitude)) {
+            throw avwis::CollectiveError("gradient recovery with pressure guess");
+        }
+        return result.iterations;
+    };
+    const auto exact = project(1.0, &previous);
+    const auto cold = project(1.e-8, nullptr);
+    const auto fallback = project(1.e-8, &previous);
+    previous.setVal(std::numeric_limits<double>::quiet_NaN());
+    const auto invalid = project(1.e-8, &previous);
+    if (exact != 0 || cold < 1 || fallback != cold || invalid != cold) {
+        throw avwis::CollectiveError("unexpected pressure guess selection");
+    }
+}
+
+void check_thin_grid()
+{
+    // Two strongly coupled axes. The RHS varies only along the weak one.
+    avwis::Inputs in;
+    in.cells = {32, 32, 4};
+    in.max_grid_size = 16;
+    in.periodic = {1, 1, 1};
+    in.run.dt = 1.0;
+    avwis::Hierarchy mesh(in);
+    avwis::Projection projection(mesh);
+    avwis::LevelFields trial(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    trial.flux[0].setVal(0.0);
+    trial.flux[1].setVal(0.0);
+    auto& flux = trial.flux[2];
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        const auto q = flux.array(it);
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            q(i, j, k) = (k & 1) ? -1.0 / 128 : 1.0 / 128;
+        });
+    }
+    const auto result = projection.apply(trial, in.run);
+    const auto speed = flux.norm0() * 1024;
+    const auto pressure = trial.pressure.norm0();
+    if (result.iterations == 0 || !(std::abs(pressure - 1.0) < 5.e-12 && speed < 5.e-12)) {
+        throw avwis::CollectiveError("weak-direction gradient recovery on thin grid");
     }
 }
 
@@ -196,7 +302,19 @@ void check(const avwis::Inputs& in, std::ostream&)
     if (std::getenv("AVWIS_TEST_TWO_RANKS") && amrex::ParallelDescriptor::NProcs() != 2) {
         throw avwis::CollectiveError("expected two MPI ranks");
     }
+    const double nodes[]{0, 0.25, 0.5, 1.0 - 0x1p-53, 1};
+    avwis::MetricView metrics;
+    metrics.axis[1] = nodes;
+    metrics.extent[1] = 4;
+    if (avwis::profiles::parabolic(metrics, 1, 3) != 6.0 * 0x1p-54) {
+        throw avwis::CollectiveError("lost upper half-cell width");
+    }
     check_rejection(in);
+    check_nonfinite();
+    check_thin_grid();
+    for (int d = 0; d < 3; ++d) {
+        check_guess(d);
+    }
     check_cancellation(32);
     check_cancellation(8);
     check_rank_cancellation(0.0);

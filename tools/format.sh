@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI and local checks share the same versions, rules and source lists.
+# Prefer installed tools from the same release series. Pin new installs for CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,11 +16,12 @@ esac
 
 bin="$PWD/build/format/bin"
 select_clang_tool() {
-    local tool=$1 version=$2 candidate output
+    local tool=$1 version=$2 candidate output series=${2%.*}
     for candidate in "$bin/$tool" "$(command -v "$tool" || true)"; do
         [[ -x $candidate ]] || continue
         output=$("$candidate" --version 2>&1) || continue
-        [[ " ${output//$'\n'/ } " == *" version $version "* ]] || continue
+        [[ $output =~ version[[:space:]]+([0-9]+\.[0-9]+)\.[0-9]+([[:space:]-]|$) ]] || continue
+        [[ ${BASH_REMATCH[1]} == "$series" ]] || continue
         export PATH="${candidate%/*}:$PATH"
         return
     done

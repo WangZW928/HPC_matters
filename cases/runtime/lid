@@ -1,0 +1,13 @@
+# Short moving-wall check. The span is periodic.
+avwis.n_cell = 16 16 4
+avwis.max_grid_size = 8
+avwis.periodic = 0 0 1
+avwis.bc.xlo = wall
+avwis.bc.xhi = wall
+avwis.bc.ylo = wall
+avwis.bc.yhi = wall
+avwis.bc.yhi.velocity = 1 0 0
+avwis.run.initial = uniform
+avwis.run.nu = 0.01
+avwis.run.dt = 0.001
+avwis.run.steps = 2
