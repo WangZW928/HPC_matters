@@ -74,6 +74,18 @@ public:
         for (int m = 0; m < NMGLevels(0); ++m) {
             const auto& layout = *getACoeffs(0, m);
             upper_.emplace_back(layout.boxArray(), layout.DistributionMap(), 1, 0);
+#ifdef AMREX_USE_GPU
+            // Each local Box gets one rectangular launch range per color.
+            // The last row can be short, and coarse Boxes need not be equal.
+            amrex::Long stride = 0;
+            for (int index : layout.IndexArray()) {
+                const auto size = layout.box(index).length();
+                const amrex::Long columns = size[axis == 0 ? 1 : 0];
+                const int rows = size[axis == 2 ? 1 : 2];
+                stride = std::max(stride, columns * ((rows + 1) / 2));
+            }
+            strides_.push_back(stride);
+#endif
         }
     }
 
@@ -85,18 +97,63 @@ public:
             amrex::MLABecLaplacian::Fsmooth(level, m, sol, rhs, color);
             return;
         }
+        switch (axis_) {
+        case 0:
+            sweep<0>(level, m, sol, rhs, color);
+            break;
+        case 1:
+            sweep<1>(level, m, sol, rhs, color);
+            break;
+        case 2:
+            sweep<2>(level, m, sol, rhs, color);
+            break;
+        }
+    }
+
+    // NVCC requires a public enclosing function for the device lambda.
+    template <int axis>
+    void sweep(int level, int m, amrex::MultiFab& sol, const amrex::MultiFab& rhs, int color) const
+    {
+        const auto& geom = Geom(level, m);
         const auto periodic = geom.isPeriodicArray();
         const auto domain = geom.Domain();
         const auto h = geom.InvCellSizeArray();
-        const auto b = getBCoeffs(level, m);
+        const auto coeff = getBCoeffs(level, m);
         const amrex::GpuArray<amrex::MultiArray4<const double>, 3> beta{
-            b[0]->const_arrays(), b[1]->const_arrays(), b[2]->const_arrays()};
+            coeff[0]->const_arrays(), coeff[1]->const_arrays(), coeff[2]->const_arrays()};
         const auto phi = sol.arrays();
         const auto f = rhs.const_arrays();
         const auto upper = upper_[m].arrays();
-        const int axis = axis_;
-        const auto step = IntVect::TheDimensionVector(axis);
-
+#ifdef AMREX_USE_GPU
+        const auto stride = strides_[m];
+        if (stride == 0) {
+            return;
+        }
+        amrex::ParallelFor(
+            stride * sol.local_size(), [=] AMREX_GPU_DEVICE(amrex::Long index) noexcept {
+                // One thread per active line. Color uses global transverse indices,
+                // even when the Box starts on an odd row or column.
+                constexpr int a = axis == 0 ? 1 : 0;
+                constexpr int b = axis == 2 ? 1 : 2;
+                const int n = static_cast<int>(index / stride);
+                const auto& c = upper[n];
+                IntVect cell(amrex::lbound(c));
+                const IntVect last(amrex::ubound(c));
+                const int lo = cell[axis];
+                const int hi = last[axis];
+                const int width = last[a] - cell[a] + 1;
+                const auto line = index % stride;
+                const auto row = 2 * (line / width);
+                if (row > last[b] - cell[b]) {
+                    return;
+                }
+                cell[a] += static_cast<int>(line % width);
+                cell[b] += static_cast<int>(row) + ((cell[a] + cell[b] + color) & 1);
+                if (cell[b] > last[b]) {
+                    return;
+                }
+#else
+        // MFIter owns CPU thread tiling and shared-memory team partitioning.
         amrex::ParallelFor(
             sol, IntVect(0), [=] AMREX_GPU_DEVICE(int n, int i, int j, int k) noexcept {
                 IntVect cell(i, j, k);
@@ -106,9 +163,10 @@ public:
                 if (cell[axis] != lo || ((i + j + k - lo + color) & 1)) {
                     return;
                 }
-
+#endif
                 const auto& p = phi[n];
                 double previous = 0.0;
+                double reduced = 0.0;
                 for (int t = lo; t <= hi; ++t) {
                     cell[axis] = t;
                     double diagonal = 0.0;
@@ -121,7 +179,7 @@ public:
                         if (periodic[d] || cell[d] > domain.smallEnd(d)) {
                             const double w = beta[d][n](cell) * h[d] * h[d];
                             diagonal += w;
-                            value += w * p(cell - e);
+                            value += w * (d == axis && t > lo ? reduced : p(cell - e));
                             if (d == axis) {
                                 lower = w;
                             }
@@ -139,19 +197,24 @@ public:
                     // Thomas elimination. Store the modified RHS in place and
                     // reuse one upper-diagonal field per level for any Box length.
                     diagonal -= lower * previous;
-                    p(cell) = value / diagonal;
+                    reduced = value / diagonal;
+                    p(cell) = reduced;
                     previous = next / diagonal;
                     c(cell) = previous;
                 }
                 for (int t = hi - 1; t >= lo; --t) {
                     cell[axis] = t;
-                    p(cell) += c(cell) * p(cell + step);
+                    reduced = p(cell) + c(cell) * reduced;
+                    p(cell) = reduced;
                 }
             });
     }
 
 private:
     int axis_;
+#ifdef AMREX_USE_GPU
+    amrex::Vector<amrex::Long> strides_;
+#endif
     mutable amrex::Vector<amrex::MultiFab> upper_;
 };
 
