@@ -23,6 +23,9 @@ def run(case, *args, fail=None, single=False, accepted=0):
         return
     if result.returncode or not rows or text.count("AVWiS run ") != 1:
         raise ValueError(text)
+    method = "midpoint" if "avwis.run.integrator=midpoint" in options else "euler"
+    report, = [line for line in text.splitlines() if line.startswith("AVWiS run ")]
+    check("integrator="+method in report.split(), report)
     for row in rows:
         if (not all(math.isfinite(float(v)) for v in row.values())
                 or int(row["ranks"]) != (1 if single else int(ranks))
@@ -53,6 +56,59 @@ def compare(left, right):
         check(np.max(np.abs(div)) * 16**3 <= 5.e-11, left)
 
 
+def check_midpoint(directory):
+    import h5py
+    import numpy as np
+    method = "integrator=midpoint"
+    n = 16
+    theta = 2*math.pi/n
+    center = (np.arange(n)+.5)*theta
+    # At fixed mesh spacing compare to the continuous-time discrete modes.
+    # Projecting the vortex removes its quadratic advection exactly. The
+    # reconstruction and face interpolation each contribute cos(theta/2).
+    c2 = math.cos(theta/2)**2
+    diffusion = -.04*n*n*math.sin(theta/2)**2
+    shear = diffusion - 1j*n*math.sin(theta)
+    decay = 2*diffusion*c2
+    mode = np.cos(2*center)
+    pressure = .25*c2*math.cos(theta)*(mode[:, None]+mode[None, :])
+    errors = []
+    for steps in (4, 8, 16):
+        t = .032
+        dt = t/steps
+        path = str(directory / f"rk{steps}")
+        args = [method, f"steps={steps}", f"dt={dt}"]
+        run("vortex", *args, "initial=shear", "snapshot="+path)
+        with h5py.File(f"{path}.{steps}.h5") as f:
+            v = np.exp(1j*center+shear*t).imag
+            shear_error = np.max(np.abs(f["v"][:]-v))
+        run("vortex", *args, "snapshot="+path+"-vortex")
+        with h5py.File(f"{path}-vortex.{steps}.h5") as f:
+            amp = math.exp(decay*t)
+            u = amp*np.cos(center[:, None])*np.sin(theta*np.arange(n))
+            p = math.exp(2*decay*(t-.5*dt))*pressure
+            errors.append([shear_error, np.max(np.abs(f["qx"][:]*n*n-u)),
+                           np.max(np.abs(f["pressure"][:]-p))])
+    order = np.log2(np.array(errors[:-1])/np.array(errors[1:]))
+    print("midpoint errors (shear, vortex face speed, pressure)", errors, "orders", order)
+    check(np.all(np.isfinite(order)) and np.all(order > 1.9), (errors, order))
+
+    direct = str(directory / "midpoint")
+    split = str(directory / "half")
+    resume = str(directory / "resume")
+    run("vortex", method, "snapshot="+direct)
+    run("vortex", method, "steps=2", "checkpoint="+split, single=True)
+    restart_path = "restart="+split+".2.h5"
+    run("vortex", method, restart_path, "avwis.max_grid_size=4", "snapshot="+resume)
+    compare(direct+".4.h5", resume+".4.h5")
+    run("vortex", restart_path, fail="metadata")
+    # First stage is finite. Only evaluating the source at t=2 overflows.
+    reject = directory / "rejected"
+    run("vortex", method, "initial=uniform", "dt=4", "force=0 0 0", "rate=0 0 1e308",
+        "checkpoint="+str(reject), "interval=1", fail="rejected at step=0")
+    check(not list(directory.glob("rejected*")), reject)
+
+
 def restart(directory):
     import h5py
     base = str(directory / "direct")
@@ -61,6 +117,7 @@ def restart(directory):
     run("vortex", "snapshot="+base)
     run("vortex", "checkpoint="+split, "steps=2", "interval=1", single=True)
     src = split+".2.h5"
+    run("vortex", "integrator=midpoint", "restart="+src, fail="metadata")
     check(Path(split+".1.h5").is_file(), split)
     rows = run("vortex", "avwis.max_grid_size=4", "restart="+src, "snapshot="+resumed)
     check([int(d["step"]) for d in rows] == [3, 4], rows)
@@ -198,6 +255,14 @@ if not launcher:
 rows = run("vortex")
 check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
+run("vortex", "integrator=unknown", fail="run.integrator")
+for row in run("vortex", "integrator=midpoint"):
+    t = int(row["step"])*.001
+    check(abs(float(row["mean_w"]) - (.25*t+t*t)) < 5.e-12, row)
+    check(abs(float(row["pressure_time"]) - (t-.0005)) < 1.e-15, row)
+    check(int(row["iterations"]) > 0, row)
+run("lid", "integrator=midpoint")
+run("inlet", "integrator=midpoint")
 check([int(r["step"]) for r in run("vortex", "log_interval=3")] == [3, 4], rows)
 run("vortex", "log_interval=0", fail="log_interval")
 run("vortex", "bulk=1", fail="run.bulk")
@@ -226,5 +291,6 @@ with TemporaryDirectory() as tmp:
         check([p.name for p in Path(tmp).iterdir()] == ["last.1.h5"], tmp)
         restart(Path(tmp))
         check_geometry(Path(tmp))
+        check_midpoint(Path(tmp))
     else:
         run("vortex", "snapshot="+tmp+"/bad", fail="HDF5")

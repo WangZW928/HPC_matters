@@ -88,27 +88,27 @@ void check_nonfinite()
     }
 }
 
-void check_guess(int axis)
+void check_guess(int axis, int n = 8)
 {
     avwis::Inputs in;
-    in.cells = {8, 8, 8};
-    in.max_grid_size = 4;
+    in.cells = {n, n, n};
+    in.max_grid_size = n == 8 ? 4 : 8;
     in.periodic = {1, 1, 1};
     in.length[axis] = 0.125;
-    in.run.dt = 1.0;
+    // The short-axis conductance is 8/n. Hold dt times conductance at one.
+    in.run.dt = n / 8.0;
     avwis::Hierarchy mesh(in);
     avwis::Projection projection(mesh);
     avwis::LevelFields trial(mesh.boxArray(0), mesh.DistributionMap(0), 1);
     amrex::MultiFab previous(mesh.boxArray(0), mesh.DistributionMap(0), 1, 1);
-    // Unit face conductance along the short direction. The gradient of
-    // alternating cell pressures +1,-1 is exactly +2,-2 on successive faces.
+    // Alternating pressures +1,-1 give flux corrections +2,-2 on successive faces.
     for (amrex::MFIter it(previous); it.isValid(); ++it) {
         const auto p = previous.array(it);
         amrex::ParallelFor(it.fabbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             p(i, j, k) = (amrex::IntVect(i, j, k)[axis] & 1) ? -1.0 : 1.0;
         });
     }
-    const auto project = [&](double amplitude, const amrex::MultiFab* guess) {
+    const auto gradient = [&](double amplitude) {
         for (auto& q : trial.flux) {
             q.setVal(0.0);
         }
@@ -120,8 +120,47 @@ void check_guess(int axis)
                     (amrex::IntVect(i, j, k)[axis] & 1) ? -2.0 * amplitude : 2.0 * amplitude;
             });
         }
+    };
+    // A vanishing increment must retain the full pressure. Also check a
+    // nonzero increment with both signs of the gradient across Box seams.
+    for (double amplitude : {1.0, -0.5}) {
+        gradient(amplitude);
+        const auto info = projection.increment(trial, in.run, previous);
+        amrex::MultiFab::Saxpy(trial.pressure, -amplitude, previous, 0, 0, 1, 0);
+        const double error = trial.pressure.norm0();
+        const double flux = trial.flux[axis].norm0();
+        if ((info.iterations == 0) != (amplitude == 1.0) || !(error <= 5.e-12 && flux <= 5.e-12)) {
+            throw avwis::CollectiveError("incremental projection lost the pressure reference");
+        }
+    }
+    if (axis == 1) {
+        // A closed circulation plus a tiny internal face. After subtracting
+        // the base gradient, 1 - 2^-55 rounds to 1 before cancellation.
+        const auto circulate = [&]() {
+            gradient(1.0);
+            const auto set = [&](int dir, int i, int j, double value) {
+                const amrex::IntVect face(i, j, 2);
+                const auto node = amrex::IntVect::TheDimensionVector(dir);
+                trial.flux[dir].setVal(value, amrex::Box(face, face, node), 0, 1);
+            };
+            set(0, 3, 2, 1.0);
+            set(0, 3, 3, -1.0);
+            set(1, 2, 3, -3.0);
+            set(1, 3, 3, -1.0);
+            set(0, 2, 2, 0x1p-55);
+        };
+        circulate();
+        projection.apply(trial, in.run, &previous);
+        circulate();
+        const auto info = projection.increment(trial, in.run, previous);
+        if (info.iterations < 1 || !(info.relative_residual <= in.run.rtol)) {
+            throw avwis::CollectiveError("lost the internal flux perturbation");
+        }
+    }
+    const auto project = [&](double amplitude, const amrex::MultiFab* guess) {
+        gradient(amplitude);
         const auto result = projection.apply(trial, in.run, guess);
-        const double error = flux.norm0();
+        const double error = trial.flux[axis].norm0();
         if (!(error <= 1.e-11 * amplitude)) {
             throw avwis::CollectiveError("gradient recovery with pressure guess");
         }
@@ -236,15 +275,17 @@ void check_schedule(avwis::Inputs in)
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh, in);
     const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
-    for (int field = 0; field < 3; ++field) {
+    for (int field = 0; field < (serial ? 3 : 4); ++field) {
         auto test = in;
         if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
             if (field == 0) {
                 test.run.dt = serial ? 0.0 : 0.5 * in.run.dt;
             } else if (field == 1) {
                 test.run.steps = serial ? -1 : in.run.steps + 1;
-            } else {
+            } else if (field == 2) {
                 test.run.log_interval = serial ? 0 : 2;
+            } else {
+                test.run.integrator = avwis::Integrator::midpoint;
             }
         }
         int rejected = 0;
@@ -315,6 +356,8 @@ void check(const avwis::Inputs& in, std::ostream&)
     for (int d = 0; d < 3; ++d) {
         check_guess(d);
     }
+    check_guess(1, 16);
+    check_guess(1, 32);
     check_cancellation(32);
     check_cancellation(8);
     check_rank_cancellation(0.0);
