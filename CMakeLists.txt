@@ -78,6 +78,7 @@ if(AVWIS_RUN OR BUILD_TESTING)
         src/numerics/time/Explicit.cpp
         src/numerics/linear/Solve.cpp
         src/numerics/projection/Projection.cpp
+        src/numerics/projection/Shear.cpp
         src/diagnostics/Step.cpp
         src/simulation/Run.cpp)
     set(AVWIS_USER_FUNCTIONS "${CMAKE_CURRENT_SOURCE_DIR}/src/conditions/UserFunctions.H"
@@ -111,7 +112,7 @@ if(AVWIS_RUN)
     target_compile_definitions(avwis PRIVATE AVWIS_RUN)
     target_link_libraries(avwis PRIVATE avwis_solver)
     install(DIRECTORY cases/runtime cases/laminar_channel DESTINATION share/avwis/cases)
-    set(run_profile "explicit-v1-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "explicit-v2-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
     set(run_profile "check-only")
 endif()
@@ -131,6 +132,9 @@ install(FILES cases/mesh_state/inputs DESTINATION share/avwis/cases/mesh_state)
 install(FILES cases/boundary/inputs DESTINATION share/avwis/cases/boundary)
 
 if(BUILD_TESTING)
+    add_executable(mapped_pressure experiments/mapped_pressure/Probe.cpp)
+    target_link_libraries(mapped_pressure PRIVATE avwis_solver)
+    avwis_compile_options(mapped_pressure)
     add_executable(channel_projection EXCLUDE_FROM_ALL experiments/channel_projection/Probe.cpp)
     target_link_libraries(channel_projection PRIVATE avwis_solver)
     avwis_compile_options(channel_projection)
@@ -150,11 +154,27 @@ if(BUILD_TESTING)
     target_link_libraries(test_mesh_state PRIVATE avwis_core)
     avwis_compile_options(test_mesh_state)
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    set(mapped_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/mapped_pressure/refine.py")
+    add_test(NAME mapped_pressure COMMAND ${mapped_command} 1 $<TARGET_FILE:mapped_pressure>)
+    if(AMReX_MPI)
+        add_test(NAME mapped_pressure_mpi COMMAND ${mapped_command} 2
+            "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mapped_pressure>)
+        set_tests_properties(mapped_pressure_mpi PROPERTIES PROCESSORS 2)
+    endif()
     if(AVWIS_RUN)
         set(runtime_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_runtime.py"
             $<TARGET_FILE:avwis> $<TARGET_FILE:test_channel>
             "${CMAKE_CURRENT_SOURCE_DIR}/cases/runtime" $<IF:$<BOOL:${AVWIS_HDF5}>,ON,OFF>)
         add_test(NAME runtime COMMAND ${runtime_command} 1)
+        if(AVWIS_HDF5)
+            # Debug instruments every stencil access. Exercise the cold and
+            # previous-pressure paths on all three meshes.
+            add_test(NAME science COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_science.py" $<TARGET_FILE:avwis>
+                --wave-steps $<IF:$<CONFIG:Debug>,2,32>)
+            add_test(NAME stability COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_stability.py" $<TARGET_FILE:avwis>)
+        endif()
         if(AMReX_MPI)
             add_test(NAME runtime_mpi COMMAND ${runtime_command} 2
                 "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})

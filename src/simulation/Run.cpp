@@ -4,6 +4,7 @@
 #include "numerics/time/Explicit.H"
 #include "execution/Collective.H"
 #include "io/Fields.H"
+#include <AMReX_Reduce.H>
 #include <AMReX_Utility.H>
 #include <algorithm>
 #include <iomanip>
@@ -18,19 +19,23 @@ public:
         : state_(state), dt_(run.dt), stop_(run.steps)
     {
         const auto& now = state_.current().clock();
-        const bool midpoint = run.integrator == Integrator::midpoint;
+        const auto method = run.integrator;
+        const double fraction = method == Integrator::rk3 ? 0.25 : 0.5;
         double args[]{dt_,
                       double(stop_),
                       double(now.step),
                       double(run.log_interval),
                       double(run.interval),
-                      double(midpoint)};
-        amrex::ParallelDescriptor::Bcast(args, 6, amrex::ParallelDescriptor::IOProcessorNumber());
-        int bad = !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
-                    && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
-                    && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_
-                    && args[2] == now.step && args[3] == run.log_interval && args[4] == run.interval
-                    && args[5] == midpoint && (!midpoint || (!state_.profile_ && 0.5 * dt_ > 0.0)));
+                      double(method),
+                      run.max_cfl};
+        amrex::ParallelDescriptor::Bcast(args, 7, amrex::ParallelDescriptor::IOProcessorNumber());
+        int bad =
+            !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
+              && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
+              && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_ && args[2] == now.step
+              && args[3] == run.log_interval && args[4] == run.interval && args[5] == double(method)
+              && args[6] == run.max_cfl && run.max_cfl >= 0.0 && std::isfinite(run.max_cfl)
+              && (method == Integrator::euler || (!state_.profile_ && fraction * dt_ > 0.0)));
         amrex::ParallelDescriptor::ReduceIntMax(bad);
         if (bad) {
             throw CollectiveError("invalid or inconsistent fixed schedule");
@@ -58,6 +63,39 @@ private:
 
 namespace {
 
+// The fixed schedule cannot shrink dt. Reject an excessive advective
+// Courant number before publishing a stage or using it as an RHS input.
+void check_cfl(const Hierarchy& mesh, const LevelFields& fields, const RunOptions& run, int stage)
+{
+    if (run.max_cfl == 0.0) {
+        return;
+    }
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    const double dt = run.dt;
+    for (amrex::MFIter it(fields.pressure); it.isValid(); ++it) {
+        const auto metrics = mesh.metrics(0).view(it);
+        const auto x = fields.flux[0].const_array(it);
+        const auto y = fields.flux[1].const_array(it);
+        const auto z = fields.flux[2].const_array(it);
+        ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+            const amrex::IntVect p(i, j, k);
+            const double rate =
+                amrex::max(finite_magnitude(x(p)), finite_magnitude(x(i + 1, j, k)))
+                + amrex::max(finite_magnitude(y(p)), finite_magnitude(y(i, j + 1, k)))
+                + amrex::max(finite_magnitude(z(p)), finite_magnitude(z(i, j, k + 1)));
+            return {finite_magnitude(dt * (rate / metrics.volume(p)))};
+        });
+    }
+    double cfl = amrex::get<0>(data.value(ops));
+    amrex::ParallelDescriptor::ReduceRealMax(cfl);
+    if (!(cfl <= run.max_cfl)) {
+        throw CollectiveError("advective CFL exceeds run.max_cfl at stage="
+                              + std::to_string(stage));
+    }
+}
+
 bool valid(Balance balance, double volume, double limit)
 {
     return balance.divergence <= limit && std::abs(balance.net_flux) / volume <= limit
@@ -82,14 +120,13 @@ void advance(const Hierarchy& mesh, FlowState& state, ExplicitStepper& integrato
              SolveInfo& solve_info)
 {
     try {
-        solve_info = integrator.first_stage(state);
-        balance = check_stage(mesh, state, run, reduction);
-        if (run.integrator == Integrator::midpoint) {
-            const auto last = integrator.finish_midpoint(state);
+        for (int stage = 0; stage < integrator.stages(); ++stage) {
+            const auto last = integrator.project_stage(state, stage);
             solve_info.iterations += last.iterations;
             solve_info.relative_residual =
                 std::max(solve_info.relative_residual, last.relative_residual);
             balance = check_stage(mesh, state, run, reduction);
+            check_cfl(mesh, state.trial(0), run, stage + 1);
         }
     } catch (const CollectiveError& error) {
         state.finish_trial(false);
@@ -112,6 +149,7 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
     if (!valid(initial, mesh.metrics(0).quality().volume, run.div_tol)) {
         throw CollectiveError("invalid initial mass or divergence");
     }
+    check_cfl(mesh, state.current().level(0), run, 0);
     ExplicitStepper integrator(mesh, run);
     while (!steps.done()) {
         const auto step = state.current().clock().step + 1;
@@ -168,8 +206,7 @@ void run_simulation(const Inputs& in, std::ostream& report)
     state.check_intermediate_values(false);
     evolve(mesh, state, in);
     const auto& clock = state.current().clock();
-    report << std::setprecision(17)
-           << " integrator=" << (run.integrator == Integrator::midpoint ? "midpoint" : "euler")
+    report << std::setprecision(17) << " integrator=" << integrator_name(run.integrator)
            << " steps=" << clock.step << " time=" << clock.time << " dt=" << clock.dt
            << " nu=" << run.viscosity << " rtol=" << run.rtol << " max_iter=" << run.max_iter
            << " div_tol=" << run.div_tol;

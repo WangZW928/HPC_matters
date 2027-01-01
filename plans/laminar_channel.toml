@@ -25,6 +25,7 @@ inputs = [
     "src/numerics/operators/Momentum.cpp",
     "src/numerics/projection/Projection.H",
     "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Shear.cpp",
     "src/numerics/time/Explicit.H",
     "src/numerics/time/Explicit.cpp",
     "src/simulation/Run.H",

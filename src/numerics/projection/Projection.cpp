@@ -245,8 +245,12 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
         const auto qz = fluxes[2].const_array(it);
         const auto rhs = rhs_field.array(it);
         const auto p = previous ? previous->const_array(it) : amrex::Array4<const double>{};
-        const Weights weight{conductance[0].const_array(it), conductance[1].const_array(it),
-                             conductance[2].const_array(it)};
+        Weights weight{};
+        if (previous) {
+            for (int d = 0; d < 3; ++d) {
+                weight[d] = conductance[d].const_array(it);
+            }
+        }
 
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
             double net;
@@ -293,8 +297,8 @@ void remove_mean_pressure(amrex::MultiFab& pressure, amrex::Long cells)
     pressure.plus(-pressure.sum(0) / cells, 0, 1, 0);
 }
 
-void correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, const FaceFields& conductance,
-                    const amrex::Geometry& geom, double dt)
+void correct_orthogonal(FaceFields& fluxes, const amrex::MultiFab& phi,
+                        const FaceFields& conductance, const amrex::Geometry& geom, double dt)
 {
     for (int d = 0; d < 3; ++d) {
         const auto step = IntVect::TheDimensionVector(d);
@@ -319,11 +323,28 @@ void correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, const FaceFi
 
 } // namespace
 
+void Projection::correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, double dt) const
+{
+    if (shear_) {
+        shear_->correct(fluxes, phi, dt);
+    } else {
+        correct_orthogonal(fluxes, phi, conductance_, mesh_.Geom(0), dt);
+    }
+}
+
 Projection::Projection(const Hierarchy& mesh)
     : mesh_(mesh), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
-    if (mesh.finestLevel() != 0 || mesh.metrics(0).skew()) {
-        throw CollectiveError("projection requires one orthogonal grid");
+    if (mesh.finestLevel() != 0) {
+        throw CollectiveError("projection requires a single level");
+    }
+    if (mesh.metrics(0).skew()) {
+        const double slope = mesh.metrics(0).affine_shear();
+        if (slope == 0.0 || !mesh.Geom(0).isAllPeriodic()
+            || mesh.Geom(0).Domain().shortside() < 4) {
+            throw CollectiveError("skew projection requires periodic uniform affine shear");
+        }
+        shear_ = std::make_unique<Shear>(mesh, slope);
     }
     amrex::LPInfo info;
     const int axis = configure_coarsening(mesh, info);
@@ -349,7 +370,19 @@ Projection::Projection(const Hierarchy& mesh)
     }
     amrex::Array<amrex::LinOpBCType, 3> bc;
     amrex::Array<amrex::MultiFab, 3> beta;
-    coefficients(mesh, conductance_, bc, beta);
+    if (shear_) {
+        // The affine tensor is constant. No orthogonal face weights are
+        // needed for either the correction or an initial-residual screen.
+        bc.fill(amrex::LinOpBCType::Periodic);
+        for (int d = 0; d < 3; ++d) {
+            const auto layout = amrex::convert(mesh.boxArray(0), IntVect::TheDimensionVector(d));
+            beta[d].define(layout, mesh.DistributionMap(0), 1, 0);
+            const double dx = mesh.Geom(0).CellSize(d);
+            beta[d].setVal(dx * dx * shear_->weights[d]);
+        }
+    } else {
+        coefficients(mesh, conductance_, bc, beta);
+    }
 
     op_->setDomainBC(bc, bc);
     op_->setLevelBC(0, nullptr);
@@ -384,6 +417,10 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
+    if (shear_) {
+        // The orthogonal initial-residual screen omits the mixed derivatives.
+        previous = nullptr;
+    }
     auto stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
     const auto& [rhs_norm, sum, residual] = stats;
     if (!compatible(rhs_norm, sum, cells)) {
@@ -404,6 +441,10 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
         return std::nullopt;
     }
 
+    if (shear_) {
+        return shear_->solve_tensor(
+            *solver_, pressure, rhs_, rhs_norm, options, geom.periodicity());
+    }
     return solve(*solver_, pressure, rhs_, rhs_norm, options);
 }
 
@@ -418,7 +459,7 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
     auto& pressure = predictor.pressure;
     remove_mean_pressure(pressure, geom.Domain().numPts());
     pressure.FillBoundary(geom.periodicity());
-    correct_fluxes(predictor.flux, pressure, conductance_, geom, options.dt);
+    correct_fluxes(predictor.flux, pressure, options.dt);
     return *result;
 }
 
@@ -426,12 +467,12 @@ SolveInfo Projection::increment(LevelFields& predictor, const RunOptions& option
                                 const amrex::MultiFab& base)
 {
     const auto& geom = mesh_.Geom(0);
-    correct_fluxes(predictor.flux, base, conductance_, geom, options.dt);
+    correct_fluxes(predictor.flux, base, options.dt);
     const auto result = solve_pressure(predictor, options, nullptr);
     auto& delta = predictor.pressure;
     if (result) {
         delta.FillBoundary(geom.periodicity());
-        correct_fluxes(predictor.flux, delta, conductance_, geom, options.dt);
+        correct_fluxes(predictor.flux, delta, options.dt);
     }
 
     // Reuse the increment storage. The trial refresh will fill the full pressure halos.

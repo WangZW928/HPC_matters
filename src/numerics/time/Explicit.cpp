@@ -1,40 +1,63 @@
 #include "numerics/time/Explicit.H"
+#include "execution/Collective.H"
 
 namespace avwis {
+namespace {
+
+const Hierarchy& orthogonal(const Hierarchy& mesh)
+{
+    if (mesh.metrics(0).skew()) {
+        throw CollectiveError("momentum requires an orthogonal grid");
+    }
+    return mesh;
+}
+
+} // namespace
 
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run)
-    : mesh_(mesh), first_(run), run_(run), projection_(mesh),
+    : mesh_(orthogonal(mesh)), stage_(run), run_(run), projection_(mesh),
       acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1)
+{}
+
+int ExplicitStepper::stages() const
 {
-    if (run.integrator == Integrator::midpoint) {
-        first_.dt *= 0.5;
+    if (run_.integrator == Integrator::rk3) {
+        return 3;
     }
+    return run_.integrator == Integrator::midpoint ? 2 : 1;
 }
 
-SolveInfo ExplicitStepper::first_stage(FlowState& state)
+SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
 {
     const auto& current = state.current();
     const auto& fields = current.level(0);
-    momentum(mesh_, state, acceleration_, first_);
-    auto& trial = state.edit_trial(0);
-    predict(mesh_, acceleration_, fields, trial, first_.dt);
     const auto* guess = current.clock().step > 0 ? &fields.pressure : nullptr;
-    return projection_.apply(trial, first_, guess);
-}
+    if (stage == 0) {
+        stage_.dt = run_.integrator == Integrator::midpoint ? 0.5 * run_.dt : run_.dt;
+        momentum(mesh_, state, acceleration_, run_);
+        auto& trial = state.edit_trial(0);
+        predict(mesh_, acceleration_, fields, trial, stage_.dt);
+        return projection_.apply(trial, stage_, guess);
+    }
 
-SolveInfo ExplicitStepper::finish_midpoint(FlowState& state)
-{
-    const auto& current = state.current();
-    const auto& fields = current.level(0);
-    const double half = (current.clock().step + 0.5) * run_.dt;
-    momentum(mesh_, state.trial(0), state.trial_velocity(0), current.boundary(), half,
+    // SSPRK(3,3) evaluates F at t, t+dt and t+dt/2. Its second stage is
+    // 3/4 q^n + 1/4 (q1 + dt F1), its third 1/3 q^n + 2/3 (q2 + dt F2).
+    // Midpoint goes directly from the half stage to q^n + dt F_half.
+    const bool end_time = stage == 1 && run_.integrator == Integrator::rk3;
+    const double time = (current.clock().step + (end_time ? 1.0 : 0.5)) * run_.dt;
+    momentum(mesh_, state.trial(0), state.trial_velocity(0), current.boundary(), time,
              acceleration_, run_);
-
-    // q* = q^n + dt F(q^{n+1/2}, t_{n+1/2}). The half-step flux is
-    // dead after the momentum evaluation, so the trial can be overwritten.
     auto& trial = state.edit_trial(0);
-    predict(mesh_, acceleration_, fields, trial, run_.dt);
-    return projection_.increment(trial, run_, fields.pressure);
+    const double weight =
+        run_.integrator == Integrator::midpoint ? 1.0 : (end_time ? 0.25 : 2.0 / 3.0);
+    predict(mesh_, acceleration_, fields, trial, run_.dt, weight);
+    // The projected stage entering the blend is solenoidal. Scale the
+    // pressure gradient by the same weight as the new acceleration.
+    stage_.dt = weight * run_.dt;
+    if (end_time) {
+        return projection_.apply(trial, stage_, guess);
+    }
+    return projection_.increment(trial, stage_, fields.pressure);
 }
 
 } // namespace avwis

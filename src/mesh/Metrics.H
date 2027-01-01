@@ -101,6 +101,7 @@ public:
             const amrex::Geometry& geom, const amrex::Box& covered);
 
     bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
+    double affine_shear() const { return affine_ ? shear_ : 0.0; }
     MetricView view(const amrex::MFIter& it) const;
     const amrex::Vector<double>& axis(int d) const { return host_axes_[d]; }
     const MeshQuality& quality() const { return quality_; }
@@ -109,6 +110,7 @@ private:
     amrex::Vector<double> host_axes_[3];
     amrex::Gpu::DeviceVector<double> axes_[3];
     double shear_ = 0.0;
+    bool affine_ = false;
     amrex::MultiFab nodes_;
     amrex::MultiFab cells_;
     amrex::MultiFab areas_[3];

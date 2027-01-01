@@ -9,12 +9,12 @@ namespace avwis {
 class ExplicitStepper {
 public:
     ExplicitStepper(const Hierarchy&, const RunOptions&);
-    SolveInfo first_stage(FlowState&);
-    SolveInfo finish_midpoint(FlowState&);
+    int stages() const;
+    SolveInfo project_stage(FlowState&, int stage);
 
 private:
     const Hierarchy& mesh_;
-    RunOptions first_;
+    RunOptions stage_;
     const RunOptions& run_;
     Projection projection_;
     amrex::MultiFab acceleration_;

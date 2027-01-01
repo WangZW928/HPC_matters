@@ -1,6 +1,6 @@
 stage = "research"
 question = "固定步长的单层流场能否共同接受或拒绝一步，并在改变分区后从同一已接受时刻继续？"
-scope = "单层正交解析网格或 xyz 坐标轴，x、y 可周期或设恒定切向壁速，z 周期或通道两端给定同一速度剖面。默认显式 Euler，可选显式中点法和整步增量投影。两者均保存半步零算术均值运动压力。"
+scope = "单层正交解析网格或 xyz 坐标轴，x、y 可周期或设恒定切向壁速，z 周期或通道两端给定同一速度剖面。默认显式 Euler，可选显式中点法或 SSPRK(3,3)，可限制对流 CFL。多阶段方法在末阶段做增量投影。均保存半步零算术均值运动压力。"
 baseline = "保留 649919e 的 Euler 对照。独立核算平板抛物线流量、全周期时变体力积分、固定网格上剪切与周期涡的半离散解，以及中断恢复前后的面流率与压力。"
 reuse = "沿用 FlowState、Box 分区、已有壁面模板和 MLMG。统一试验和运行的时间推进，保留原 --check。"
 non_goals = "不引入旧求解器，不承诺旧文件互读、复合投影、开放出口、非正交离散、多步历史或通用用户函数 ABI。"
@@ -25,6 +25,7 @@ inputs = [
     "src/numerics/operators/Momentum.cpp",
     "src/numerics/projection/Projection.H",
     "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Shear.cpp",
     "src/numerics/time/Explicit.H",
     "src/numerics/time/Explicit.cpp",
     "src/simulation/Run.H",
@@ -38,4 +39,5 @@ inputs = [
     "cases/runtime/vortex",
     "tests/unit/Projection.cpp",
     "tests/integration/check_runtime.py",
+    "tests/integration/check_stability.py",
 ]

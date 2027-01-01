@@ -209,7 +209,7 @@ void distribute(const Values& values, const amrex::Box& domain, amrex::MultiFab&
 Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex::BoxArray& boxes,
                  const amrex::DistributionMapping& owners, const amrex::Geometry& geom,
                  const amrex::Box& covered)
-    : shear_(in.shear)
+    : shear_(in.shear), affine_(in.grid_format == "analytic" && in.stretch == Point{})
 {
     if (in.grid_format == "grid" || in.grid_format == "binary") {
         nodes_.define(amrex::convert(boxes, amrex::IntVect::TheNodeVector()), owners, 3, 0);

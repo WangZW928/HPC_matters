@@ -1,0 +1,37 @@
+stage = "research"
+question = "固定时间步同时加密两个周期方向时，面速度、半步压力和动能能否得到二阶空间收敛？"
+scope = "单位周期域，展向均匀四层，运动黏度 0.01，无体力，显式中点法至 t=0.032。调试构建另用两步检查三档网格及压力时间层。"
+baseline = "Taylor–Green 衰减涡的连续解。压力取零均值，在半步和单元中心求值。另以固定网格的半离散模态测时间阶。"
+reuse = "复用全周期涡输入和流场快照。按面点取样，对单元中心动能独立求平均。"
+non_goals = "不判定三维湍流、非正交动量推进或旧版制造解文件兼容性。"
+budget = "FP64，平面每轴 16、32、64 格，固定步长 0.001。时间验证在 16³ 上分别走 4、8、16 步。"
+promote_if = "核对时间层、离散散度、两个方向的速度、压力、动能和相邻加密阶后复核。"
+stop_if = "出现非有限场、展向流动、散度超限或任一加密阶低于判据则保留失败。"
+review_at = "更换积分格式、压力时间层或面量定义前。"
+decision = "接入 HDF5 回归，保留研究状态。"
+inputs = [
+    "@core",
+    "src/conditions/Initial.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/UserFunctions.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/execution/MaxAndSums.H",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Shear.cpp",
+    "src/numerics/time/Explicit.H",
+    "src/numerics/time/Explicit.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
+    "cases/runtime/vortex",
+    "cases/runtime/lid",
+    "tests/integration/check_science.py",
+    "tests/integration/check_runtime.py",
+]

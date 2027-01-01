@@ -8,7 +8,8 @@
 
 namespace avwis {
 
-// Single orthogonal level. Non-periodic normal fluxes must already be prescribed.
+// One orthogonal level or a fully periodic affine shear. Non-periodic normal
+// fluxes must already be prescribed. Shear uses the full pressure stencil.
 class Projection {
 public:
     explicit Projection(const Hierarchy& mesh);
@@ -24,6 +25,18 @@ public:
     SolveInfo increment(LevelFields& predictor, const RunOptions&, const amrex::MultiFab& base);
 
 private:
+    struct Shear {
+        Shear(const Hierarchy&, double slope);
+        SolveInfo solve_tensor(amrex::MLMG&, amrex::MultiFab&, const amrex::MultiFab&, double,
+                               const RunOptions&, const amrex::Periodicity&);
+        void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
+
+        amrex::GpuArray<double, 4> weights;
+        amrex::MultiFab residual;
+        amrex::MultiFab correction;
+    };
+    std::unique_ptr<Shear> shear_;
+    void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
     // An identically zero RHS needs no solve, halo exchange or flux correction.
     std::optional<SolveInfo> solve_pressure(LevelFields&, const RunOptions&,
                                             const amrex::MultiFab* guess);

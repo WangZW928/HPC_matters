@@ -5,7 +5,20 @@
 
 namespace avwis {
 
-enum class Integrator { euler, midpoint };
+enum class Integrator { euler, midpoint, rk3 };
+
+constexpr const char* integrator_name(Integrator method)
+{
+    switch (method) {
+    case Integrator::euler:
+        return "euler";
+    case Integrator::midpoint:
+        return "midpoint";
+    case Integrator::rk3:
+        return "rk3";
+    }
+    return "unknown";
+}
 
 struct RunOptions {
     Integrator integrator = Integrator::euler;
@@ -16,6 +29,7 @@ struct RunOptions {
     Point rate{};
     bool user_source = false;
     double dt = 0.0;
+    double max_cfl = 0.0;
     int steps = 0;
     int max_iter = 200;
     double rtol = 1.e-12;

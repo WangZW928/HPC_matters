@@ -1,0 +1,38 @@
+stage = "research"
+question = "从静止启动的 Re=100 顶盖方腔，在减小步长和加密网格后能否重现两条中心线速度？"
+scope = "单位方腔，四周无滑移，顶盖切向速度 1，展向四层周期。显式中点法，推进至 t=20。"
+baseline = "Ghia 等 1982 年的表 I、II 检查绝对误差。Marchi 等 2009 年的表 6 检查加密阶。每组各取两条中心线上的 15 个内部样本。"
+reuse = "运行现有 lid 输入，读取 HDF5 中心速度和面流率，独立重算每个控制体的散度。"
+non_goals = "不据此评价角点应力、高雷诺数或三维转捩。"
+budget = "FP64，平面每轴 16、32、64 格，32 格补一次时间步减半试验，整组保持后端与进程数一致。短程回归比较两种分盒。"
+promote_if = "两段稳态残差、时间步敏感性、两条中心线及角点边界通量均满足独立判据后复核。"
+stop_if = "法向流率非零、展向失去对称、残差不降至限值或对高分辨率外推解的任一分量未达到预定阶时保留输出。"
+review_at = "改变顶盖条件、壁面离散或稳态定义时。"
+decision = "短程分盒检查进入自动回归，稳态独立长算保留四组输出供复算。"
+inputs = [
+    "@core",
+    "src/conditions/Initial.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/UserFunctions.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/execution/MaxAndSums.H",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Shear.cpp",
+    "src/numerics/time/Explicit.H",
+    "src/numerics/time/Explicit.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
+    "cases/runtime/lid",
+    "cases/runtime/vortex",
+    "tests/integration/check_science.py",
+    "tests/integration/ghia_re100.csv",
+    "tests/integration/marchi_re100.csv",
+]

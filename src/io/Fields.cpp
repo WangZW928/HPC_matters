@@ -105,7 +105,8 @@ std::string metadata(const Inputs& in, bool checkpoint)
 {
     const auto& run = in.run;
     std::ostringstream os;
-    os << (run.integrator == Integrator::midpoint ? "avwis-midpoint-v1 " : "avwis-euler-v2 ")
+    os << "avwis-" << integrator_name(run.integrator)
+       << (run.integrator == Integrator::euler ? "-v2 " : "-v1 ")
        << (checkpoint ? "checkpoint" : "snapshot")
        << " kji SI pressure-midpoint-mean-zero profiles=" << profiles::version
        << " initial=" << static_cast<int>(run.initial) << std::hexfloat << " bulk=" << run.bulk

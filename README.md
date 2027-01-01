@@ -1,6 +1,6 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [单层研究运行](DEVELOPMENT.md#单层研究运行)已接入 `avwis --run`。可在解析正交网格或 `xyz` 坐标轴上推进流场，按需启用 HDF5 输出和续算。[移动顶盖短程输入](cases/runtime/lid)可直接用于 `avwis --run`，仅检查壁面驱动和投影。多层网格仍只做启动检查。
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [单层研究运行](DEVELOPMENT.md#单层研究运行)已接入 `avwis --run`。可在解析正交网格或 `xyz` 坐标轴上推进流场，按需启用 HDF5 输出和续算。[单层数值验证](experiments/verification.md)覆盖 Re=100 顶盖方腔、Taylor–Green 涡和时间加密。全周期均匀斜切网格已接入独立压力试验，流场推进仍限正交网格。多层网格仍只做启动检查。
 
 ## 编译和启动
 
@@ -28,6 +28,7 @@ ctest --test-dir build/check -V -R '^channel$'
 ```bash
 build/check/avwis --run cases/laminar_channel/inputs
 build/check/avwis --run cases/runtime/vortex avwis.run.stop_time=0.002
+build/check/avwis --run cases/runtime/vortex avwis.run.integrator=rk3 avwis.run.max_cfl=0.5
 build/check/avwis --run cases/runtime/lid avwis.run.integrator=midpoint avwis.run.steps=100
 build/check/avwis --run cases/runtime/inlet
 ```

@@ -117,10 +117,18 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
     scalar(pp, "run.integrator", integrator);
     if (integrator == "midpoint") {
         run.integrator = Integrator::midpoint;
+    } else if (integrator == "rk3") {
+        run.integrator = Integrator::rk3;
     } else if (integrator != "euler") {
-        throw std::invalid_argument("run.integrator must be euler or midpoint");
+        throw std::invalid_argument("run.integrator must be euler, midpoint or rk3");
     }
     scalar(pp, "run.dt", run.dt, true);
+    if (pp.contains("run.max_cfl")) {
+        scalar(pp, "run.max_cfl", run.max_cfl);
+        if (!(run.max_cfl > 0.0)) {
+            throw std::invalid_argument("run.max_cfl must be positive");
+        }
+    }
     scalar(pp, "run.steps", run.steps, true);
     scalar(pp, "run.nu", run.viscosity, true);
     read(pp, "run.force", run.force);

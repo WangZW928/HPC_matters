@@ -99,7 +99,7 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
 }
 
 void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields& current,
-             LevelFields& next, double dt)
+             LevelFields& next, double dt, double weight)
 {
     for (int d = 0; d < 3; ++d) {
         const auto step = IntVect::TheDimensionVector(d);
@@ -129,10 +129,14 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
                 const double left_width = metrics.width(d, lo);
                 const double right_width = metrics.width(d, hi);
                 const auto area = metrics.area(d, face);
+                const double change =
+                    dt * area[d] * (right_width * rhs(face - step, d) + left_width * rhs(face, d))
+                    / (left_width + right_width);
+                const double base = current_flux(face);
+                // The RHS is complete. Each thread reads only the face it overwrites.
                 predicted_flux(face) =
-                    current_flux(face)
-                    + dt * area[d] * (right_width * rhs(face - step, d) + left_width * rhs(face, d))
-                          / (left_width + right_width);
+                    weight == 1.0 ? base + change
+                                  : base + weight * ((predicted_flux(face) - base) + change);
             });
         }
     }

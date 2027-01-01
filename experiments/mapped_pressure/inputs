@@ -1,0 +1,5 @@
+avwis.n_cell = 16 16 4
+avwis.periodic = 1 1 1
+avwis.max_grid_size = 8
+avwis.length = 1.1 0.9 1.05
+avwis.shear = 0.15
