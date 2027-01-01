@@ -1,7 +1,7 @@
 #include "numerics/projection/Projection.H"
 #include "execution/Collective.H"
 #include <AMReX_Reduce.H>
-#include <limits>
+#include <algorithm>
 
 namespace avwis {
 
@@ -10,6 +10,132 @@ using amrex::IntVect;
 namespace {
 
 using FaceFields = std::array<amrex::MultiFab, 3>;
+
+// Compare the strongest inverse-square spacing with the combined transverse
+// coupling. Use the actual physical axes, independent of the logical grid.
+int configure_coarsening(const Metrics& metrics, amrex::LPInfo& info)
+{
+    std::array<double, 3> h{};
+    for (int d = 0; d < 3; ++d) {
+        const auto& x = metrics.axis(d);
+        h[d] = x[1] - x[0];
+        for (int i = 2; i < x.size(); ++i) {
+            h[d] = std::min(h[d], x[i] - x[i - 1]);
+        }
+    }
+    const int d = static_cast<int>(std::min_element(h.begin(), h.end()) - h.begin());
+    // If two axes are fine, coarsen them together while leaving the weak
+    // direction intact. Stop as soon as another doubling would overshoot.
+    const int weak = static_cast<int>(std::max_element(h.begin(), h.end()) - h.begin());
+    double transverse = std::max(h[(weak + 1) % 3], h[(weak + 2) % 3]);
+    int levels = 0;
+    while (transverse <= 0.5 * h[weak]) {
+        transverse *= 2.0;
+        ++levels;
+    }
+    if (levels > 0) {
+        info.setSemicoarsening(true).setSemicoarseningDirection(weak).setMaxSemicoarseningLevel(
+            levels);
+        return d;
+    }
+    const double a = h[d] / h[(d + 1) % 3];
+    const double b = h[d] / h[(d + 2) % 3];
+    return a * a + b * b < 1.0 ? d : -1;
+}
+
+// MLMG supplies fresh Box halos before each color. Solve along the dominant
+// axis within a Box, keeping the two end ghosts fixed. Only the smoother
+// changes on each level. MLMG supplies the operator, residual, coarse coefficients and BCs.
+class LineRelaxation final : public amrex::MLABecLaplacian {
+public:
+    LineRelaxation(const Hierarchy& mesh, int axis, const amrex::LPInfo& info)
+        : amrex::MLABecLaplacian(
+              {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}, info),
+          axis_(axis)
+    {
+        for (int m = 0; m < NMGLevels(0); ++m) {
+            const auto& layout = *getACoeffs(0, m);
+            upper_.emplace_back(layout.boxArray(), layout.DistributionMap(), 1, 0);
+        }
+    }
+
+    void Fsmooth(int level, int m, amrex::MultiFab& sol, const amrex::MultiFab& rhs,
+                 int color) const override
+    {
+        const auto& geom = Geom(level, m);
+        if (geom.Domain().shortside() < 2) {
+            amrex::MLABecLaplacian::Fsmooth(level, m, sol, rhs, color);
+            return;
+        }
+        const auto periodic = geom.isPeriodicArray();
+        const auto domain = geom.Domain();
+        const auto h = geom.InvCellSizeArray();
+        const auto b = getBCoeffs(level, m);
+        const amrex::GpuArray<amrex::MultiArray4<const double>, 3> beta{
+            b[0]->const_arrays(), b[1]->const_arrays(), b[2]->const_arrays()};
+        const auto phi = sol.arrays();
+        const auto f = rhs.const_arrays();
+        const auto upper = upper_[m].arrays();
+        const int axis = axis_;
+        const auto step = IntVect::TheDimensionVector(axis);
+
+        amrex::ParallelFor(
+            sol, IntVect(0), [=] AMREX_GPU_DEVICE(int n, int i, int j, int k) noexcept {
+                IntVect cell(i, j, k);
+                const auto& c = upper[n];
+                const int lo = IntVect(amrex::lbound(c))[axis];
+                const int hi = IntVect(amrex::ubound(c))[axis];
+                if (cell[axis] != lo || ((i + j + k - lo + color) & 1)) {
+                    return;
+                }
+
+                const auto& p = phi[n];
+                double previous = 0.0;
+                for (int t = lo; t <= hi; ++t) {
+                    cell[axis] = t;
+                    double diagonal = 0.0;
+                    double value = f[n](cell);
+                    double lower = 0.0;
+                    double next = 0.0;
+                    for (int d = 0; d < 3; ++d) {
+                        const auto e = IntVect::TheDimensionVector(d);
+                        // Homogeneous Neumann ends contribute neither a diagonal nor a neighbor.
+                        if (periodic[d] || cell[d] > domain.smallEnd(d)) {
+                            const double w = beta[d][n](cell) * h[d] * h[d];
+                            diagonal += w;
+                            value += w * p(cell - e);
+                            if (d == axis) {
+                                lower = w;
+                            }
+                        }
+                        if (periodic[d] || cell[d] < domain.bigEnd(d)) {
+                            const double w = beta[d][n](cell + e) * h[d] * h[d];
+                            diagonal += w;
+                            if (d == axis && t < hi) {
+                                next = w;
+                            } else {
+                                value += w * p(cell + e);
+                            }
+                        }
+                    }
+                    // Thomas elimination. Store the modified RHS in place and
+                    // reuse one upper-diagonal field per level for any Box length.
+                    diagonal -= lower * previous;
+                    p(cell) = value / diagonal;
+                    previous = next / diagonal;
+                    c(cell) = previous;
+                }
+                for (int t = hi - 1; t >= lo; --t) {
+                    cell[axis] = t;
+                    p(cell) += c(cell) * p(cell + step);
+                }
+            });
+    }
+
+private:
+    int axis_;
+    mutable amrex::Vector<amrex::MultiFab> upper_;
+};
 
 void coefficients(const Hierarchy& mesh, FaceFields& conductance,
                   amrex::Array<amrex::LinOpBCType, 3>& bc, amrex::Array<amrex::MultiFab, 3>& beta)
@@ -47,6 +173,9 @@ void coefficients(const Hierarchy& mesh, FaceFields& conductance,
                 // MLMG differentiates in logical coordinates twice. Solve
                 // for the integrated flux difference, without a volume factor.
                 coefficient(face) = dx * dx * weight(face);
+                if (!periodic && (face[d] == 0 || face[d] == n)) {
+                    weight(face) = 0.0;
+                }
             });
         }
     }
@@ -59,11 +188,35 @@ void synchronize_fluxes(FaceFields& fluxes, const amrex::Geometry& geom)
     }
 }
 
-std::pair<double, double> assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field,
-                                       double dt, const MaxAndSums& reduction)
+using Weights = amrex::GpuArray<amrex::Array4<const double>, 3>;
+
+// Same integrated -DG stencil as the correction. The prescribed normal flux
+// has zero pressure correction, so never read an exterior pressure there.
+AMREX_GPU_DEVICE inline double initial_residual(const amrex::Array4<const double>& p,
+                                                const Weights& weight, IntVect cell,
+                                                double rhs) noexcept
 {
-    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum> ops;
-    amrex::ReduceData<double, CompensatedSum> data(ops);
+    double applied = 0;
+    for (int d = 0; d < 3; ++d) {
+        const auto step = IntVect::TheDimensionVector(d);
+        const auto lo = weight[d](cell);
+        const auto hi = weight[d](cell + step);
+        if (lo != 0.0) {
+            applied += lo * (p(cell) - p(cell - step));
+        }
+        if (hi != 0.0) {
+            applied += hi * (p(cell) - p(cell + step));
+        }
+    }
+    return finite_magnitude(rhs - applied);
+}
+
+MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt,
+                                const MaxAndSums& reduction, const FaceFields& conductance,
+                                const amrex::MultiFab* previous)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double, CompensatedSum, double> data(ops);
     using Result = decltype(data)::Type;
 
     // MLMG applies -DG. Use the net outward volume flux, without dividing by cell volume.
@@ -72,6 +225,9 @@ std::pair<double, double> assemble_rhs(const FaceFields& fluxes, amrex::MultiFab
         const auto qy = fluxes[1].const_array(it);
         const auto qz = fluxes[2].const_array(it);
         const auto rhs = rhs_field.array(it);
+        const auto p = previous ? previous->const_array(it) : amrex::Array4<const double>{};
+        const Weights weight{conductance[0].const_array(it), conductance[1].const_array(it),
+                             conductance[2].const_array(it)};
 
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
             const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
@@ -80,17 +236,15 @@ std::pair<double, double> assemble_rhs(const FaceFields& fluxes, amrex::MultiFab
 
             const double value = -(flux_x + flux_y + flux_z) / dt;
             rhs(i, j, k) = value;
-            // Map both NaN and infinity to a maximum that cannot be lost by max().
-            const bool valid = amrex::Math::isfinite(value);
-            const double norm = valid ? std::abs(value) : std::numeric_limits<double>::infinity();
+            const double residual = p ? initial_residual(p, weight, {i, j, k}, value) : 0.0;
             // Construct both parts on device. NVCC 11.8 can leave the tuple's
             // correction uninitialized on implicit conversion from double.
-            return {norm, CompensatedSum(valid ? value : 0.0)};
+            return {finite_magnitude(value),
+                    CompensatedSum(amrex::Math::isfinite(value) ? value : 0.0), residual};
         });
     }
     const auto local = data.value(ops);
-    const auto result = reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), 0.0);
-    return {result[0], result[1]};
+    return reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local));
 }
 
 void check_compatibility(double rhs_norm, double sum, amrex::Long cells)
@@ -138,32 +292,43 @@ void correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, const FaceFi
 } // namespace
 
 Projection::Projection(const Hierarchy& mesh)
-    : mesh_(mesh), op_({mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}),
-      rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
+    : mesh_(mesh), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
+    if (mesh.finestLevel() != 0 || mesh.metrics(0).skew()) {
+        throw CollectiveError("projection requires one orthogonal grid");
+    }
+    amrex::LPInfo info;
+    const int axis = configure_coarsening(mesh.metrics(0), info);
+    if (axis >= 0) {
+        op_ = std::make_unique<LineRelaxation>(mesh, axis, info);
+    } else {
+        op_.reset(new amrex::MLABecLaplacian(
+            {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
+    }
     amrex::Array<amrex::LinOpBCType, 3> bc;
     amrex::Array<amrex::MultiFab, 3> beta;
     coefficients(mesh, conductance_, bc, beta);
 
-    op_.setDomainBC(bc, bc);
-    op_.setLevelBC(0, nullptr);
-    op_.setScalars(0.0, 1.0);
-    op_.setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
+    op_->setDomainBC(bc, bc);
+    op_->setLevelBC(0, nullptr);
+    op_->setScalars(0.0, 1.0);
+    op_->setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
 
-    solver_ = std::make_unique<amrex::MLMG>(op_);
+    solver_ = std::make_unique<amrex::MLMG>(*op_);
     solver_->setVerbose(0);
+    solver_->setConvergenceNormType(amrex::MLMGNormType::bnorm);
     solver_->setBottomVerbose(0);
     solver_->setThrowException(true);
-    // The stretched-grid sweep in experiments/channel_projection diverged
-    // with two sweeps per side of the V-cycle at aspect ratios above ten.
-    // Mesh quality is already reduced across all ranks during construction.
-    if (mesh.metrics(0).quality().max_aspect >= 10.0) {
-        solver_->setPreSmooth(12);
-        solver_->setPostSmooth(12);
+    if (axis >= 0) {
+        // Three line sweeps per side gave 9, 10, 10 cycles on the channel
+        // refinement study. See experiments/channel_projection.
+        solver_->setPreSmooth(3);
+        solver_->setPostSmooth(3);
     }
 }
 
-SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)
+SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
+                            const amrex::MultiFab* previous)
 {
     const double dt = options.dt;
     const auto& geom = mesh_.Geom(0);
@@ -171,10 +336,16 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options)
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
-    const auto [rhs_norm, sum] = assemble_rhs(predictor.flux, rhs_, dt, reduction_);
+    const auto [rhs_norm, sum, residual] =
+        assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
 
-    pressure.setVal(0.0);
     check_compatibility(rhs_norm, sum, cells);
+    if (previous && residual < rhs_norm) {
+        amrex::MultiFab::Copy(pressure, *previous, 0, 0, 1, 0);
+        pressure.setBndry(0.0);
+    } else {
+        pressure.setVal(0.0);
+    }
     if (rhs_norm == 0.0) {
         return {};
     }

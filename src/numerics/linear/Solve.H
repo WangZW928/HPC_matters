@@ -8,7 +8,7 @@ struct SolveInfo {
     double relative_residual = 0;
 };
 
-// Zero initial guess. The caller checks compatibility before invoking MLMG.
+// The caller supplies a compatible RHS and an initial guess no worse than zero.
 SolveInfo solve(amrex::MLMG&, amrex::MultiFab&, const amrex::MultiFab&, double rhs_norm,
                 const RunOptions&);
 

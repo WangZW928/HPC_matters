@@ -8,42 +8,52 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
                           std::string_view inlet)
 {
     auto& run = in.run;
-    if (in.refined() || in.grid_format != "analytic" || in.shear != 0.0
-        || in.length != Point{1, 1, 1} || in.origin != Point{} || in.pressure != 0
-        || !in.periodic[0] || in.stretch[0] || in.stretch[2]
-        || (in.periodic[1] && (in.stretch[1] || !in.periodic[2]))
-        || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {
+    const bool restart = !run.restart.empty();
+    const bool analytic = in.grid_format == "analytic";
+    if (in.refined() || (!analytic && in.grid_format != "xyz") || in.shear != 0.0
+        || in.pressure != 0 || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {
         throw std::invalid_argument(
-            "run requires one orthogonal unit grid, nx,ny,nz >= 4, zero initial pressure, periodic x");
+            "run requires one orthogonal grid, nx,ny,nz >= 4, zero initial pressure");
     }
-    if (!in.periodic[1]) {
-        for (int side : {2, 3}) {
+    for (int d = 0; d < 2; ++d) {
+        if (in.periodic[d]) {
+            continue;
+        }
+        for (int side : {2 * d, 2 * d + 1}) {
             const auto& wall = in.boundary[side];
-            if (wall.kind != BoundaryKind::wall || wall.value.velocity != Point{}) {
-                throw std::invalid_argument("run requires stationary y walls");
+            if (wall.kind != BoundaryKind::wall || wall.value.velocity[d] != 0.0) {
+                throw std::invalid_argument("run requires tangential wall velocity");
             }
         }
-    }
-    if (mode == "poiseuille" && !in.periodic[1]) {
-        run.initial = Initial::poiseuille;
-        if (!bulk) {
-            throw std::invalid_argument("avwis.run.bulk requires 1 value(s)");
+        if (!restart && in.velocity[d] != 0.0) {
+            throw std::invalid_argument("incompatible initial velocity");
         }
-        run.bulk = *bulk;
-    } else if (mode == "shear" && in.periodic[1]) {
+    }
+    const bool periodic_unit = analytic && in.periodic == Index{1, 1, 1} && in.origin == Point{}
+                               && in.length == Point{1, 1, 1} && in.stretch == Point{};
+    const bool channel = in.periodic[0] && !in.periodic[1];
+    if (mode == "poiseuille" && channel) {
+        run.initial = Initial::poiseuille;
+    } else if (mode == "shear" && periodic_unit) {
         run.initial = Initial::shear;
-    } else if (mode == "vortex" && in.periodic[1] && in.cells[0] == in.cells[1]) {
+    } else if (mode == "vortex" && periodic_unit && in.cells[0] == in.cells[1]) {
         run.initial = Initial::vortex;
     } else if (mode == "user") {
         run.initial = Initial::user;
     } else if (mode != "uniform") {
         throw std::invalid_argument("unsupported run.initial or periodicity");
     }
-    if (bulk && run.initial != Initial::poiseuille) {
+    // The prescribed sections still use bulk after restart. The initial
+    // profile and constant velocity do not participate in a restored step.
+    if (!in.periodic[2] || (!restart && run.initial == Initial::poiseuille)) {
+        if (!bulk) {
+            throw std::invalid_argument("avwis.run.bulk requires 1 value(s)");
+        }
+        run.bulk = *bulk;
+    } else if (bulk && !restart) {
         throw std::invalid_argument("unexpected avwis.run.bulk");
     }
-    if ((run.initial != Initial::uniform && in.velocity != Point{})
-        || (!in.periodic[1] && in.velocity[1] != 0)) {
+    if (!restart && run.initial != Initial::uniform && in.velocity != Point{}) {
         throw std::invalid_argument("incompatible initial velocity");
     }
     if (!in.periodic[2]) {
@@ -52,7 +62,7 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
         }
         for (int side : {4, 5}) {
             auto& bc = in.boundary[side];
-            if (inlet != "parabolic" || run.initial != Initial::poiseuille
+            if (!channel || inlet != "parabolic" || (!restart && run.initial != Initial::poiseuille)
                 || bc.kind != BoundaryKind::inlet || bc.value.velocity != Point{0, 0, run.bulk}) {
                 throw std::invalid_argument(
                     "run requires paired parabolic z sections with run.bulk");

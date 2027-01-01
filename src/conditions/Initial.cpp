@@ -26,8 +26,11 @@ void initialize_faces(const Hierarchy& mesh, LevelFields& fields, const RunOptio
                     const double z =
                         metrics.axis[2][k] + (d == 2 ? 0.0 : 0.5 * metrics.width(2, face));
                     q(face) = user::initial(d, amrex::RealVect(x, y, z)) * area[d];
+                } else if (kind == Initial::poiseuille) {
+                    // Use the same operation order as the prescribed end faces.
+                    q(face) = d == 2 ? profiles::parabolic(metrics, 1, j) * (bulk * area[d]) : 0.0;
                 } else {
-                    q(face) = profiles::initial(kind, d, x, y, bulk) * area[d];
+                    q(face) = profiles::initial(kind, d, x, y) * area[d];
                 }
             });
         }

@@ -25,7 +25,7 @@ Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::M
             const double v = metrics.volume(p);
             const double net =
                 (qx(i + 1, j, k) - qx(p)) + (qy(i, j + 1, k) - qy(p)) + (qz(i, j, k + 1) - qz(p));
-            return {std::abs(net) / v, net, v * u(p, 2)};
+            return {finite_magnitude(net / v), net, v * u(p, 2)};
         });
     }
     const auto result = data.value(ops);

@@ -14,6 +14,7 @@ struct MetricView {
     using I = amrex::IntVect;
     using Field = amrex::Array4<const double>;
     amrex::GpuArray<const double*, 3> axis{};
+    amrex::IntVect extent{};
     double shear = 0.0;
     Field nodes{};
     Field cells{};
@@ -101,9 +102,11 @@ public:
 
     bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
     MetricView view(const amrex::MFIter& it) const;
+    const amrex::Vector<double>& axis(int d) const { return host_axes_[d]; }
     const MeshQuality& quality() const { return quality_; }
 
 private:
+    amrex::Vector<double> host_axes_[3];
     amrex::Gpu::DeviceVector<double> axes_[3];
     double shear_ = 0.0;
     amrex::MultiFab nodes_;

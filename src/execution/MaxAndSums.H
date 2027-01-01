@@ -1,9 +1,11 @@
 #pragma once
 
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_Math.H>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace avwis {
 
@@ -38,18 +40,25 @@ AMREX_GPU_HOST_DEVICE inline CompensatedSum operator+(CompensatedSum lhs,
     return lhs;
 }
 
-// One collective for a maximum and two sums. Keep the MPI handles for the
+// A NaN can disappear in either the device tree or MPI's max comparison.
+AMREX_GPU_HOST_DEVICE inline double finite_magnitude(double value) noexcept
+{
+    return amrex::Math::isfinite(value) ? std::abs(value) : std::numeric_limits<double>::infinity();
+}
+
+// One collective for a maximum, a compensated sum and a final scalar. Keep the MPI handles for the
 // lifetime of the operator or time loop, entirely inside AMReX initialization.
 class MaxAndSums {
 public:
     using Values = std::array<double, 3>;
 
-    MaxAndSums()
+    enum class Last { sum, maximum };
+    explicit MaxAndSums(Last last = Last::sum) : last_(last)
     {
 #ifdef AMREX_USE_MPI
         MPI_Type_contiguous(4, MPI_DOUBLE, &record_);
         MPI_Type_commit(&record_);
-        MPI_Op_create(combine, 1, &op_);
+        MPI_Op_create(last == Last::sum ? combine<Last::sum> : combine<Last::maximum>, 1, &op_);
 #endif
     }
     ~MaxAndSums()
@@ -64,7 +73,12 @@ public:
 
     Values reduce(double maximum, CompensatedSum first, double second) const
     {
-        std::array<double, 4> values{maximum, first.sum, first.correction, second};
+        // Preserve ReduceOpMax's lowest() identity on ranks without Boxes.
+        const auto checked = [](double x) {
+            return std::isfinite(x) ? x : std::numeric_limits<double>::infinity();
+        };
+        std::array<double, 4> values{checked(maximum), first.sum, first.correction,
+                                     last_ == Last::sum ? second : checked(second)};
 #ifdef AMREX_USE_MPI
         if (amrex::ParallelDescriptor::NProcs() > 1) {
             MPI_Allreduce(MPI_IN_PLACE, values.data(), 1, record_, op_,
@@ -75,10 +89,12 @@ public:
     }
 
 private:
+    Last last_;
 #ifdef AMREX_USE_MPI
     MPI_Datatype record_ = MPI_DATATYPE_NULL;
     MPI_Op op_ = MPI_OP_NULL;
 
+    template <Last last>
     static void combine(void* input, void* output, int* count, MPI_Datatype*) noexcept
     {
         const auto* src = static_cast<const double*>(input);
@@ -89,7 +105,11 @@ private:
             first += CompensatedSum(src[1], src[2]);
             dst[1] = first.sum;
             dst[2] = first.correction;
-            dst[3] += src[3];
+            if constexpr (last == Last::sum) {
+                dst[3] += src[3];
+            } else {
+                dst[3] = std::max(dst[3], src[3]);
+            }
             src += 4;
             dst += 4;
         }

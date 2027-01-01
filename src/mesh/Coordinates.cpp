@@ -222,7 +222,8 @@ Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex:
         constexpr double tau = 6.28318530717958647693;
         for (int d = 0; d < 3; ++d) {
             const int n = geom.Domain().length(d);
-            Values axis(n + 1);
+            auto& axis = host_axes_[d];
+            axis.resize(n + 1);
             for (int i = 0; i <= n; ++i) {
                 if (imported) {
                     const int p = start + (i >> level);
@@ -263,6 +264,7 @@ MetricView Metrics::view(const amrex::MFIter& it) const
         v.shear = shear_;
         for (int d = 0; d < 3; ++d) {
             v.axis[d] = axes_[d].data();
+            v.extent[d] = static_cast<int>(axes_[d].size() - 1);
         }
     }
     return v;

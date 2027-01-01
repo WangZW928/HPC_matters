@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <sstream>
+#include <vector>
 
 namespace avwis {
 namespace {
@@ -112,6 +113,13 @@ std::string metadata(const Inputs& in, bool checkpoint)
     if (run.initial == Initial::user || run.user_source) {
         os << " udf=" << AVWIS_USER_REVISION;
     }
+    if (in.grid_format == "xyz") {
+        os << " grid=xyz";
+    } else if (in.origin != Point{} || in.length != Point{1, 1, 1}) {
+        for (int d = 0; d < 3; ++d) {
+            os << " origin=" << in.origin[d] << " length=" << in.length[d];
+        }
+    }
     for (int d = 0; d < 3; ++d) {
         os << " axis=" << d << " n=" << in.cells[d] << " periodic=" << in.periodic[d]
            << " stretch=" << in.stretch[d] << " velocity=" << in.velocity[d]
@@ -119,7 +127,7 @@ std::string metadata(const Inputs& in, bool checkpoint)
     }
     for (const auto& side : in.boundary) {
         os << " bc=" << static_cast<int>(side.kind)
-           << " parabolic=" << (side.profile == VelocityProfile::parabolic_y)
+           << " parabolic=" << static_cast<int>(side.profile)
            << " pressure=" << side.value.pressure;
         for (const double u : side.value.velocity) {
             os << " u=" << u;
@@ -128,12 +136,51 @@ std::string metadata(const Inputs& in, bool checkpoint)
     return os.str();
 }
 
-void header(hid_t file, const Inputs& in, bool writing, bool checkpoint, Clock& clock)
+// Keep v2 provenance on disk. Only data that affect subsequent steps belong
+// in the comparison. Prescribed velocities are separate "u=" boundary fields.
+std::string continuation(const std::string& metadata, bool user_source)
+{
+    std::istringstream stream(metadata);
+    std::string key;
+    for (std::string token; stream >> token;) {
+        if (token.rfind("initial=", 0) == 0 || token.rfind("bulk=", 0) == 0
+            || token.rfind("velocity=", 0) == 0 || (!user_source && token.rfind("udf=", 0) == 0)) {
+            continue;
+        }
+        key += " " + token;
+    }
+    return key;
+}
+
+void header(hid_t file, const Hierarchy& mesh, const Inputs& in, bool writing, bool checkpoint,
+            Clock& clock)
 {
     const auto expected = metadata(in, checkpoint);
     auto actual = expected;
+    if (!writing) {
+        Handle data(H5Dopen2(file, "metadata", H5P_DEFAULT), H5Dclose);
+        require_all(data >= 0, "metadata");
+        Handle space(H5Dget_space(data), H5Sclose);
+        const auto length = space >= 0 ? H5Sget_simple_extent_npoints(space) : -1;
+        require_all(length > 0 && length <= 16384, "metadata size");
+        actual.resize(length);
+    }
     record(file, "metadata", H5T_STD_U8LE, H5T_NATIVE_UCHAR, actual.data(), actual.size(), writing);
-    require_all(actual == expected, "metadata mismatch");
+    if (!writing) {
+        require_all(
+            continuation(actual, in.run.user_source) == continuation(expected, in.run.user_source),
+            "metadata mismatch");
+    }
+    if (in.grid_format == "xyz") {
+        const char* names[]{"x_nodes", "y_nodes", "z_nodes"};
+        for (int d = 0; d < 3; ++d) {
+            const auto& axis = mesh.metrics(0).axis(d);
+            auto nodes = axis;
+            record(file, names[d], H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, nodes.data(), nodes.size(),
+                   writing);
+            require_all(nodes == axis, "coordinate mismatch");
+        }
+    }
     double times[]{double(clock.step), clock.time, clock.dt, clock.pressure_time};
     record(file, "clock", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, times, 4, writing);
     if (!writing) {
@@ -152,13 +199,6 @@ Shape kji(const amrex::IntVect& v)
     return {hsize_t(v[2]), hsize_t(v[1]), hsize_t(v[0])};
 }
 
-bool select(hid_t space, const amrex::IntVect& start, const Shape& count)
-{
-    return H5Sselect_hyperslab(
-               space, H5S_SELECT_SET, kji(start).data(), nullptr, count.data(), nullptr)
-           >= 0;
-}
-
 // A layout-independent check over the unique points in the file. Include the
 // global offset, so exchanging two equally sized subdomains changes the sum.
 std::uint64_t contribution(double value, std::uint64_t offset)
@@ -168,127 +208,148 @@ std::uint64_t contribution(double value, std::uint64_t offset)
     return bits * (2 * offset + 1) + (bits >> 32) * (offset + 1);
 }
 
-// All ranks call H5Dread or H5Dwrite the same number of times per dataset.
-// A rank that runs out of Boxes (or detects a local error) drains the remaining
-// calls with empty selections before the collective error check.
+// Each file point has one owner, including shared and periodic faces.
+amrex::Box owned_box(amrex::Box box, const amrex::Box& domain, int face, bool periodic)
+{
+    if (face >= 0 && (periodic || box.bigEnd(face) != domain.bigEnd(face))) {
+        box.growHi(face, -1);
+    }
+    return box;
+}
+
+struct Row {
+    amrex::Long file;
+    std::size_t order;
+    int length;
+};
+
 class FieldTransfer {
 public:
-    FieldTransfer()
-        : dxpl_(H5Pcreate(H5P_DATASET_XFER), H5Pclose), empty_(H5Screate(H5S_SCALAR), H5Sclose)
+    FieldTransfer() : dxpl_(H5Pcreate(H5P_DATASET_XFER), H5Pclose)
     {
-        require_all(dxpl_ >= 0 && empty_ >= 0 && H5Sselect_none(empty_) >= 0, "field transfer");
+        require_all(dxpl_ >= 0, "field transfer");
 #ifdef AMREX_USE_MPI
         require_all(H5Pset_dxpl_mpio(dxpl_, H5FD_MPIO_COLLECTIVE) >= 0, "collective I/O");
 #endif
     }
 
-    void begin(const amrex::MultiFab& values, int periodic_face, const amrex::Box& domain)
+    void select(hid_t space, const amrex::MultiFab& values, const amrex::Box& domain, int face,
+                bool periodic)
     {
-        remaining_ = values.local_size();
-        if (periodic_face >= 0) {
-            for (int index : values.IndexArray()) {
-                if (values.boxArray()[index].bigEnd(periodic_face) > domain.bigEnd(periodic_face)) {
-                    ++remaining_;
+        bool ok = H5Sselect_none(space) >= 0;
+        rows_.clear();
+        constexpr Shape one{1, 1, 1};
+        for (amrex::MFIter it(values); it.isValid(); ++it) {
+            const auto box = owned_box(it.validbox(), domain, face, periodic);
+            const auto start = kji(box.smallEnd());
+            const auto block = kji(box.length());
+            ok = ok
+                 && H5Sselect_hyperslab(
+                        space, H5S_SELECT_OR, start.data(), nullptr, one.data(), block.data())
+                        >= 0;
+            for (int k = box.smallEnd(2); k <= box.bigEnd(2); ++k) {
+                for (int j = box.smallEnd(1); j <= box.bigEnd(1); ++j) {
+                    const amrex::IntVect first(box.smallEnd(0), j, k);
+                    rows_.push_back({domain.index(first), rows_.size(), box.length(0)});
                 }
             }
         }
-        pd::ReduceIntMax(remaining_);
-    }
-
-    bool transfer(hid_t data, hid_t memory, hid_t space, const double* src, double* dst)
-    {
-        --remaining_;
-        return src ? H5Dwrite(data, H5T_NATIVE_DOUBLE, memory, space, dxpl_, src) >= 0
-                   : H5Dread(data, H5T_NATIVE_DOUBLE, memory, space, dxpl_, dst) >= 0;
-    }
-
-    bool finish(hid_t data, hid_t space, bool writing)
-    {
-        double unused = 0.0;
-        bool ok = H5Sselect_none(space) >= 0;
-        while (remaining_ > 0) {
-            ok = transfer(data, empty_, space, writing ? &unused : nullptr, &unused) && ok;
+        // HDF5 traverses the union in global k,j,i order, not Box order.
+        std::sort(rows_.begin(), rows_.end(), [](const Row& a, const Row& b) {
+            return a.file < b.file;
+        });
+        offsets_.resize(rows_.size());
+        size_ = 0;
+        for (const auto& row : rows_) {
+            offsets_[row.order] = size_;
+            size_ += row.length;
         }
-        return ok;
+        require_all(
+            ok && H5Sget_select_npoints(space) == static_cast<hssize_t>(size_), "field selection");
+        packed_.resize(std::max<hsize_t>(1, size_));
     }
 
-    amrex::Gpu::PinnedVector<double> buffer;
+    void transfer(hid_t data, hid_t space, bool writing)
+    {
+        const hsize_t capacity = packed_.size();
+        Handle memory(H5Screate_simple(1, &capacity, nullptr), H5Sclose);
+        require_all(memory >= 0 && (size_ || H5Sselect_none(memory) >= 0), "field memory");
+        const auto status =
+            writing ? H5Dwrite(data, H5T_NATIVE_DOUBLE, memory, space, dxpl_, packed_.data())
+                    : H5Dread(data, H5T_NATIVE_DOUBLE, memory, space, dxpl_, packed_.data());
+        require_all(status >= 0, "field transfer");
+    }
+
+    void copy(const amrex::MultiFab& values, amrex::MultiFab* dst, int component,
+              const amrex::Box& domain, int face, bool periodic)
+    {
+        std::size_t row = 0;
+        for (amrex::MFIter it(values); it.isValid(); ++it) {
+            const auto box = owned_box(it.validbox(), domain, face, periodic);
+            const auto storage = it.fabbox();
+#ifdef AMREX_USE_GPU
+            buffer_.resize(storage.numPts());
+            if (!dst) {
+                amrex::Gpu::dtoh_memcpy(
+                    buffer_.data(), values[it].dataPtr(component), buffer_.size() * sizeof(double));
+            }
+            const auto* input = buffer_.data();
+            auto* output = buffer_.data();
+#else
+            const auto* input = values[it].dataPtr(component);
+            auto* output = dst ? (*dst)[it].dataPtr(component) : nullptr;
+#endif
+            if (dst) {
+                std::fill_n(output, storage.numPts(), 0.0);
+            }
+            for (int k = box.smallEnd(2); k <= box.bigEnd(2); ++k) {
+                for (int j = box.smallEnd(1); j <= box.bigEnd(1); ++j) {
+                    const auto start = storage.index(amrex::IntVect(box.smallEnd(0), j, k));
+                    auto* packed = packed_.data() + offsets_[row++];
+                    if (dst) {
+                        std::copy_n(packed, box.length(0), output + start);
+                    } else {
+                        std::copy_n(input + start, box.length(0), packed);
+                    }
+                }
+            }
+#ifdef AMREX_USE_GPU
+            if (dst) {
+                amrex::Gpu::htod_memcpy(
+                    (*dst)[it].dataPtr(component), output, buffer_.size() * sizeof(double));
+            }
+#endif
+        }
+    }
+
+    std::uint64_t checksum() const
+    {
+        std::uint64_t sum = 0;
+        bool ok = true;
+        const auto* value = packed_.data();
+        for (const auto& row : rows_) {
+            for (int i = 0; i < row.length; ++i, ++value) {
+                ok = ok && std::isfinite(*value);
+                sum += contribution(*value, row.file + i);
+            }
+        }
+        require_all(ok, "invalid field or transfer failure");
+#ifdef AMREX_USE_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_UINT64_T, MPI_SUM, pd::Communicator());
+#endif
+        return sum;
+    }
 
 private:
     Handle dxpl_;
-    Handle empty_;
-    int remaining_ = 0;
+    hsize_t size_ = 0;
+    std::vector<Row> rows_;
+    std::vector<hsize_t> offsets_;
+    std::vector<double> packed_;
+#ifdef AMREX_USE_GPU
+    amrex::Gpu::PinnedVector<double> buffer_;
+#endif
 };
-
-bool transfer_box(hid_t data, hid_t space, const amrex::Box& box, const amrex::Box& storage,
-                  const amrex::Box& domain, const amrex::Box& owned, const double* src, double* dst,
-                  std::uint64_t& sum, FieldTransfer& io)
-{
-    const auto shape = kji(storage.length());
-    Handle memory(H5Screate_simple(3, shape.data(), nullptr), H5Sclose);
-    if (memory < 0) {
-        return false;
-    }
-    // Host fields already have the memory layout of the HDF5 selection.
-    // Only GPU builds stage the current Box, reusing capacity across Boxes.
-#ifdef AMREX_USE_GPU
-    auto& buffer = io.buffer;
-    buffer.resize(storage.numPts());
-    if (src) {
-        amrex::Gpu::dtoh_memcpy(buffer.data(), src, buffer.size() * sizeof(double));
-    } else {
-        // The hyperslab fills valid points only. Never restore stale halo bytes.
-        std::fill_n(buffer.data(), buffer.size(), 0.0);
-    }
-    const double* host = buffer.data();
-    double* target = buffer.data();
-#else
-    const double* host = src ? src : dst;
-    double* target = dst;
-#endif
-    const auto region = box & domain;
-    const auto count = kji(region.length());
-    if (!select(memory, region.smallEnd() - storage.smallEnd(), count)
-        || !select(space, region.smallEnd(), count)) {
-        return false;
-    }
-    if (!io.transfer(data, memory, space, src ? host : nullptr, target)) {
-        return false;
-    }
-    for (int k = owned.smallEnd(2); k <= owned.bigEnd(2); ++k) {
-        for (int j = owned.smallEnd(1); j <= owned.bigEnd(1); ++j) {
-            for (int i = owned.smallEnd(0); i <= owned.bigEnd(0); ++i) {
-                const amrex::IntVect cell(i, j, k);
-                const double value = host[storage.index(cell)];
-                if (!std::isfinite(value)) {
-                    return false;
-                }
-                sum += contribution(value, domain.index(cell));
-            }
-        }
-    }
-    if (dst) {
-        // Periodic upper faces are aliases of the plane at index zero.
-        for (int d = 0; d < 3; ++d) {
-            if (box.bigEnd(d) > domain.bigEnd(d)) {
-                auto plane = box;
-                plane.setSmall(d, box.bigEnd(d));
-                auto lo = plane.smallEnd();
-                lo[d] = 0;
-                const auto slab = kji(plane.length());
-                if (!select(memory, plane.smallEnd() - storage.smallEnd(), slab)
-                    || !select(space, lo, slab)
-                    || !io.transfer(data, memory, space, nullptr, target)) {
-                    return false;
-                }
-            }
-        }
-#ifdef AMREX_USE_GPU
-        amrex::Gpu::htod_memcpy(dst, target, buffer.size() * sizeof(double));
-#endif
-    }
-    return true;
-}
 
 std::uint64_t field(FieldTransfer& io, hid_t file, const char* name, const amrex::Geometry& geom,
                     const amrex::MultiFab* src, amrex::MultiFab* dst, int face = -1,
@@ -296,10 +357,11 @@ std::uint64_t field(FieldTransfer& io, hid_t file, const char* name, const amrex
 {
     const bool writing = src != nullptr;
     const auto& values = writing ? *src : *dst;
+    const bool periodic = face >= 0 && geom.isPeriodic(face);
     auto domain = geom.Domain();
     if (face >= 0) {
         domain.surroundingNodes(face);
-        if (geom.isPeriodic(face)) {
+        if (periodic) {
             domain.growHi(face, -1);
         }
     }
@@ -307,29 +369,21 @@ std::uint64_t field(FieldTransfer& io, hid_t file, const char* name, const amrex
     Handle data(dataset(file, name, H5T_IEEE_F64LE, 3, shape.data(), writing), H5Dclose);
     Handle space(H5Dget_space(data), H5Sclose);
     require_all(space >= 0, "field space");
-    std::uint64_t sum = 0;
-    bool ok = true;
-    const bool read_aliases = !writing && face >= 0 && geom.isPeriodic(face);
-    io.begin(values, read_aliases ? face : -1, domain);
-    for (amrex::MFIter it(values); it.isValid(); ++it) {
-        auto owned = it.validbox();
-        // Assign each low face to its cell, plus the physical high boundary.
-        if (face >= 0 && (geom.isPeriodic(face) || owned.bigEnd(face) != domain.bigEnd(face))) {
-            owned.growHi(face, -1);
-        }
-        const double* input = writing ? (*src)[it].dataPtr(component) : nullptr;
-        double* output = writing ? nullptr : (*dst)[it].dataPtr(component);
-        if (!transfer_box(data, space, writing ? owned : it.validbox(), it.fabbox(), domain, owned,
-                          input, output, sum, io)) {
-            ok = false;
-            break;
+    io.select(space, values, domain, face, periodic);
+    if (writing) {
+        io.copy(values, nullptr, component, domain, face, periodic);
+    }
+    io.transfer(data, space, writing);
+    require_all(data.close(), "field close");
+    const auto sum = io.checksum();
+    if (!writing) {
+        io.copy(values, dst, component, domain, face, periodic);
+        if (face >= 0) {
+            // Nonowners were zeroed. Reconstruct both interior and periodic
+            // aliases from the unique valid contribution, excluding ghosts.
+            dst->SumBoundary(0, 1, amrex::IntVect(0), amrex::IntVect(0), geom.periodicity());
         }
     }
-    require_all(io.finish(data, space, writing) && ok, "invalid field or transfer failure");
-    require_all(data.close(), "field close");
-#ifdef AMREX_USE_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_UINT64_T, MPI_SUM, pd::Communicator());
-#endif
     return sum;
 }
 
@@ -369,7 +423,7 @@ void save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in
     amrex::BroadcastString(tmp, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
     Handle file(open_file(tmp, true), H5Fclose);
     try {
-        header(file, in, true, checkpoint, clock);
+        header(file, mesh, in, true, checkpoint, clock);
         FieldTransfer io;
         primary(io, file, mesh.Geom(0), clock, &state.current().level(0), nullptr);
         if (!checkpoint) {
@@ -403,7 +457,7 @@ void save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in
 void load_checkpoint(const Hierarchy& mesh, LevelFields& fields, Clock& clock, const Inputs& in)
 {
     Handle file(open_file(in.run.restart, false), H5Fclose);
-    header(file, in, false, true, clock);
+    header(file, mesh, in, false, true, clock);
     FieldTransfer io;
     primary(io, file, mesh.Geom(0), clock, nullptr, &fields);
     require_all(file.close(), "file close");
