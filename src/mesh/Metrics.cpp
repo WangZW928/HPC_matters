@@ -208,6 +208,10 @@ void Metrics::initialize(const amrex::BoxArray& boxes, const amrex::Distribution
 {
     if (nodes_.isDefined()) {
         build_mapped(nodes_, cells_, areas_, geom);
+        if (geom.isAllPeriodic()) {
+            // Volume is periodic. Physical center coordinates are not.
+            cells_.FillBoundary(3, 1, geom.periodicity());
+        }
     }
     quality_ = assess(*this, boxes, owners, covered, level);
 }

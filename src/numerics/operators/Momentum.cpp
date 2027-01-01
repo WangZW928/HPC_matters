@@ -1,10 +1,71 @@
 #include "numerics/operators/Momentum.H"
+#include "execution/Collective.H"
 #include "RunProfile.H"
 #include AVWIS_USER_FUNCTIONS
 
 namespace avwis {
 
 using amrex::IntVect;
+
+namespace {
+using amrex::RealVect;
+using Field = MetricView::Field;
+
+bool mapped_grid(const Hierarchy& mesh)
+{
+    if (!mesh.metrics(0).skew()) {
+        return false;
+    }
+    const auto& geom = mesh.Geom(0);
+    if (mesh.finestLevel() != 0 || !geom.isAllPeriodic() || geom.Domain().shortside() < 4) {
+        throw CollectiveError(
+            "mapped momentum requires one periodic level with at least four cells per axis");
+    }
+    return true;
+}
+
+// Integrated positive-face transfer into the low cell. Both neighbors use the
+// same ordering, including at a periodic seam. Only analytic axis indices wrap.
+AMREX_GPU_DEVICE RealVect mapped_transfer(const MetricView& m, Field u, double flux, int d,
+                                          IntVect face, double viscosity) noexcept
+{
+    const auto lo = face - IntVect::TheDimensionVector(d);
+    const auto hi = face;
+    const auto left = MetricView::vector(u, lo);
+    const auto right = MetricView::vector(u, hi);
+    RealVect transfer = (-0.5 * flux) * (left + right);
+    if (viscosity == 0.0) {
+        return transfer;
+    }
+
+    auto l = lo;
+    auto r = hi;
+    if (!m.nodes) {
+        if (lo[d] < 0) {
+            l[d] = m.extent[d] - 1;
+        }
+        if (hi[d] == m.extent[d]) {
+            r[d] = 0;
+        }
+    }
+    const auto area = m.area(d, face);
+    const double vl = m.volume(l);
+    const double vr = m.volume(r);
+    // The rows of the inverse Jacobian convert logical differences to a
+    // Cartesian gradient. Keep all transverse contributions to S dot grad(u).
+    for (int t = 0; t < 3; ++t) {
+        const auto gradient = 0.5 * (m.row(t, l) / vl + m.row(t, r) / vr);
+        const auto e = IntVect::TheDimensionVector(t);
+        const auto delta =
+            t == d ? right - left
+                   : 0.25
+                         * ((MetricView::vector(u, hi + e) - MetricView::vector(u, hi - e))
+                            + (MetricView::vector(u, lo + e) - MetricView::vector(u, lo - e)));
+        transfer += (viscosity * area.dotProduct(gradient)) * delta;
+    }
+    return transfer;
+}
+} // namespace
 
 void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& acceleration,
               const RunOptions& run)
@@ -18,6 +79,7 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
               const Boundary& boundary, double time, amrex::MultiFab& acceleration,
               const RunOptions& run)
 {
+    const bool mapped = mapped_grid(mesh);
     const double viscosity = run.viscosity;
     const bool user_source = run.user_source;
     const amrex::RealVect force(run.force[0], run.force[1], run.force[2]);
@@ -50,6 +112,12 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
 
             for (int d = 0; d < 3; ++d) {
                 const auto step = IntVect::TheDimensionVector(d);
+                if (mapped) {
+                    const auto hi = cell + step;
+                    rhs += mapped_transfer(metrics, u, flux[d](hi), d, hi, viscosity)
+                           - mapped_transfer(metrics, u, flux[d](cell), d, cell, viscosity);
+                    continue;
+                }
                 const double h = metrics.width(d, cell);
                 const auto area = metrics.area(d, cell);
                 for (int sign = -1; sign <= 1; sign += 2) {
@@ -101,6 +169,7 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
 void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields& current,
              LevelFields& next, double dt, double weight)
 {
+    const bool mapped = mapped_grid(mesh);
     for (int d = 0; d < 3; ++d) {
         const auto step = IntVect::TheDimensionVector(d);
         const bool periodic = mesh.Geom(0).isPeriodic(d);
@@ -118,20 +187,28 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
                     return;
                 }
 
-                auto lo = face - step;
-                auto hi = face;
-                if (face[d] == 0) {
-                    lo[d] = n - 1;
-                }
-                if (face[d] == n) {
-                    hi[d] = 0;
-                }
-                const double left_width = metrics.width(d, lo);
-                const double right_width = metrics.width(d, hi);
                 const auto area = metrics.area(d, face);
-                const double change =
-                    dt * area[d] * (right_width * rhs(face - step, d) + left_width * rhs(face, d))
-                    / (left_width + right_width);
+                double change;
+                if (mapped) {
+                    const auto mean =
+                        0.5
+                        * (MetricView::vector(rhs, face - step) + MetricView::vector(rhs, face));
+                    change = dt * area.dotProduct(mean);
+                } else {
+                    auto lo = face - step;
+                    auto hi = face;
+                    if (face[d] == 0) {
+                        lo[d] = n - 1;
+                    }
+                    if (face[d] == n) {
+                        hi[d] = 0;
+                    }
+                    const double left_width = metrics.width(d, lo);
+                    const double right_width = metrics.width(d, hi);
+                    change = dt * area[d]
+                             * (right_width * rhs(face - step, d) + left_width * rhs(face, d))
+                             / (left_width + right_width);
+                }
                 const double base = current_flux(face);
                 // The RHS is complete. Each thread reads only the face it overwrites.
                 predicted_flux(face) =

@@ -9,6 +9,8 @@ AMREX_GPU_HOST_DEVICE inline double wall_gradient(double a, double b, double ua,
     return (b * ua / a - a * ub / b) / (b - a);
 }
 
+// Mapped stencils require one fully periodic level and a complete one-cell
+// velocity halo (including edges). The predictor uses integrated face fluxes.
 void momentum(const Hierarchy&, const FlowState&, amrex::MultiFab&, const RunOptions&);
 void momentum(const Hierarchy&, const LevelFields&, const amrex::MultiFab& velocity,
               const Boundary&, double time, amrex::MultiFab& acceleration, const RunOptions&);
