@@ -189,6 +189,15 @@ void run_simulation(const Inputs& in, std::ostream& report)
     }
 #endif
     Hierarchy mesh(in);
+    if (mesh.metrics(0).has_nodes() && !mesh.Geom(0).isAllPeriodic() && in.velocity != Point{}) {
+        auto initial = in.boundary;
+        for (auto& side : initial) {
+            side.value.velocity = in.velocity;
+        }
+        if (!valid_walls(mesh, initial)) {
+            throw CollectiveError("initial velocity must be tangential to every physical face");
+        }
+    }
     const auto seed = [&](const Hierarchy& hierarchy, int, LevelFields& fields, Clock& clock) {
 #ifdef AVWIS_HDF5
         if (!run.restart.empty()) {

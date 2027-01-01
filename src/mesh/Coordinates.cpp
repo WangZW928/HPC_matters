@@ -214,8 +214,8 @@ Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex:
     if (in.grid_format == "grid" || in.grid_format == "binary") {
         nodes_.define(amrex::convert(boxes, amrex::IntVect::TheNodeVector()), owners, 3, 0);
         distribute(values, geom.Domain(), nodes_);
-        // The periodic momentum stencil needs the volume across each face.
-        cells_.define(boxes, owners, 4, geom.isAllPeriodic() ? 1 : 0);
+        // Mapped fluxes use the volume on both sides of each interior face.
+        cells_.define(boxes, owners, 4, 1);
     } else {
         const bool imported = in.grid_format == "xyz";
         int start = 0;

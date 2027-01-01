@@ -1,9 +1,9 @@
 stage = "research"
 question = "固定步长的单层流场能否共同接受或拒绝一步，并在改变分区后从同一已接受时刻继续？"
-scope = "单层正交解析网格或 xyz 坐标轴，x、y 可周期或设恒定切向壁速，z 周期或通道两端给定同一速度剖面。默认显式 Euler，可选显式中点法或 SSPRK(3,3)，可限制对流 CFL。多阶段方法在末阶段做增量投影。均保存半步零算术均值运动压力。"
+scope = "正交运行和检查点限单层解析网格或 xyz 坐标轴，x、y 可周期或设恒定切向壁速，z 周期或通道两端给定同一速度剖面。默认显式 Euler，可选显式中点法或 SSPRK(3,3)，可限制对流 CFL。多阶段方法在末阶段做增量投影。均保存半步零算术均值运动压力。单块曲线节点的试算范围见 curvilinear_flow。"
 baseline = "保留 649919e 的 Euler 对照。独立核算平板抛物线流量、全周期时变体力积分、固定网格上剪切与周期涡的半离散解，以及中断恢复前后的面流率与压力。"
 reuse = "沿用 FlowState、Box 分区、已有壁面模板和 MLMG。统一试验和运行的时间推进，保留原 --check。"
-non_goals = "不引入旧求解器，不承诺旧文件互读、复合投影、开放出口、非正交离散、多步历史或通用用户函数 ABI。"
+non_goals = "不引入旧求解器，不承诺旧文件互读、复合投影、开放出口、曲线网格续算、多步历史或通用用户函数 ABI。"
 budget = "FP64，串行、MPI、单卡和同节点双卡。通道 8×16/32/64×8 和 512×96×288，周期 16³ 至 64³，顶盖短程 16×16×4。记录最慢进程步时、内存和多重网格通信，性能仅作研究对照。"
 promote_if = "核对独立指标、失败后时钟与未发布文件、换分盒和进程数恢复，并完成接口与成本复核。"
 stop_if = "压力时刻不同、共享面不一致、拒步污染已接受状态或换布局后误差超限时停止并保留对照。"
@@ -25,7 +25,7 @@ inputs = [
     "src/numerics/operators/Momentum.cpp",
     "src/numerics/projection/Projection.H",
     "src/numerics/projection/Projection.cpp",
-    "src/numerics/projection/Shear.cpp",
+    "src/numerics/projection/Tensor.cpp",
     "src/numerics/time/Explicit.H",
     "src/numerics/time/Explicit.cpp",
     "src/simulation/Run.H",

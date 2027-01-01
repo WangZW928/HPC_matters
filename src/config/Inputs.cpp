@@ -178,7 +178,7 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
         scalar(pp, "run.bulk", bulk, true);
     }
     std::string inlet;
-    if (!in.periodic[2]) {
+    if (!in.periodic[2] && in.grid_format != "grid" && in.grid_format != "binary") {
         scalar(pp, "run.inlet", inlet, true);
     }
     configure_conditions(in, mode, has_bulk ? std::optional<double>(bulk) : std::nullopt, inlet);

@@ -18,18 +18,9 @@ AMREX_GPU_HOST_DEVICE double pressure(const MetricView& metrics, IntVect cell) n
     return std::cos(0.25 * c[0]) * std::cos(1.5707963267948966 * c[1]) * std::cos(2.0 * c[2] / 3.0);
 }
 
-void probe(const avwis::Inputs& in, std::ostream& out)
+void inject(const avwis::Inputs& in, const avwis::Hierarchy& mesh, avwis::LevelFields& fields,
+            double dt)
 {
-    if (in.periodic != avwis::Index{1, 0, 1} || in.grid_format != "xyz" || in.refined()
-        || in.boundary[2].kind != avwis::BoundaryKind::wall
-        || in.boundary[3].kind != avwis::BoundaryKind::wall) {
-        throw avwis::CollectiveError("expected a single orthogonal channel");
-    }
-    avwis::Hierarchy mesh(in);
-    avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
-    avwis::RunOptions options;
-    constexpr double dt = 0.0003125;
-    options.dt = dt;
     for (int d = 0; d < 3; ++d) {
         const auto step = IntVect::TheDimensionVector(d);
         const int n = in.cells[d];
@@ -53,14 +44,10 @@ void probe(const avwis::Inputs& in, std::ostream& out)
             });
         }
     }
-    avwis::Projection projection(mesh);
-    amrex::Gpu::streamSynchronizeAll();
-    const double start = amrex::second();
-    const auto result = projection.apply(fields, options);
-    amrex::Gpu::streamSynchronizeAll();
-    double elapsed = amrex::second() - start;
-    amrex::ParallelDescriptor::ReduceRealMax(elapsed);
+}
 
+std::array<double, 3> check(const avwis::Hierarchy& mesh, const avwis::LevelFields& fields)
+{
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax> ops;
     amrex::ReduceData<double, double, double> data(ops);
     using Result = decltype(data)::Type;
@@ -95,15 +82,74 @@ void probe(const avwis::Inputs& in, std::ostream& out)
     const auto values = data.value(ops);
     double errors[]{amrex::get<0>(values), amrex::get<1>(values), amrex::get<2>(values)};
     amrex::ParallelDescriptor::ReduceRealMax(errors, 3);
-    if (!(errors[0] <= 5.e-12 && errors[1] <= 5.e-12 && errors[2] <= 5.e-12
-          && result.iterations > 0)) {
+    if (!(errors[0] <= 5.e-12 && errors[1] <= 5.e-12 && errors[2] <= 5.e-12)) {
         throw avwis::CollectiveError("channel gradient recovery failed");
     }
+    return {errors[0], errors[1], errors[2]};
+}
+
+void probe(const avwis::Inputs& in, std::ostream& out)
+{
+    if (in.periodic != avwis::Index{1, 0, 1} || in.grid_format != "xyz" || in.refined()
+        || in.boundary[2].kind != avwis::BoundaryKind::wall
+        || in.boundary[3].kind != avwis::BoundaryKind::wall) {
+        throw avwis::CollectiveError("expected a single orthogonal channel");
+    }
+    avwis::Hierarchy mesh(in);
+    avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    avwis::RunOptions options;
+    constexpr double dt = 0.0003125;
+    options.dt = dt;
+    inject(in, mesh, fields, dt);
+    avwis::Projection projection(mesh);
+    amrex::Gpu::streamSynchronizeAll();
+    const double start = amrex::second();
+    const auto result = projection.apply(fields, options);
+    amrex::Gpu::streamSynchronizeAll();
+    double elapsed = amrex::second() - start;
+    amrex::ParallelDescriptor::ReduceRealMax(elapsed);
+
+    const auto errors = check(mesh, fields);
+
+    // Keep the same solver and its communication buffers across all retries.
+    avwis::LevelFields trial(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    inject(in, mesh, trial, dt);
+    const auto warm = projection.apply(trial, options, &fields.pressure);
+    check(mesh, trial);
+    for (auto& q : trial.flux) {
+        q.setVal(0.0);
+    }
+    const auto zero = projection.apply(trial, options, &fields.pressure);
+    if (warm.iterations >= result.iterations || zero.iterations != 0
+        || trial.pressure.norm0() != 0.0) {
+        throw avwis::CollectiveError("previous pressure or zero RHS recovery failed");
+    }
+    fields.pressure.mult(-1.0, 0, 1, 1);
+    inject(in, mesh, trial, dt);
+    auto limited = options;
+    limited.max_iter = 1;
+    int rejected = 0;
+    try {
+        projection.apply(trial, limited, &fields.pressure);
+    } catch (const avwis::CollectiveError&) {
+        rejected = 1;
+    }
+    amrex::ParallelDescriptor::ReduceIntMin(rejected);
+    if (!rejected) {
+        throw avwis::CollectiveError("unexpected one-cycle recovery");
+    }
+    const auto retry = projection.apply(trial, options, &fields.pressure);
+    check(mesh, trial);
+    inject(in, mesh, trial, dt);
+    const auto increment = projection.increment(trial, options, fields.pressure);
+    check(mesh, trial);
     out << std::setprecision(17) << " nx=" << in.cells[0] << " ny=" << in.cells[1]
         << " nz=" << in.cells[2] << " max_aspect=" << mesh.metrics(0).quality().max_aspect
         << " iterations=" << result.iterations << " relative_residual=" << result.relative_residual
         << " pressure_error=" << errors[0] << " divergence=" << errors[1]
-        << " face_speed=" << errors[2] << " cold_seconds=" << elapsed;
+        << " warm=" << warm.iterations << " retry=" << retry.iterations
+        << " increment=" << increment.iterations << " face_speed=" << errors[2]
+        << " cold_seconds=" << elapsed;
 }
 
 } // namespace

@@ -1,23 +1,29 @@
 stage = "research"
-question = "斜切坐标下，含交叉项的面压力梯度能否同时恢复全压力、消除梯度流率并保留自由流？"
-scope = "单层、三向周期、均匀解析坐标，x=X+sY。全压力及增量各一次，压力取零算术均值。"
+question = "斜切坐标和外部节点网格上，含交叉项的面压力梯度能否同时恢复全压力、消除梯度流率并保留自由流？"
+scope = "单层全周期均匀斜切，或单块节点网格上的周期方向与给定法向流率壁面。全压力及增量各一次，压力取零算术均值。"
 baseline = "固定快照 mapped_pressure_wave.in 提供剪切与长度，独立傅里叶符号及连续梯度提供数值参照。"
 reuse = "复用单层面流率、相容性检查及 MLMG 对角预条件。对完整通量算子重新计算残差。"
-non_goals = "不开放曲线流场推进，不处理非周期外边界、非均匀斜切、外部节点和多层网格。"
-budget = "FP64，16²、32²、64² 各四层展向单元，串行、双进程及双卡。"
+non_goals = "不处理自由出口、非均匀解析斜切和多层网格。壁面通道的整步检查见 curvilinear_flow。"
+budget = "FP64，16²、32²、64² 各四层展向单元。三维扭曲与波形通道取 16³、24³、32³。串行、双进程及双卡。"
 promote_if = "离散恢复、完整残差、自由流、连续压力波加密和失败退出分别核对后复核。"
 stop_if = "任何共享面出现不一致、残差超限或增量压力被当作全压力时保留失败。"
-review_at = "扩展网格类型或用于动量推进前。"
-decision = "仅供独立压力试验。"
+review_at = "引入开放边界、变密度系数或改变求解路线前。"
+decision = "解析斜切仍独立检查。节点网格的压力算子接入单层研究运行。"
 inputs = [
     "@core",
+    "src/conditions/UserFunctions.H",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
     "src/numerics/projection/Projection.H",
     "src/numerics/projection/Projection.cpp",
-    "src/numerics/projection/Shear.cpp",
+    "src/numerics/projection/Tensor.cpp",
     "src/numerics/linear/Solve.H",
     "src/numerics/linear/Solve.cpp",
     "src/execution/MaxAndSums.H",
     "experiments/mapped_pressure/Probe.cpp",
+    "experiments/mapped_pressure/Nodes.cpp",
+    "tests/integration/check_nodes.py",
+    "tests/integration/check_mapped_momentum.py",
     "experiments/mapped_pressure/inputs",
     "experiments/mapped_pressure/refine.py",
 ]

@@ -61,14 +61,57 @@ int configure_coarsening(const Hierarchy& mesh, amrex::LPInfo& info)
     return d;
 }
 
+#ifdef AMREX_USE_GPU
+// Size the first coarse grid before allocating the solver. Keep the requested
+// flow layout for all physical operators, output and acceptance checks.
+void configure_line_layout(const Hierarchy& mesh, int axis, amrex::LPInfo& info,
+                           amrex::MultiFab& rhs, amrex::MultiFab& pressure)
+{
+    const auto& geom = mesh.Geom(0);
+    const auto& domain = geom.Domain();
+    constexpr int edge = 2 * amrex::LPInfo::getDefaultAgglomerationGridSize();
+    const int ranks = amrex::ParallelDescriptor::NProcs();
+    const auto coarse_cells = domain.numPts() / 8;
+    if (info.do_semicoarsening || info.max_coarsening_level == 0
+        || domain.length(axis) / 2 <= edge / 2 || coarse_cells / ranks < edge * edge * edge) {
+        return;
+    }
+    info.setAgglomerationGridSize(edge);
+    if (ranks == 1 || !domain.coarsenable(2)) {
+        return;
+    }
+
+    // Retain at least two tiles per rank on average at the first coarsening.
+    constexpr int size = 2 * edge;
+    amrex::BoxArray first(amrex::coarsen(domain, 2));
+    first.maxSize(size);
+    if (first.size() < 2 * ranks || mesh.metrics(0).skew() || geom.isPeriodic(axis)
+        || domain.length(axis) > size) {
+        return;
+    }
+    info.setAgglomerationGridSize(size);
+    if (domain.length(axis) <= mesh.maxGridSize(0)[axis]) {
+        return;
+    }
+
+    // Exchange the RHS, optional guess and result once per projection.
+    // A complete strong line then stays on one rank throughout every sweep.
+    amrex::BoxArray boxes(domain);
+    boxes.maxSize(size);
+    const amrex::DistributionMapping owners(boxes);
+    rhs.define(boxes, owners, 1, 0);
+    pressure.define(boxes, owners, 1, 1);
+}
+#endif
+
 // MLMG supplies fresh Box halos before each color. Solve along the dominant
 // axis within a Box, keeping the two end ghosts fixed. Only the smoother
 // changes on each level. MLMG supplies the operator, residual, coarse coefficients and BCs.
 class LineRelaxation final : public amrex::MLABecLaplacian {
 public:
-    LineRelaxation(const Hierarchy& mesh, int axis, const amrex::LPInfo& info)
-        : amrex::MLABecLaplacian(
-              {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}, info),
+    LineRelaxation(const amrex::Geometry& geom, const amrex::MultiFab& layout, int axis,
+                   const amrex::LPInfo& info)
+        : amrex::MLABecLaplacian({geom}, {layout.boxArray()}, {layout.DistributionMap()}, info),
           axis_(axis)
     {
         for (int m = 0; m < NMGLevels(0); ++m) {
@@ -388,8 +431,8 @@ void correct_orthogonal(FaceFields& fluxes, const amrex::MultiFab& phi,
 
 void Projection::correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, double dt) const
 {
-    if (shear_) {
-        shear_->correct(fluxes, phi, dt);
+    if (tensor_) {
+        tensor_->correct(fluxes, phi, dt);
     } else {
         correct_orthogonal(fluxes, phi, conductance_, mesh_.Geom(0), dt);
     }
@@ -401,52 +444,46 @@ Projection::Projection(const Hierarchy& mesh)
     if (mesh.finestLevel() != 0) {
         throw CollectiveError("projection requires a single level");
     }
-    if (mesh.metrics(0).skew()) {
-        const double slope = mesh.metrics(0).affine_shear();
-        if (slope == 0.0 || !mesh.Geom(0).isAllPeriodic()
-            || mesh.Geom(0).Domain().shortside() < 4) {
-            throw CollectiveError("skew projection requires periodic uniform affine shear");
-        }
-        shear_ = std::make_unique<Shear>(mesh, slope);
-    }
+    const auto& metrics = mesh.metrics(0);
     amrex::LPInfo info;
-    const int axis = configure_coarsening(mesh, info);
+    // External nodes have no separable axes for selecting a global line direction.
+    const int axis = metrics.has_nodes() ? -1 : configure_coarsening(mesh, info);
     if (axis >= 0) {
 #ifdef AMREX_USE_GPU
-        const auto& domain = mesh.Geom(0).Domain();
-        constexpr int default_edge = amrex::LPInfo::getDefaultAgglomerationGridSize();
-        // At the first 2:1 coarsening, join adjacent line segments if the
-        // default Box would cut them and each rank still has a full tile
-        // of work on average. Keep the fine layout and semi-coarsening intact.
-        constexpr int edge = 2 * default_edge;
-        const auto coarse_cells = domain.numPts() / 8;
-        if (!info.do_semicoarsening && info.max_coarsening_level > 0
-            && domain.length(axis) / 2 > default_edge
-            && coarse_cells / amrex::ParallelDescriptor::NProcs() >= edge * edge * edge) {
-            info.setAgglomerationGridSize(edge);
-        }
+        configure_line_layout(mesh, axis, info, line_rhs_, line_pressure_);
 #endif
-        op_ = std::make_unique<LineRelaxation>(mesh, axis, info);
+        const auto& layout = line_rhs_.isDefined() ? line_rhs_ : rhs_;
+        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, axis, info);
     } else {
         op_.reset(new amrex::MLABecLaplacian(
             {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
     }
     amrex::Array<amrex::LinOpBCType, 3> bc;
     amrex::Array<amrex::MultiFab, 3> beta;
-    if (shear_) {
-        // The affine tensor is constant. No orthogonal face weights are
-        // needed for either the correction or an initial-residual screen.
-        bc.fill(amrex::LinOpBCType::Periodic);
-        for (int d = 0; d < 3; ++d) {
-            const auto layout = amrex::convert(mesh.boxArray(0), IntVect::TheDimensionVector(d));
-            beta[d].define(layout, mesh.DistributionMap(0), 1, 0);
-            const double dx = mesh.Geom(0).CellSize(d);
-            beta[d].setVal(dx * dx * shear_->weights[d]);
+    if (metrics.skew()) {
+        const auto& geom = mesh.Geom(0);
+        if (geom.Domain().shortside() < 4
+            || (!metrics.has_nodes() && (!geom.isAllPeriodic() || metrics.affine_shear() == 0.0))) {
+            throw CollectiveError(
+                "mapped projection requires nodes or periodic uniform affine shear");
         }
+        for (int d = 0; d < 3; ++d) {
+            bc[d] = geom.isPeriodic(d) ? amrex::LinOpBCType::Periodic : amrex::LinOpBCType::Neumann;
+        }
+        tensor_ = std::make_unique<Tensor>(mesh, beta);
     } else {
         coefficients(mesh, conductance_, bc, beta);
     }
 
+    if (line_rhs_.isDefined()) {
+        for (int d = 0; d < 3; ++d) {
+            const auto layout =
+                amrex::convert(line_rhs_.boxArray(), IntVect::TheDimensionVector(d));
+            amrex::MultiFab packed(layout, line_rhs_.DistributionMap(), 1, 0);
+            packed.ParallelCopy(beta[d]);
+            beta[d] = std::move(packed);
+        }
+    }
     op_->setDomainBC(bc, bc);
     op_->setLevelBC(0, nullptr);
     op_->setScalars(0.0, 1.0);
@@ -480,7 +517,7 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
-    if (shear_) {
+    if (tensor_) {
         // The orthogonal initial-residual screen omits the mixed derivatives.
         previous = nullptr;
     }
@@ -494,6 +531,18 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
             throw CollectiveError("incompatible projection RHS");
         }
     }
+    if (line_rhs_.isDefined() && rhs_norm > 0.0) {
+        line_rhs_.ParallelCopy(rhs_);
+        if (previous && residual < rhs_norm) {
+            line_pressure_.ParallelCopy(*previous);
+            line_pressure_.setBndry(0.0);
+        } else {
+            line_pressure_.setVal(0.0);
+        }
+        const auto result = solve(*solver_, line_pressure_, line_rhs_, rhs_norm, options);
+        pressure.ParallelCopy(line_pressure_);
+        return result;
+    }
     if (previous && residual < rhs_norm) {
         amrex::MultiFab::Copy(pressure, *previous, 0, 0, 1, 0);
         pressure.setBndry(0.0);
@@ -504,8 +553,8 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
         return std::nullopt;
     }
 
-    if (shear_) {
-        return shear_->solve_tensor(
+    if (tensor_) {
+        return tensor_->solve_tensor(
             *solver_, pressure, rhs_, rhs_norm, options, geom.periodicity());
     }
     return solve(*solver_, pressure, rhs_, rhs_norm, options);

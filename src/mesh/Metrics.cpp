@@ -94,12 +94,7 @@ void build_mapped(const amrex::MultiFab& mesh_nodes, amrex::MultiFab& mesh_cells
         amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const IntVect p(i, j, k);
             const RealVect origin = MetricView::vector(nodes, p);
-            RealVect center(0.0);
-            for (int corner = 0; corner < 8; ++corner) {
-                IntVect r(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
-                center += (MetricView::vector(nodes, p + r) - origin) * 0.125;
-            }
-            center += origin;
+            const auto center = MetricView::center_offset(nodes, p, origin) + origin;
             for (int c = 0; c < 3; ++c) {
                 cell(p, c) = center[c];
             }
@@ -201,6 +196,41 @@ MeshQuality assess(const Metrics& metrics, const amrex::BoxArray& boxes,
     return {sum, minimum, maxima[0], maxima[1], maxima[2]};
 }
 
+// Startup inspection still accepts thin Boxes. A wall solve requires both
+// interior centers locally, and distinct positive projected distances.
+bool wall_stencil(const Metrics& metrics, const amrex::MultiFab& cells, const amrex::Geometry& geom)
+{
+    amrex::ReduceOps<amrex::ReduceOpMin> ops;
+    amrex::ReduceData<int> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(cells); it.isValid(); ++it) {
+        const auto m = metrics.view(it);
+        for (int d = 0; d < 3; ++d) {
+            if (geom.isPeriodic(d)) {
+                continue;
+            }
+            for (int inward : {1, -1}) {
+                auto box = amrex::surroundingNodes(it.validbox(), d);
+                const int index = inward > 0 ? 0 : geom.Domain().length(d);
+                if (index < box.smallEnd(d) || index > box.bigEnd(d)) {
+                    continue;
+                }
+                const bool deep = it.validbox().length(d) >= 2;
+                box.setRange(d, index);
+                ops.eval(box, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                    if (!deep) {
+                        return {0};
+                    }
+                    const auto r = m.wall_distances({i, j, k}, d, inward);
+                    return {int(r[0] > 0 && r[1] > r[0] && amrex::Math::isfinite(r[1]))};
+                });
+            }
+        }
+    }
+    int good = amrex::get<0>(data.value(ops));
+    amrex::ParallelDescriptor::ReduceIntMin(good);
+    return good != 0;
+}
 } // namespace
 
 void Metrics::initialize(const amrex::BoxArray& boxes, const amrex::DistributionMapping& owners,
@@ -208,12 +238,13 @@ void Metrics::initialize(const amrex::BoxArray& boxes, const amrex::Distribution
 {
     if (nodes_.isDefined()) {
         build_mapped(nodes_, cells_, areas_, geom);
-        if (geom.isAllPeriodic()) {
-            // Volume is periodic. Physical center coordinates are not.
-            cells_.FillBoundary(3, 1, geom.periodicity());
-        }
+        // Exchange volumes across Box faces, never physical center coordinates.
+        cells_.FillBoundary(3, 1, geom.periodicity());
     }
     quality_ = assess(*this, boxes, owners, covered, level);
+    if (nodes_.isDefined() && !geom.isAllPeriodic()) {
+        wall_stencil_ = wall_stencil(*this, cells_, geom);
+    }
 }
 
 } // namespace avwis

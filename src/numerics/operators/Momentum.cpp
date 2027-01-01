@@ -17,11 +17,32 @@ bool mapped_grid(const Hierarchy& mesh)
         return false;
     }
     const auto& geom = mesh.Geom(0);
-    if (mesh.finestLevel() != 0 || !geom.isAllPeriodic() || geom.Domain().shortside() < 4) {
-        throw CollectiveError(
-            "mapped momentum requires one periodic level with at least four cells per axis");
+    const auto& metrics = mesh.metrics(0);
+    if (mesh.finestLevel() != 0 || geom.Domain().shortside() < 4
+        || (!metrics.has_nodes() && !geom.isAllPeriodic()) || !metrics.valid_wall_stencil()) {
+        throw CollectiveError("mapped momentum requires one level, n >= 4 and valid wall samples");
     }
     return true;
+}
+
+// No transport through a solid wall. The velocity is constant along it,
+// so the normal derivative determines the entire viscous transfer.
+AMREX_GPU_DEVICE RealVect wall_transfer(const MetricView& m, Field u, int d, IntVect face,
+                                        int inward, RealVect speed, double viscosity) noexcept
+{
+    if (viscosity == 0.0) {
+        return RealVect(0.0);
+    }
+    const auto e = IntVect::TheDimensionVector(d);
+    const auto first = inward > 0 ? face : face - e;
+    const auto a = MetricView::vector(u, first) - speed;
+    const auto b = MetricView::vector(u, first + inward * e) - speed;
+    const auto r = m.wall_distances(face, d, inward);
+    RealVect slope;
+    for (int c = 0; c < 3; ++c) {
+        slope[c] = wall_gradient(r[0], r[1], a[c], b[c]);
+    }
+    return (-viscosity * MetricView::norm(m.area(d, face))) * slope;
 }
 
 // Integrated positive-face transfer into the low cell. Both neighbors use the
@@ -54,7 +75,10 @@ AMREX_GPU_DEVICE RealVect mapped_transfer(const MetricView& m, Field u, double f
     // The rows of the inverse Jacobian convert logical differences to a
     // Cartesian gradient. Keep all transverse contributions to S dot grad(u).
     for (int t = 0; t < 3; ++t) {
-        const auto gradient = 0.5 * (m.row(t, l) / vl + m.row(t, r) / vr);
+        // The normal difference spans two half cells. On Cartesian nodes
+        // use the reciprocal of the center distance, even across a width jump.
+        const auto gradient = (t == d && m.nodes) ? (2.0 / (vl + vr)) * area
+                                                  : 0.5 * (m.row(t, l) / vl + m.row(t, r) / vr);
         const auto e = IntVect::TheDimensionVector(t);
         const auto delta =
             t == d ? right - left
@@ -91,6 +115,9 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
     for (int side = 0; side < 6; ++side) {
         const auto& bc = boundary[side];
         wall[side] = bc.kind == BoundaryKind::wall;
+        if (mapped && !periodic[side / 2] && !wall[side]) {
+            throw CollectiveError("mapped momentum requires no-slip walls");
+        }
         const auto& u = bc.value.velocity;
         wall_velocity[side] = amrex::RealVect(u[0], u[1], u[2]);
     }
@@ -114,8 +141,16 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
                 const auto step = IntVect::TheDimensionVector(d);
                 if (mapped) {
                     const auto hi = cell + step;
-                    rhs += mapped_transfer(metrics, u, flux[d](hi), d, hi, viscosity)
-                           - mapped_transfer(metrics, u, flux[d](cell), d, cell, viscosity);
+                    const auto upper =
+                        !periodic[d] && hi[d] == extent[d]
+                            ? wall_transfer(
+                                  metrics, u, d, hi, -1, wall_velocity[2 * d + 1], viscosity)
+                            : mapped_transfer(metrics, u, flux[d](hi), d, hi, viscosity);
+                    const auto lower =
+                        !periodic[d] && cell[d] == 0
+                            ? wall_transfer(metrics, u, d, cell, 1, wall_velocity[2 * d], viscosity)
+                            : -mapped_transfer(metrics, u, flux[d](cell), d, cell, viscosity);
+                    rhs += upper + lower;
                     continue;
                 }
                 const double h = metrics.width(d, cell);
@@ -190,9 +225,16 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
                 const auto area = metrics.area(d, face);
                 double change;
                 if (mapped) {
-                    const auto mean =
-                        0.5
-                        * (MetricView::vector(rhs, face - step) + MetricView::vector(rhs, face));
+                    const auto left = MetricView::vector(rhs, face - step);
+                    const auto right = MetricView::vector(rhs, face);
+                    // Each node cell contributes half its impulse to each adjacent
+                    // dual volume. Uniform affine grids have equal volumes.
+                    auto mean = 0.5 * (left + right);
+                    if (metrics.nodes) {
+                        const double vl = metrics.volume(face - step);
+                        const double vr = metrics.volume(face);
+                        mean = left + (vr / (vl + vr)) * (right - left);
+                    }
                     change = dt * area.dotProduct(mean);
                 } else {
                     auto lo = face - step;

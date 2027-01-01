@@ -4,9 +4,9 @@
 namespace avwis {
 namespace {
 
-const Hierarchy& orthogonal(const Hierarchy& mesh)
+const Hierarchy& step_mesh(const Hierarchy& mesh)
 {
-    if (mesh.metrics(0).skew()) {
+    if (mesh.metrics(0).skew() && !mesh.metrics(0).has_nodes()) {
         throw CollectiveError("momentum requires an orthogonal grid");
     }
     return mesh;
@@ -15,7 +15,7 @@ const Hierarchy& orthogonal(const Hierarchy& mesh)
 } // namespace
 
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run)
-    : mesh_(orthogonal(mesh)), stage_(run), run_(run), projection_(mesh),
+    : mesh_(step_mesh(mesh)), stage_(run), run_(run), projection_(mesh),
       acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1)
 {}
 

@@ -1,5 +1,6 @@
 #include "conditions/Profiles.H"
 #include "conditions/Initial.H"
+#include "execution/Collective.H"
 #include "RunProfile.H"
 #include AVWIS_USER_FUNCTIONS
 
@@ -11,6 +12,9 @@ void initialize_faces(const Hierarchy& mesh, LevelFields& fields, const RunOptio
     const auto bulk = run.bulk;
     if (kind == Initial::uniform) {
         return;
+    }
+    if (mesh.metrics(0).skew()) {
+        throw CollectiveError("nonuniform initial profiles require orthogonal axes");
     }
     for (int d = 0; d < 3; ++d) {
         auto& flux = fields.flux[d];

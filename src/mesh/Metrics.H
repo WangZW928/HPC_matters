@@ -77,6 +77,35 @@ struct MetricView {
         return {0.0, 0.0, a};
     }
 
+    // Average local offsets before adding a potentially large coordinate origin.
+    AMREX_GPU_HOST_DEVICE static V center_offset(Field coords, I p, V origin) noexcept
+    {
+        V offset(0.0);
+        for (int corner = 0; corner < 8; ++corner) {
+            const I r(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+            offset += (vector(coords, p + r) - origin) * 0.125;
+        }
+        return offset;
+    }
+
+    // Normal distances to the first two Cartesian velocity samples.
+    AMREX_GPU_HOST_DEVICE amrex::GpuArray<double, 2> wall_distances(I face, int d,
+                                                                    int inward) const noexcept
+    {
+        const auto a = I::TheDimensionVector((d + 1) % 3);
+        const auto b = I::TheDimensionVector((d + 2) % 3);
+        const auto e = I::TheDimensionVector(d);
+        const auto first = inward > 0 ? face : face - e;
+        const auto origin = node(face);
+        const auto offset = 0.25
+                            * ((node(face + a) - origin) + (node(face + b) - origin)
+                               + (node(face + a + b) - origin));
+        const auto s = area(d, face);
+        const auto n = (double(inward) / norm(s)) * s;
+        return {n.dotProduct(center_offset(nodes, first, origin) - offset),
+                n.dotProduct(center_offset(nodes, first + inward * e, origin) - offset)};
+    }
+
     AMREX_GPU_HOST_DEVICE V row(int d, I p) const noexcept
     {
         return 0.5 * (area(d, p) + area(d, p + I::TheDimensionVector(d)));
@@ -100,6 +129,8 @@ public:
             const amrex::BoxArray& boxes, const amrex::DistributionMapping& owners,
             const amrex::Geometry& geom, const amrex::Box& covered);
 
+    bool valid_wall_stencil() const { return wall_stencil_; }
+    bool has_nodes() const { return nodes_.isDefined(); }
     bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
     double affine_shear() const { return affine_ ? shear_ : 0.0; }
     MetricView view(const amrex::MFIter& it) const;
@@ -111,6 +142,7 @@ private:
     amrex::Gpu::DeviceVector<double> axes_[3];
     double shear_ = 0.0;
     bool affine_ = false;
+    bool wall_stencil_ = true;
     amrex::MultiFab nodes_;
     amrex::MultiFab cells_;
     amrex::MultiFab areas_[3];

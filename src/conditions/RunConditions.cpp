@@ -10,10 +10,28 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
     auto& run = in.run;
     const bool restart = !run.restart.empty();
     const bool analytic = in.grid_format == "analytic";
-    if (in.refined() || (!analytic && in.grid_format != "xyz") || in.shear != 0.0
+    const bool nodes = in.grid_format == "grid" || in.grid_format == "binary";
+    if (in.refined() || (!analytic && !nodes && in.grid_format != "xyz") || in.shear != 0.0
         || in.pressure != 0 || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {
         throw std::invalid_argument(
-            "run requires one orthogonal grid, nx,ny,nz >= 4, zero initial pressure");
+            "run requires one orthogonal grid or node block, nx,ny,nz >= 4, zero initial pressure");
+    }
+    if (nodes) {
+        if (restart || !run.checkpoint.empty()) {
+            throw std::invalid_argument("node grid checkpoints require a coordinate identity");
+        }
+        if (mode != "uniform" || bulk || !inlet.empty()) {
+            throw std::invalid_argument("node grids require uniform initial velocity");
+        }
+        for (int side = 0; side < 6; ++side) {
+            if (!in.periodic[side / 2] && in.boundary[side].kind != BoundaryKind::wall) {
+                throw std::invalid_argument(
+                    "node grids require periodic directions or no-slip walls");
+            }
+        }
+        // Check tangency against the supplied area vectors after reading the nodes.
+        run.initial = Initial::uniform;
+        return;
     }
     for (int d = 0; d < 2; ++d) {
         if (in.periodic[d]) {

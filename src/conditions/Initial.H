@@ -4,7 +4,7 @@
 
 namespace avwis {
 
-// Seed valid faces of a single orthogonal level before boundary synchronization.
+// Leave uniform fluxes intact. Nonuniform profiles require orthogonal axes.
 void initialize_faces(const Hierarchy&, LevelFields&, const RunOptions&);
 
 } // namespace avwis

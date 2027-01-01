@@ -1,17 +1,34 @@
 stage = "research"
 question = "曲线网格上的面输运、黏性通量与中心到面的加速度映射能否同时保持自由流、守恒和二阶精度？"
-scope = "单层全周期，三维光滑扭曲节点或均匀仿射斜切，常黏度。由面流率重构中心速度，核对动量右端和未投影的试算面流率。"
+scope = "单层常黏度。全周期扭曲节点和均匀仿射斜切单独检查动量。单块外部节点可从均匀初场推进，检查周期、静止壁、恒定切向移动壁和快照。"
 baseline = "2b9d441 的 amrex_port/examples/channel.in 确定体力驱动的迁移目标。当前用全周期散度为零的平面波及其解析导数独立验证空间算子。"
 reuse = "复用单块节点读入、面积、体积、速度重构、周期同步和动量入口。保留原有正交壁面模板。"
-non_goals = "尚未核对旧版的壁面通道、场输出或连续时间推进。一般曲线网格尚无配套压力投影，不在 --run 中开放。"
+non_goals = "不承诺旧版通道逐场重现、节点检查点、开口、滑移、多块和多层。"
 budget = "FP64。16³、32³、64³，Box 边长上限 16。串行、单节点双进程 CPU、单卡及双卡。"
 promote_if = "完成曲线压力与动量联合推进、物理边界处理和旧版通道对照，并核对时间层和收支后再复核。"
 stop_if = "面副本不一致、自由流或动量收支超限，或任一被测项失去收敛时保留失败。"
-review_at = "扩展至壁面或一般曲线网格的压力投影前。"
-decision = "只开放独立的空间算子试验。"
+review_at = "开放自由出口、节点检查点或多块耦合前。"
+decision = "允许单块节点在现有研究入口试算，不登记正式支持。"
 inputs = [
     "@core",
     "src/conditions/UserFunctions.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/Initial.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Tensor.cpp",
+    "src/numerics/time/Explicit.H",
+    "src/numerics/time/Explicit.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
+    "experiments/mapped_pressure/Nodes.cpp",
+    "tests/integration/check_nodes.py",
     "src/execution/MaxAndSums.H",
     "src/numerics/operators/Momentum.H",
     "src/numerics/operators/Momentum.cpp",

@@ -115,7 +115,9 @@ std::string metadata(const Inputs& in, bool checkpoint)
     if (run.initial == Initial::user || run.user_source) {
         os << " udf=" << AVWIS_USER_REVISION;
     }
-    if (in.grid_format == "xyz") {
+    if (in.grid_format == "grid" || in.grid_format == "binary") {
+        os << " grid=" << in.grid_format << " reference_length=" << in.reference_length;
+    } else if (in.grid_format == "xyz") {
         os << " grid=xyz";
     } else if (in.origin != Point{} || in.length != Point{1, 1, 1}) {
         for (int d = 0; d < 3; ++d) {

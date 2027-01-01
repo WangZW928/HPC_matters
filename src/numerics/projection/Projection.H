@@ -8,8 +8,8 @@
 
 namespace avwis {
 
-// One orthogonal level or a fully periodic affine shear. Non-periodic normal
-// fluxes must already be prescribed. Shear uses the full pressure stencil.
+// One level. Non-periodic normal fluxes must already be prescribed.
+// On mapped grids the residual and correction include all transverse terms.
 class Projection {
 public:
     explicit Projection(const Hierarchy& mesh);
@@ -25,17 +25,19 @@ public:
     SolveInfo increment(LevelFields& predictor, const RunOptions&, const amrex::MultiFab& base);
 
 private:
-    struct Shear {
-        Shear(const Hierarchy&, double slope);
+    struct Tensor {
+        Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta);
         SolveInfo solve_tensor(amrex::MLMG&, amrex::MultiFab&, const amrex::MultiFab&, double,
                                const RunOptions&, const amrex::Periodicity&);
         void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
 
-        amrex::GpuArray<double, 4> weights;
+        amrex::GpuArray<double, 4> affine{};
+        std::array<amrex::MultiFab, 3> rows;
+        amrex::IntVect walls{0};
         amrex::MultiFab residual;
         amrex::MultiFab correction;
     };
-    std::unique_ptr<Shear> shear_;
+    std::unique_ptr<Tensor> tensor_;
     void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
     // An identically zero RHS needs no solve, halo exchange or flux correction.
     std::optional<SolveInfo> solve_pressure(LevelFields&, const RunOptions&,
@@ -44,6 +46,9 @@ private:
     std::unique_ptr<amrex::MLABecLaplacian> op_;
     std::array<amrex::MultiFab, 3> conductance_;
     amrex::MultiFab rhs_;
+    // Only allocated when the line solve needs a less fragmented layout.
+    amrex::MultiFab line_rhs_;
+    amrex::MultiFab line_pressure_;
     MaxAndSums reduction_{MaxAndSums::Last::maximum};
     std::unique_ptr<amrex::MLMG> solver_;
 };

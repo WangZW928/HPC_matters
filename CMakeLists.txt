@@ -78,7 +78,7 @@ if(AVWIS_RUN OR BUILD_TESTING)
         src/numerics/time/Explicit.cpp
         src/numerics/linear/Solve.cpp
         src/numerics/projection/Projection.cpp
-        src/numerics/projection/Shear.cpp
+        src/numerics/projection/Tensor.cpp
         src/diagnostics/Step.cpp
         src/simulation/Run.cpp)
     set(AVWIS_USER_FUNCTIONS "${CMAKE_CURRENT_SOURCE_DIR}/src/conditions/UserFunctions.H"
@@ -135,6 +135,9 @@ if(BUILD_TESTING)
     add_executable(mapped_momentum experiments/mapped_momentum/Probe.cpp)
     target_link_libraries(mapped_momentum PRIVATE avwis_solver)
     avwis_compile_options(mapped_momentum)
+    add_executable(mapped_nodes experiments/mapped_pressure/Nodes.cpp)
+    target_link_libraries(mapped_nodes PRIVATE avwis_solver)
+    avwis_compile_options(mapped_nodes)
     add_executable(mapped_pressure experiments/mapped_pressure/Probe.cpp)
     target_link_libraries(mapped_pressure PRIVATE avwis_solver)
     avwis_compile_options(mapped_pressure)
@@ -157,10 +160,24 @@ if(BUILD_TESTING)
     target_link_libraries(test_mesh_state PRIVATE avwis_core)
     avwis_compile_options(test_mesh_state)
     find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    set(nodes_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_nodes.py")
+    if(AVWIS_RUN)
+        list(APPEND nodes_command --run)
+    endif()
+    if(AVWIS_HDF5)
+        list(APPEND nodes_command --hdf5)
+    endif()
     set(momentum_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_mapped_momentum.py")
     # More, smaller Boxes exercise seams under instrumented stencil accesses.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         list(APPEND momentum_command --debug)
+        list(APPEND nodes_command --debug)
+    endif()
+    add_test(NAME mapped_nodes COMMAND ${nodes_command} 1 $<TARGET_FILE:mapped_nodes> $<TARGET_FILE:avwis>)
+    if(AMReX_MPI)
+        add_test(NAME mapped_nodes_mpi COMMAND ${nodes_command} 2 $<TARGET_FILE:mapped_nodes>
+            $<TARGET_FILE:avwis> "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+        set_tests_properties(mapped_nodes_mpi PROPERTIES PROCESSORS 2)
     endif()
     add_test(NAME mapped_momentum COMMAND ${momentum_command} 1 $<TARGET_FILE:mapped_momentum>)
     if(AMReX_MPI)
