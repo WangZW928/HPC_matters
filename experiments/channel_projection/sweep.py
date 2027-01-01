@@ -7,14 +7,14 @@ import sys
 import tempfile
 
 
-def check_report(text, shape):
+def check_report(text, shape, ranks=1):
     rows = [line for line in text.splitlines() if line.startswith("AVWiS check ")]
     if len(rows) != 1:
         raise ValueError("expected one projection report")
     fields = rows[0].split()[2:]
     row = dict(field.split("=", 1) for field in fields)
     if (len(row) != len(fields) or row.get("app") != "channel_projection"
-            or row.get("precision") != "fp64" or row.get("ranks") != "1"
+            or row.get("precision") != "fp64" or row.get("ranks") != str(ranks)
             or row.get("backend") not in ("cuda", "serial", "mpi")):
         raise ValueError("unexpected projection report")
     if tuple(int(row[k]) for k in ("nx", "ny", "nz")) != shape:
@@ -25,8 +25,10 @@ def check_report(text, shape):
     first_width = 1 - math.tanh(1.8*(1-2/ny))/math.tanh(1.8)
     if not math.isclose(float(row["max_aspect"]), 8*math.pi/nx/first_width, rel_tol=1e-11):
         raise ValueError("wrong channel stretching")
-    if not 0 < int(row["iterations"]) <= 200:
-        raise ValueError("invalid iteration count")
+    if (not 0 <= int(row.get("warm", -1)) < int(row["iterations"]) <= 200
+            or not 1 <= int(row.get("retry", 0)) <= 200
+            or not 1 <= int(row.get("increment", 0)) <= 200):
+        raise ValueError("invalid cold, warm, retry or incremental iteration count")
     for key, limit in (("relative_residual", 1e-12), ("pressure_error", 5e-12),
                        ("divergence", 5e-12), ("face_speed", 5e-12)):
         if not 0 <= float(row[key]) <= limit:
@@ -50,7 +52,9 @@ def grid(path, nx, ny, nz):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--ranks", type=int, default=1)
     cli.add_argument("executable", type=Path)
+    cli.add_argument("prefix", nargs=argparse.REMAINDER)
     args = cli.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         axes = Path(tmp)/"xyz.dat"
@@ -64,14 +68,14 @@ if __name__ == "__main__":
                               "avwis.bc.ylo = wall\navwis.bc.yhi = wall\n"
                               f"avwis.grid_format = xyz\navwis.grid_file = {axes}\n")
             print("grid", *shape, flush=True)
-            result = subprocess.run([args.executable.resolve(), "--check", inputs],
+            result = subprocess.run([*args.prefix, args.executable.resolve(), "--check", inputs],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             sys.stdout.write(result.stdout)
             if result.returncode:
                 failed.append((shape, result.returncode))
                 continue
             try:
-                check_report(result.stdout, shape)
+                check_report(result.stdout, shape, args.ranks)
             except (KeyError, ValueError) as error:
                 failed.append((shape, str(error)))
         if failed:

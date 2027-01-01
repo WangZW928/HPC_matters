@@ -31,3 +31,27 @@ reference = "64³ 网格上三项加速度相对各自解析参照的最大绝�
 unit = "m/s²"
 op = "<="
 limit = 0.02
+
+[[checks]]
+name = "wall_impulse"
+gate = "implementation"
+reference = "12³ 波形通道两壁同时沿 z 运动。首步体积加权平均速度与壁面离散动量输入的相对误差。"
+unit = "无量纲"
+op = "<="
+limit = 1e-12
+
+[[checks]]
+name = "closed_pressure"
+gate = "verification"
+reference = "封闭曲线域施加恒定体力或时变均匀体力后，单元压力与扣除算术均值的线性静压之间的最大误差。中点法与 RK3 按每步中点的体力计算。"
+unit = "m²/s²"
+op = "<="
+limit = 5e-11
+
+[[checks]]
+name = "column"
+gate = "implementation"
+reference = "三向周期，z 方向格距为 1、1、2、2。施加体积均值为零的分层加速度，投影后面流率绝对值除以面积和时间步长的最大值。"
+unit = "m/s²"
+op = "<="
+limit = 5e-12

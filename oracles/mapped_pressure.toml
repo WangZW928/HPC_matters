@@ -23,3 +23,11 @@ reference = "连续压力波和按投影面积归一的面梯度分别取正负�
 unit = "无量纲"
 op = ">="
 limit = 1.9
+
+[[checks]]
+name = "node_order"
+gate = "verification"
+reference = "三维扭曲节点和波形通道上按 16³、24³、32³ 加密，全压力、增量后全压力及残留面梯度的最大误差取两次加密的最低阶。"
+unit = "无量纲"
+op = ">="
+limit = 1.8

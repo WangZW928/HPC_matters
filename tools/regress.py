@@ -23,7 +23,7 @@ def results(xml, backend, hdf5=False):
         gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
-    required = {"startup_cli", "channel", "projection", "mapped_pressure", "mapped_momentum", *gate.LIVE}
+    required = {"startup_cli", "channel", "projection", "mapped_pressure", "mapped_momentum", "mapped_nodes", *gate.LIVE}
     if hdf5:
         required.update(("runtime", "science", "stability"))
         if backend == "mpi":
@@ -31,7 +31,7 @@ def results(xml, backend, hdf5=False):
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
         required.update(("startup_mismatch", "channel_mpi", "projection_mpi",
-                         "mapped_pressure_mpi", "mapped_momentum_mpi", "boundary_four"))
+                         "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi", "boundary_four"))
     gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
     if backend == "mpi":
         gate.require("AVWiS check app=test_projection backend=mpi ranks=2 "
@@ -64,7 +64,7 @@ def build_and_run(directory, prefix, backend, jobs, hdf5):
     directory.mkdir(parents=True, exist_ok=True)
     xml = directory / "results.xml"
     xml.unlink(missing_ok=True)
-    config = ["cmake", "-S", str(ROOT), "-B", str(directory), "-DBUILD_TESTING=ON",
+    config = ["cmake", "-S", str(ROOT), "-B", str(directory), "-DBUILD_TESTING=ON", "-DAVWIS_RUN=ON",
               "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-Werror",
               "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
               "-DCMAKE_CXX_EXTENSIONS=OFF", f"-DAMReX_DIR={prefix}/lib/cmake/AMReX",

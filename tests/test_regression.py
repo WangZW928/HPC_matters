@@ -18,9 +18,13 @@ class Checks(unittest.TestCase):
         grid = (128, 24, 72)
         line = ("AVWiS check app=channel_projection backend=cuda ranks=1 precision=fp64 "
                 "nx=128 ny=24 nz=72 max_aspect=10.357748604891803 iterations=9 relative_residual=3.3e-13 "
-                "pressure_error=1.1e-14 divergence=1e-15 face_speed=1e-16 cold_seconds=0.08\n")
+                "warm=0 retry=9 increment=9 pressure_error=1.1e-14 divergence=1e-15 face_speed=1e-16 cold_seconds=0.08\n")
         check_report(line, grid)
         for wrong in ("", line * 2, line.replace("channel_projection", "avwis_mesh"),
+                      line.replace("warm=0 ", ""), line.replace("retry=9 ", ""),
+                      line.replace("increment=9 ", ""), line.replace("warm=0", "warm=9"),
+                      line.replace("warm=0", "warm=-1"), line.replace("retry=9", "retry=0"),
+                      line.replace("increment=9", "increment=201"),
                       line.replace("10.357748604891803", "1"),
                       line.replace("nx=128", "nx=256"), line.replace("iterations=9", "iterations=0"),
                       line.replace("1e-15", "nan"), line.replace("1e-16", "1e-5"),
@@ -35,6 +39,7 @@ class Checks(unittest.TestCase):
 <testcase status="run" name="projection"/>
 <testcase status="run" name="mapped_pressure"/>
 <testcase status="run" name="mapped_momentum"/>
+<testcase status="run" name="mapped_nodes"/>
 <testcase status="run" name="startup"><system-out>AVWiS metrics {"serial_checks":24}</system-out></testcase>
 <testcase status="run" name="mesh_state"><system-out>AVWiS metrics {"serial_complete":1}</system-out></testcase>
 <testcase status="run" name="boundary"><system-out>AVWiS metrics {"serial_channels":2}</system-out></testcase>
@@ -48,7 +53,7 @@ class Checks(unittest.TestCase):
             extended = xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in ("science", "stability", "runtime"))
                 + "</testsuite>")
-            for required in ("science", "stability", "mapped_pressure", "mapped_momentum"):
+            for required in ("science", "stability", "mapped_pressure", "mapped_momentum", "mapped_nodes"):
                 path.write_text(extended.replace(f'name="{required}"', 'name="other"'))
                 with self.assertRaisesRegex(ValueError, required):
                     regress.results(path, "serial", hdf5=True)
@@ -57,7 +62,7 @@ class Checks(unittest.TestCase):
                 regress.results(path, "serial")
             mpi = ("startup_mpi", "mesh_state_mpi", "boundary_mpi", "startup_mismatch",
                    "channel_mpi", "boundary_four", "runtime", "runtime_mpi",
-                   "science", "stability", "mapped_pressure_mpi", "mapped_momentum_mpi")
+                   "science", "stability", "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi")
             path.write_text(xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in mpi) + "</testsuite>"))
             with self.assertRaisesRegex(ValueError, "projection_mpi"):
