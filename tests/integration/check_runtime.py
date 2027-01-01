@@ -23,7 +23,7 @@ def run(case, *args, fail=None, single=False, accepted=0):
         return
     if result.returncode or not rows or text.count("AVWiS run ") != 1:
         raise ValueError(text)
-    method = "midpoint" if "avwis.run.integrator=midpoint" in options else "euler"
+    method = next((s.split("=")[1] for s in options if s.startswith("avwis.run.integrator=")), "euler")
     report, = [line for line in text.splitlines() if line.startswith("AVWiS run ")]
     check("integrator="+method in report.split(), report)
     for row in rows:
@@ -56,10 +56,12 @@ def compare(left, right):
         check(np.max(np.abs(div)) * 16**3 <= 5.e-11, left)
 
 
-def check_midpoint(directory):
+def check_multistage(directory, name):
     import h5py
     import numpy as np
-    method = "integrator=midpoint"
+    directory = directory / name
+    directory.mkdir()
+    method = "integrator=" + name
     n = 16
     theta = 2*math.pi/n
     center = (np.arange(n)+.5)*theta
@@ -90,10 +92,11 @@ def check_midpoint(directory):
             errors.append([shear_error, np.max(np.abs(f["qx"][:]*n*n-u)),
                            np.max(np.abs(f["pressure"][:]-p))])
     order = np.log2(np.array(errors[:-1])/np.array(errors[1:]))
-    print("midpoint errors (shear, vortex face speed, pressure)", errors, "orders", order)
-    check(np.all(np.isfinite(order)) and np.all(order > 1.9), (errors, order))
+    print(name, "errors (shear, vortex face speed, pressure)", errors, "orders", order)
+    lower = [2.9, 2.9, 1.9] if name == "rk3" else [1.9]*3
+    check(np.all(np.isfinite(order)) and np.all(order > lower), (errors, order))
 
-    direct = str(directory / "midpoint")
+    direct = str(directory / "direct")
     split = str(directory / "half")
     resume = str(directory / "resume")
     run("vortex", method, "snapshot="+direct)
@@ -102,7 +105,18 @@ def check_midpoint(directory):
     run("vortex", method, restart_path, "avwis.max_grid_size=4", "snapshot="+resume)
     compare(direct+".4.h5", resume+".4.h5")
     run("vortex", restart_path, fail="metadata")
-    # First stage is finite. Only evaluating the source at t=2 overflows.
+    if name == "rk3":
+        run("vortex", "integrator=midpoint", restart_path, fail="metadata")
+        # With this ramp q1 is at rest and q2 exceeds the limit.
+        run("vortex", method, "initial=uniform", "dt=.1", "force=0 0 0", "rate=0 0 40",
+            "max_cfl=.15", "checkpoint="+str(directory / "cfl"), "interval=1",
+            fail="rejected at step=0 advective CFL exceeds run.max_cfl at stage=2")
+        # Here the full-step integral vanishes, but q1 violates the bound.
+        run("vortex", method, "initial=uniform", "dt=.1", "force=0 0 2", "rate=0 0 -40",
+            "steps=1", "max_cfl=.15", "checkpoint="+str(directory / "cfl"),
+            fail="rejected at step=0 advective CFL exceeds run.max_cfl at stage=1")
+        check(not list(directory.glob("cfl*")), directory)
+    # First stage is finite. The following source evaluation overflows.
     reject = directory / "rejected"
     run("vortex", method, "initial=uniform", "dt=4", "force=0 0 0", "rate=0 0 1e308",
         "checkpoint="+str(reject), "interval=1", fail="rejected at step=0")
@@ -247,7 +261,7 @@ for speed in ("-1", "0"):
         "avwis.bc.zhi.velocity=0 0 "+speed, fail="positive bulk")
 
 if not launcher:
-    for key in ("nu=0", "steps=11", "dt=0.01", "force=0 0 1"):
+    for key in ("nu=0", "steps=11", "dt=0.01", "force=0 0 1", "max_cfl=1e-8"):
         result = run_checked([pilot, "--check", str(Path(cases).parent/"laminar_channel"/"periodic"),
                               "avwis.run."+key], timeout=45)
         check(result.returncode == 2 and "unsupported research fixture" in result.stdout, result.stdout)
@@ -256,13 +270,16 @@ rows = run("vortex")
 check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
 run("vortex", "integrator=unknown", fail="run.integrator")
-for row in run("vortex", "integrator=midpoint"):
-    t = int(row["step"])*.001
-    check(abs(float(row["mean_w"]) - (.25*t+t*t)) < 5.e-12, row)
-    check(abs(float(row["pressure_time"]) - (t-.0005)) < 1.e-15, row)
-    check(int(row["iterations"]) > 0, row)
-run("lid", "integrator=midpoint")
-run("inlet", "integrator=midpoint")
+for method in ("midpoint", "rk3"):
+    for row in run("vortex", "integrator="+method, "max_cfl=.05"):
+        t = int(row["step"])*.001
+        check(abs(float(row["mean_w"]) - (.25*t+t*t)) < 5.e-12, row)
+        check(abs(float(row["pressure_time"]) - (t-.0005)) < 1.e-15, row)
+        check(int(row["iterations"]) > 0, row)
+    run("lid", "integrator="+method)
+    run("inlet", "integrator="+method)
+run("vortex", "max_cfl=0", fail="run.max_cfl")
+run("vortex", "max_cfl=.001", fail="advective CFL")
 check([int(r["step"]) for r in run("vortex", "log_interval=3")] == [3, 4], rows)
 run("vortex", "log_interval=0", fail="log_interval")
 run("vortex", "bulk=1", fail="run.bulk")
@@ -291,6 +308,7 @@ with TemporaryDirectory() as tmp:
         check([p.name for p in Path(tmp).iterdir()] == ["last.1.h5"], tmp)
         restart(Path(tmp))
         check_geometry(Path(tmp))
-        check_midpoint(Path(tmp))
+        for method in ("midpoint", "rk3"):
+            check_multistage(Path(tmp), method)
     else:
         run("vortex", "snapshot="+tmp+"/bad", fail="HDF5")

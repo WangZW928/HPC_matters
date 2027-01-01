@@ -1,0 +1,41 @@
+backends = ["serial", "mpi", "cuda"]
+
+[[checks]]
+name = "layout"
+gate = "implementation"
+reference = "第八步比较分盒边长 8 和 16 的三向面流率、中心速度及压力，分别按单位尺度归一化后取最大差。"
+unit = "无量纲"
+op = "<="
+limit = 5e-11
+
+[[checks]]
+name = "steady"
+gate = "verification"
+reference = "t=18 至 19 和 19 至 20，各组全部中心速度的最大绝对变化。"
+unit = "m/s"
+op = "<="
+limit = 1e-5
+
+[[checks]]
+name = "time"
+gate = "verification"
+reference = "32² 上步长减半后两条中心线各采样点的最大速度变化。"
+unit = "m/s"
+op = "<="
+limit = 1e-4
+
+[[checks]]
+name = "ghia"
+gate = "validation"
+reference = "Re=100，64² 网格两条中心线各 15 个内部样本与 Ghia 等表 I、II 的最大绝对差。"
+unit = "m/s"
+op = "<="
+limit = 0.02
+
+[[checks]]
+name = "order"
+gate = "verification"
+reference = "Re=100，参照 Marchi 等表 6 的中心线速度。两个分量各 15 个内部样本，取两次加密中均方根误差的最低阶。"
+unit = "无量纲"
+op = ">="
+limit = 1.5

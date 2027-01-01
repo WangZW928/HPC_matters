@@ -1,0 +1,17 @@
+backends = ["serial", "mpi", "cuda"]
+
+[[checks]]
+name = "divergence"
+gate = "implementation"
+reference = "用周期快照的相邻面流率重算所有控制体的最大绝对散度。"
+unit = "s⁻¹"
+op = "<="
+limit = 5e-11
+
+[[checks]]
+name = "order"
+gate = "verification"
+reference = "固定步长 0.001。两次加密中，两个面速度、半步压力均方根误差和单位质量平均动能绝对误差的最低阶。"
+unit = "无量纲"
+op = ">="
+limit = 1.9

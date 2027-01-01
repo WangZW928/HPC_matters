@@ -1,0 +1,25 @@
+backends = ["serial", "mpi", "cuda"]
+
+[[checks]]
+name = "free_stream"
+gate = "implementation"
+reference = "三档双向斜切上，常量自由流的最大面流率变化除以相应的投影面积和试算步长。"
+unit = "m/s²"
+op = "<="
+limit = 1e-11
+
+[[checks]]
+name = "discrete"
+gate = "verification"
+reference = "离散压力波幅值从 1 切到 −0.5。冷启动和增量投影相对各自瞬时全压力的最大绝对差。"
+unit = "m²/s²"
+op = "<="
+limit = 5e-11
+
+[[checks]]
+name = "order"
+gate = "verification"
+reference = "连续压力波和按投影面积归一的面梯度分别取正负斜切最大误差，两次加密的最低阶。"
+unit = "无量纲"
+op = ">="
+limit = 1.9

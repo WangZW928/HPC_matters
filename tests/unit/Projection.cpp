@@ -1,5 +1,6 @@
 #include "numerics/projection/Projection.H"
 #include "numerics/operators/Momentum.H"
+#include "numerics/time/Explicit.H"
 #include "simulation/Run.H"
 #include "execution/Collective.H"
 #include "diagnostics/Step.H"
@@ -270,12 +271,47 @@ void check_rank_cancellation(double offset)
     expect_rejection(projection, trial, in.run, "incompatible projection RHS");
 }
 
+void check_affine_domain()
+{
+    avwis::Inputs in;
+    in.cells = {16, 16, 4};
+    in.max_grid_size = 8;
+    in.periodic = {1, 1, 1};
+    in.length = {1.125, 1.0, 1.0};
+    in.shear = 0.15;
+    avwis::Hierarchy mesh(in);
+    avwis::Projection projection(mesh);
+    int rejected = 0;
+    try {
+        avwis::ExplicitStepper integrator(mesh, in.run);
+    } catch (const avwis::CollectiveError& error) {
+        rejected = std::string_view(error.what()) == "momentum requires an orthogonal grid";
+    }
+    amrex::ParallelDescriptor::ReduceIntMin(rejected);
+    if (!rejected) {
+        throw avwis::CollectiveError("allowed skew momentum");
+    }
+    in.origin[0] = 0x1p47;
+    avwis::Hierarchy translated(in);
+    rejected = 0;
+    try {
+        avwis::Projection invalid(translated);
+    } catch (const avwis::CollectiveError& error) {
+        rejected =
+            std::string_view(error.what()) == "affine projection requires uniform stored spacing";
+    }
+    amrex::ParallelDescriptor::ReduceIntMin(rejected);
+    if (!rejected) {
+        throw avwis::CollectiveError("allowed quantized shear metrics");
+    }
+}
+
 void check_schedule(avwis::Inputs in)
 {
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh, in);
     const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
-    for (int field = 0; field < (serial ? 3 : 4); ++field) {
+    for (int field = 0; field < (serial ? 3 : 6); ++field) {
         auto test = in;
         if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
             if (field == 0) {
@@ -284,8 +320,12 @@ void check_schedule(avwis::Inputs in)
                 test.run.steps = serial ? -1 : in.run.steps + 1;
             } else if (field == 2) {
                 test.run.log_interval = serial ? 0 : 2;
-            } else {
+            } else if (field == 3) {
                 test.run.integrator = avwis::Integrator::midpoint;
+            } else if (field == 4) {
+                test.run.integrator = avwis::Integrator::rk3;
+            } else {
+                test.run.max_cfl = 0.2;
             }
         }
         int rejected = 0;
@@ -363,6 +403,7 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_rank_cancellation(0.0);
     check_rank_cancellation(1.0);
     check_schedule(in);
+    check_affine_domain();
     check_wall(0);
     check_wall(1);
 }
