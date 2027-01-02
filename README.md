@@ -23,6 +23,8 @@ ctest --test-dir build/check -V -R '^channel$'
 
 ## 运行流场
 
+曲线节点网格另有[开口通道和凸起通道](experiments/warped_channel/open.md)的研究算例。可选均匀或抛物线入口、流量平衡或定压出口。[整步精度与并行测量](experiments/warped_channel/measurements.md)给出网格加密、动量和动能收支、跨节点耗时及显存记录。
+
 启用线性求解器的 AMReX 默认构建 `avwis --run`。先运行[层流通道](cases/laminar_channel/inputs)，再用[全周期涡](cases/runtime/vortex)检查非零压力右端和时变体力。
 
 ```bash
