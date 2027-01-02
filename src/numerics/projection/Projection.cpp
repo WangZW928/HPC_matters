@@ -11,13 +11,18 @@ namespace {
 
 using FaceFields = std::array<amrex::MultiFab, 3>;
 
-// Compare the strongest inverse-square spacing with the combined transverse
-// coupling. Use the actual physical axes, independent of the logical grid.
-int configure_coarsening(const Hierarchy& mesh, amrex::LPInfo& info)
+// For nodes the diagonal conductance scales as V / h_d^2. Compare the
+// three peak couplings, not the extents of a skewed bounding box.
+int configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& peak,
+                         amrex::LPInfo& info)
 {
     const auto& metrics = mesh.metrics(0);
     std::array<double, 3> h{};
     for (int d = 0; d < 3; ++d) {
+        if (metrics.has_nodes()) {
+            h[d] = 1.0 / std::sqrt(peak[d]);
+            continue;
+        }
         const auto& x = metrics.axis(d);
         h[d] = x[1] - x[0];
         for (int i = 2; i < x.size(); ++i) {
@@ -44,15 +49,15 @@ int configure_coarsening(const Hierarchy& mesh, amrex::LPInfo& info)
     if (a * a + b * b >= 1.0) {
         return -1;
     }
-    if (mesh.Geom(0).isPeriodic(d)) {
+    if (metrics.has_nodes() || mesh.Geom(0).isPeriodic(d)) {
         // A line sweep freezes both end ghosts, even when the line closes
-        // on itself. Stop before the transverse spacing exceeds half a
-        // period. See the split periodic lines in experiments/channel_projection.
-        const auto& line = metrics.axis(d);
-        const double half_period = 0.5 * (line.back() - line.front());
+        // on itself. On nodes use the same estimate for split wall lines.
+        // A coarse transverse spacing must fit twice along a strong line.
+        const double span = metrics.has_nodes() ? h[d] * mesh.Geom(0).Domain().length(d)
+                                                : metrics.axis(d).back() - metrics.axis(d).front();
         double spacing = h[weak];
         int depth = 0;
-        while (depth < info.max_coarsening_level && 2.0 * spacing <= half_period) {
+        while (depth < info.max_coarsening_level && 2.0 * spacing <= 0.5 * span) {
             spacing *= 2.0;
             ++depth;
         }
@@ -446,20 +451,9 @@ Projection::Projection(const Hierarchy& mesh)
     }
     const auto& metrics = mesh.metrics(0);
     amrex::LPInfo info;
-    // External nodes have no separable axes for selecting a global line direction.
-    const int axis = metrics.has_nodes() ? -1 : configure_coarsening(mesh, info);
-    if (axis >= 0) {
-#ifdef AMREX_USE_GPU
-        configure_line_layout(mesh, axis, info, line_rhs_, line_pressure_);
-#endif
-        const auto& layout = line_rhs_.isDefined() ? line_rhs_ : rhs_;
-        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, axis, info);
-    } else {
-        op_.reset(new amrex::MLABecLaplacian(
-            {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
-    }
     amrex::Array<amrex::LinOpBCType, 3> bc;
     amrex::Array<amrex::MultiFab, 3> beta;
+    std::array<double, 3> peak{};
     if (metrics.skew()) {
         const auto& geom = mesh.Geom(0);
         if (geom.Domain().shortside() < 4
@@ -470,11 +464,24 @@ Projection::Projection(const Hierarchy& mesh)
         for (int d = 0; d < 3; ++d) {
             bc[d] = geom.isPeriodic(d) ? amrex::LinOpBCType::Periodic : amrex::LinOpBCType::Neumann;
         }
-        tensor_ = std::make_unique<Tensor>(mesh, beta);
+        tensor_ = std::make_unique<Tensor>(mesh, beta, peak);
     } else {
         coefficients(mesh, conductance_, bc, beta);
     }
 
+    const int axis = configure_coarsening(mesh, peak, info);
+    if (axis >= 0) {
+#ifdef AMREX_USE_GPU
+        if (!metrics.has_nodes()) {
+            configure_line_layout(mesh, axis, info, line_rhs_, line_pressure_);
+        }
+#endif
+        const auto& layout = line_rhs_.isDefined() ? line_rhs_ : rhs_;
+        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, axis, info);
+    } else {
+        op_.reset(new amrex::MLABecLaplacian(
+            {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
+    }
     if (line_rhs_.isDefined()) {
         for (int d = 0; d < 3; ++d) {
             const auto layout =
@@ -490,7 +497,7 @@ Projection::Projection(const Hierarchy& mesh)
     op_->setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
 
     if (tensor_) {
-        tensor_->prepare_cycle(*op_);
+        tensor_->prepare_cycle(*op_, axis >= 0 && metrics.has_nodes());
     }
     solver_ = std::make_unique<amrex::MLMG>(*op_);
     solver_->setVerbose(0);
@@ -578,7 +585,7 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
     auto& pressure = predictor.pressure;
     remove_mean_pressure(pressure, geom.Domain().numPts());
     pressure.FillBoundary(geom.periodicity());
-    correct_fluxes(predictor.flux, pressure, options.dt);
+    correct_fluxes(predictor.flux, tensor_ ? tensor_->solution(pressure) : pressure, options.dt);
     return *result;
 }
 
@@ -590,8 +597,10 @@ SolveInfo Projection::increment(LevelFields& predictor, const RunOptions& option
     const auto result = solve_pressure(predictor, options, nullptr);
     auto& delta = predictor.pressure;
     if (result) {
-        delta.FillBoundary(geom.periodicity());
-        correct_fluxes(predictor.flux, delta, options.dt);
+        if (!tensor_) {
+            delta.FillBoundary(geom.periodicity());
+        }
+        correct_fluxes(predictor.flux, tensor_ ? tensor_->solution(delta) : delta, options.dt);
     }
 
     // Reuse the increment storage. The trial refresh will fill the full pressure halos.

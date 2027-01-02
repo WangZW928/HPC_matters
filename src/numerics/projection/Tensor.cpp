@@ -50,8 +50,15 @@ struct Stencil {
     Affine affine;
     amrex::GpuArray<Field, 3> row{};
     IntVect walls;
+    Field low{};
 
     AMREX_GPU_DEVICE double gradient(Field p, int d, IntVect face) const noexcept
+    {
+        const double high = component(p, d, face);
+        return low ? high + component(low, d, face) : high;
+    }
+
+    AMREX_GPU_DEVICE double component(Field p, int d, IntVect face) const noexcept
     {
         if (walls[d] && (face[d] == 0 || face[d] == walls[d])) {
             return 0.0;
@@ -76,9 +83,13 @@ struct Stencil {
     }
 };
 
-Stencil stencil(const amrex::MFIter& it, Affine affine, const Rows& rows, IntVect walls)
+Stencil stencil(const amrex::MFIter& it, const amrex::MultiFab& pressure, Affine affine,
+                const Rows& rows, IntVect walls)
 {
     Stencil result{affine, {}, walls};
+    if (pressure.nComp() == 2) {
+        result.low = pressure.const_array(it, 1);
+    }
     if (rows[0].isDefined()) {
         for (int d = 0; d < 3; ++d) {
             result.row[d] = rows[d].const_array(it);
@@ -94,7 +105,7 @@ double residual_norm(amrex::MultiFab& residual, const amrex::MultiFab& pressure,
     amrex::ReduceData<double> data(ops);
     using Result = decltype(data)::Type;
     for (amrex::MFIter it(residual); it.isValid(); ++it) {
-        const auto g = stencil(it, affine, rows, walls);
+        const auto g = stencil(it, pressure, affine, rows, walls);
         const auto r = residual.array(it);
         const auto b = rhs.const_array(it);
         const auto p = pressure.const_array(it);
@@ -163,7 +174,16 @@ AMREX_GPU_DEVICE Vec tangent(Field edges, IntVect c, int t, int end) noexcept
     return 0.25 * (edge(edges, c - e, t) + 2.0 * edge(edges, c, t) + edge(edges, c + e, t));
 }
 
-void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntVect& walls)
+using Peaks = amrex::GpuTuple<double, double, double>;
+
+AMREX_GPU_DEVICE Peaks coupling(int d, double value, bool valid) noexcept
+{
+    const double weight = valid ? value : std::numeric_limits<double>::infinity();
+    return {d == 0 ? weight : 0., d == 1 ? weight : 0., d == 2 ? weight : 0.};
+}
+
+void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntVect& walls,
+             std::array<double, 3>& peak)
 {
     const auto& metrics = mesh.metrics(0);
     const auto& geom = mesh.Geom(0);
@@ -179,9 +199,8 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
             walls[d] = geom.isPeriodic(d) ? 0 : geom.Domain().length(d);
         }
     }
-    amrex::ReduceOps<amrex::ReduceOpMax> ops;
-    amrex::ReduceData<int> data(ops);
-    using Result = decltype(data)::Type;
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double, double, double> data(ops);
     for (int d = 0; d < 3; ++d) {
         const auto e = IntVect::TheDimensionVector(d);
         const auto layout = amrex::convert(mesh.boxArray(0), e);
@@ -199,7 +218,7 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
             const auto lengths = edges.const_array(it);
             const auto diagonal = beta[d].array(it);
             ops.eval(
-                it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Peaks {
                     const IntVect f(i, j, k);
                     const auto area = m.area(d, f);
                     if (end && (f[d] == 0 || f[d] == end)) {
@@ -207,8 +226,10 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
                             w(f, t) = 0.0;
                         }
                         // Only the Neumann preconditioner needs a boundary coefficient.
-                        diagonal(f) = dx * dx * area.dotProduct(area) / m.volume(f[d] ? f - e : f);
-                        return {int(!(diagonal(f) > 0 && amrex::Math::isfinite(diagonal(f))))};
+                        const double normal = area.dotProduct(area) / m.volume(f[d] ? f - e : f);
+                        diagonal(f) = dx * dx * normal;
+                        return coupling(
+                            d, normal, diagonal(f) > 0 && amrex::Math::isfinite(diagonal(f)));
                     }
                     const auto l = f - e;
                     Vec basis[3];
@@ -220,27 +241,53 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
                     }
                     const double det = basis[0].dotProduct(basis[1].crossProduct(basis[2]));
                     if (!(det > 0 && amrex::Math::isfinite(det))) {
-                        return {1};
+                        return coupling(d, 0.0, false);
                     }
                     for (int t = 0; t < 3; ++t) {
                         const auto cofactor = basis[(t + 1) % 3].crossProduct(basis[(t + 2) % 3]);
                         w(f, t) = area.dotProduct(cofactor) / det;
                     }
                     diagonal(f) = dx * dx * w(f, d);
-                    return {
-                        int(!(diagonal(f) > 0 && amrex::Math::isfinite(diagonal(f))
-                              && amrex::Math::isfinite(w(f, 0)) && amrex::Math::isfinite(w(f, 1))
-                              && amrex::Math::isfinite(w(f, 2))))};
+                    return coupling(d, w(f, d),
+                                    diagonal(f) > 0 && amrex::Math::isfinite(diagonal(f))
+                                        && amrex::Math::isfinite(w(f, 0))
+                                        && amrex::Math::isfinite(w(f, 1))
+                                        && amrex::Math::isfinite(w(f, 2)));
                 });
         }
     }
     if (!metrics.has_nodes()) {
         return;
     }
-    int invalid = amrex::get<0>(data.value(ops));
-    amrex::ParallelDescriptor::ReduceIntMax(invalid);
-    if (invalid) {
-        throw CollectiveError("invalid mapped pressure metric");
+    const auto local = data.value(ops);
+    peak = {amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local)};
+    amrex::ParallelDescriptor::ReduceRealMax(peak.data(), 3);
+    for (double v : peak) {
+        if (!(v > 0. && std::isfinite(v))) {
+            throw CollectiveError("invalid mapped pressure metric");
+        }
+    }
+}
+
+// Keep the roundoff from the pressure update. On thin cells even an
+// ulp in the long-wave pressure can exceed the requested flux residual.
+void accumulate(amrex::MultiFab& pressure, const amrex::MultiFab& correction)
+{
+    if (pressure.nComp() == 1) {
+        amrex::MultiFab::Add(pressure, correction, 0, 0, 1, 0);
+        return;
+    }
+    for (amrex::MFIter it(pressure); it.isValid(); ++it) {
+        const auto p = pressure.array(it);
+        const auto dp = correction.const_array(it);
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            CompensatedSum sum(p(i, j, k, 0));
+            sum += CompensatedSum(dp(i, j, k));
+            CompensatedSum normalized(sum.sum);
+            normalized += CompensatedSum(sum.correction + p(i, j, k, 1));
+            p(i, j, k, 0) = normalized.sum;
+            p(i, j, k, 1) = normalized.correction;
+        });
     }
 }
 
@@ -249,7 +296,7 @@ void correct_tensor(Rows& fluxes, const amrex::MultiFab& phi, double dt, Affine 
 {
     for (int d = 0; d < 3; ++d) {
         for (amrex::MFIter it(fluxes[d]); it.isValid(); ++it) {
-            const auto g = stencil(it, affine, rows, walls);
+            const auto g = stencil(it, phi, affine, rows, walls);
             const auto p = phi.const_array(it);
             const auto q = fluxes[d].array(it);
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
@@ -261,15 +308,15 @@ void correct_tensor(Rows& fluxes, const amrex::MultiFab& phi, double dt, Affine 
 }
 } // namespace
 
-Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta)
-    : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0),
-      correction(mesh.boxArray(0), mesh.DistributionMap(0), 1, 1)
+Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta, std::array<double, 3>& peak)
+    : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
-    prepare(mesh, beta, affine, rows, walls);
+    prepare(mesh, beta, affine, rows, walls, peak);
 }
 
-void Projection::Tensor::prepare_cycle(const amrex::MLABecLaplacian& op)
+void Projection::Tensor::prepare_cycle(const amrex::MLABecLaplacian& op, bool compensated)
 {
+    work.define(residual.boxArray(), residual.DistributionMap(), compensated ? 2 : 1, 1);
     const int bottom = op.NMGLevels(0) - 1;
     // Only use a fixed bottom relaxation on a genuinely small domain.
     if (bottom == 0 || op.Geom(0, bottom).Domain().longside() > 4) {
@@ -328,13 +375,21 @@ void Projection::Tensor::cycle(amrex::MLLinOp& op, int level, amrex::MultiFab& u
     op.smooth(0, level, update, rhs, false, 2);
 }
 
-SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab& pressure,
+SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab& output,
                                            const amrex::MultiFab& rhs, double norm,
                                            const RunOptions& options,
                                            const amrex::Periodicity& periodicity)
 {
     // Defect correction. MLMG inverts only the diagonal metric. Charge all
     // inner cycles to the same budget and check b + DGp against the original b.
+    // The caller supplies a single-component field. With compensation
+    // it holds the correction while both pressure parts travel in one halo.
+    const bool compensated = work.nComp() == 2;
+    auto& pressure = compensated ? work : output;
+    auto& correction = compensated ? output : work;
+    if (compensated) {
+        pressure.setVal(0.);
+    }
     amrex::MultiFab::Copy(residual, rhs, 0, 0, 1, 0);
     double remaining = norm;
     SolveInfo result;
@@ -361,11 +416,11 @@ SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab&
             correction.setVal(0.0);
             const auto step = solve(solver, correction, residual, remaining, inner);
             if (step.iterations == 0) {
-                break;
+                throw CollectiveError("mapped projection inner solve made no progress");
             }
             result.iterations += step.iterations;
         }
-        amrex::MultiFab::Add(pressure, correction, 0, 0, 1, 0);
+        accumulate(pressure, correction);
         pressure.FillBoundary(periodicity);
         const double before = remaining;
         remaining = residual_norm(residual, pressure, rhs, affine, rows, walls);
@@ -373,13 +428,16 @@ SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab&
         use_cycle = use_cycle && remaining < before;
         result.relative_residual = remaining / norm;
         if (!std::isfinite(result.relative_residual)) {
-            break;
+            throw CollectiveError("nonfinite mapped projection residual");
         }
         if (result.relative_residual <= options.rtol) {
+            if (compensated) {
+                amrex::MultiFab::Copy(output, pressure, 0, 0, 1, 0);
+            }
             return result;
         }
     }
-    throw CollectiveError("mapped projection residual outside tolerance");
+    throw CollectiveError("mapped projection iteration limit reached");
 }
 
 void Projection::Tensor::correct(Rows& fluxes, const amrex::MultiFab& phi, double dt) const

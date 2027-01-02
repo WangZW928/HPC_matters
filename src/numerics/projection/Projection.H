@@ -26,7 +26,7 @@ public:
 
 private:
     struct Tensor {
-        Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta);
+        Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta, std::array<double, 3>& peak);
         SolveInfo solve_tensor(amrex::MLMG&, amrex::MultiFab&, const amrex::MultiFab&, double,
                                const RunOptions&, const amrex::Periodicity&);
         void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
@@ -35,7 +35,11 @@ private:
         std::array<amrex::MultiFab, 3> rows;
         amrex::IntVect walls{0};
         amrex::MultiFab residual;
-        amrex::MultiFab correction;
+        amrex::MultiFab work;
+        const amrex::MultiFab& solution(const amrex::MultiFab& pressure) const
+        {
+            return work.nComp() == 2 ? work : pressure;
+        }
 
         struct Transfer {
             amrex::MultiFab defect;
@@ -44,7 +48,7 @@ private:
             amrex::MultiFab local_coarse;
         };
         amrex::Vector<Transfer> transfers;
-        void prepare_cycle(const amrex::MLABecLaplacian&);
+        void prepare_cycle(const amrex::MLABecLaplacian&, bool compensated);
         void cycle(amrex::MLLinOp&, int level, amrex::MultiFab& update, const amrex::MultiFab& rhs);
     };
     std::unique_ptr<Tensor> tensor_;
