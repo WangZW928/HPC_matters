@@ -369,7 +369,7 @@ void check_affine_domain()
     avwis::Projection projection(mesh);
     int rejected = 0;
     try {
-        avwis::ExplicitStepper integrator(mesh, in.run);
+        avwis::ExplicitStepper integrator(mesh, in.run, in.boundary);
     } catch (const avwis::CollectiveError& error) {
         rejected = std::string_view(error.what()) == "momentum requires an orthogonal grid";
     }
@@ -397,7 +397,7 @@ void check_schedule(avwis::Inputs in)
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh, in);
     const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
-    for (int field = 0; field < (serial ? 3 : 6); ++field) {
+    for (int field = 0; field < (serial ? 3 : 12); ++field) {
         auto test = in;
         if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
             if (field == 0) {
@@ -410,8 +410,20 @@ void check_schedule(avwis::Inputs in)
                 test.run.integrator = avwis::Integrator::midpoint;
             } else if (field == 4) {
                 test.run.integrator = avwis::Integrator::rk3;
-            } else {
+            } else if (field == 5) {
                 test.run.max_cfl = 0.2;
+            } else if (field == 6) {
+                test.run.viscosity = in.run.viscosity == 0.0 ? 0.1 : 0.0;
+            } else if (field == 7) {
+                test.run.max_iter = in.run.max_iter == 1 ? 2 : 1;
+            } else if (field == 8) {
+                test.run.rtol *= 0.5;
+            } else if (field == 9) {
+                test.run.div_tol *= 0.5;
+            } else if (field == 10) {
+                test.run.snapshot = "rank-local-snapshot";
+            } else {
+                test.run.checkpoint = "rank-local-checkpoint";
             }
         }
         int rejected = 0;
@@ -462,6 +474,76 @@ void check_wall(int axis)
         throw avwis::CollectiveError("tangential momentum error on wall axis "
                                      + std::to_string(axis) + ": " + std::to_string(error));
     }
+
+    // The same quadratic has face acceleration -1 on the complete dual volume.
+    in.run.steps = 1;
+    in.run.dt = 0.001;
+    avwis::evolve(mesh, state, in);
+    const auto& last = state.current().level(0).flux;
+    const auto& first = state.previous()->level(0).flux;
+    amrex::MultiFab change(last[2].boxArray(), last[2].DistributionMap(), 1, 0);
+    amrex::MultiFab::LinComb(change, 64.0, last[2], 0, -64.0, first[2], 0, 0, 1, 0);
+    change.plus(in.run.dt, 0, 1, 0);
+    if (!(change.norm0() < 1.e-12 && last[axis].norm0() == 0.0)) {
+        throw avwis::CollectiveError("incorrect tangential face diffusion at a moving wall");
+    }
+}
+
+// Each normal pair cancels in the reconstruction, even though the face
+// velocities have unit amplitude. Each of two axes contributes -4/h^2.
+void check_checkerboard(avwis::Integrator method, int x, double dt, double nu)
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 8};
+    in.periodic = {1, 1, 1};
+    in.max_grid_size = 4;
+    in.run.integrator = method;
+    in.run.viscosity = nu;
+    in.run.dt = dt;
+    in.run.steps = 2;
+    const int y = (x + 1) % 3;
+    const auto seed = [=](const avwis::Hierarchy&, int, avwis::LevelFields& fields, avwis::Clock&) {
+        for (int d = 0; d < 3; ++d) {
+            const double amplitude = (d == x ? 1.0 : d == y ? -1.0 : 0.0) / 64.0;
+            auto& flux = fields.flux[d];
+            for (amrex::MFIter it(flux); it.isValid(); ++it) {
+                const auto q = flux.array(it);
+                amrex::ParallelFor(
+                    it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        const amrex::IntVect f(i, j, k);
+                        q(f) = ((f[x] + f[y]) & 1) ? -amplitude : amplitude;
+                    });
+            }
+        }
+    };
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh, {}, 0.0, 1, in.boundary, nullptr, seed);
+    avwis::LevelFields initial(mesh.boxArray(0), mesh.DistributionMap(0), 0);
+    avwis::Clock clock;
+    seed(mesh, 0, initial, clock);
+    avwis::evolve(mesh, state, in);
+
+    const double z = -8.0 * 64.0 * nu * dt;
+    double gain = 1.0 + z;
+    if (method == avwis::Integrator::midpoint) {
+        gain += z * z / 2.0;
+    } else if (method == avwis::Integrator::rk3) {
+        gain += z * z / 2.0 + z * z * z / 6.0;
+    } else if (method == avwis::Integrator::imex) {
+        gain = (1.0 + 0.5 * z) / (1.0 - 0.5 * z);
+    }
+    for (int d = 0; d < 3; ++d) {
+        auto& diff = initial.flux[d];
+        const auto& first = state.previous()->level(0).flux[d];
+        const auto& last = state.current().level(0).flux[d];
+        for (const auto* actual : {&first, &last}) {
+            amrex::MultiFab::LinComb(diff, gain, diff, 0, -1.0, *actual, 0, 0, 1, 0);
+            if (diff.contains_nan() || !(64.0 * diff.norm0() < 5.e-12)) {
+                throw avwis::CollectiveError("incorrect face-mode amplification");
+            }
+            amrex::MultiFab::Copy(diff, *actual, 0, 0, 1, 0);
+        }
+    }
 }
 
 void check(const avwis::Inputs& in, std::ostream&)
@@ -495,6 +577,12 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_mapped_walls();
     check_wall(0);
     check_wall(1);
+    using avwis::Integrator;
+    check_checkerboard(Integrator::euler, 0, 0.001, 0.1);
+    check_checkerboard(Integrator::midpoint, 1, 0.001, 0.1);
+    check_checkerboard(Integrator::rk3, 2, 0.001, 0.1);
+    check_checkerboard(Integrator::imex, 0, 0.08, 0.1);
+    check_checkerboard(Integrator::imex, 1, 0.001, 0.0);
 }
 
 } // namespace

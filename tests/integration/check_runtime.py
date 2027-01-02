@@ -66,11 +66,12 @@ def check_multistage(directory, name):
     center = (np.arange(n)+.5)*theta
     # At fixed mesh spacing compare to the continuous-time discrete modes.
     # Projecting the vortex removes its quadratic advection exactly. The
-    # reconstruction and face interpolation each contribute cos(theta/2).
+    # pressure still contains the center interpolation factors. The face
+    # Laplacian acts on q directly, with no normal averaging in viscosity.
     c2 = math.cos(theta/2)**2
     diffusion = -.04*n*n*math.sin(theta/2)**2
     shear = diffusion - 1j*n*math.sin(theta)
-    decay = 2*diffusion*c2
+    decay = 2*diffusion
     mode = np.cos(2*center)
     pressure = .25*c2*math.cos(theta)*(mode[:, None]+mode[None, :])
     errors = []
