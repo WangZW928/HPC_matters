@@ -18,6 +18,7 @@ using FaceFields = std::array<amrex::MultiFab, 3>;
 struct Lines {
     int axis;
     bool cyclic;
+    bool whole = false;
 };
 
 Lines configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& peak,
@@ -60,7 +61,16 @@ Lines configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& p
         // lines even when the transverse directions also need semicoarsening.
         // Agglomeration can cut them again on the first coarse grid.
         info.setAgglomeration(false);
-        return {d, true};
+        return {d, true, true};
+    }
+    if (!metrics.skew() && mesh.Geom(0).Domain().length(d) > mesh.maxGridSize(0)[d]) {
+        // If neither transverse stencil fits in the wall-to-wall span,
+        // freezing the cut ends dominates relaxation even on small grids.
+        const auto& axis = metrics.axis(d);
+        if (2. * std::min(h[(d + 1) % 3], h[(d + 2) % 3]) >= axis.back() - axis.front()) {
+            info.setAgglomeration(false);
+            return {d, false, true};
+        }
     }
     if (metrics.has_nodes() && levels == 0) {
         // Split wall lines freeze both end ghosts.
@@ -77,9 +87,10 @@ Lines configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& p
     return {d, false};
 }
 
-// Keep every periodic strong line on one rank. Split transversely to
+// Keep every strong line on one rank. Split transversely to
 // retain parallelism even when the flow is stored in a single Box.
-void periodic_layout(const Hierarchy& mesh, int axis, amrex::MultiFab& rhs, amrex::MultiFab& update)
+void whole_line_layout(const Hierarchy& mesh, int axis, amrex::MultiFab& rhs,
+                       amrex::MultiFab& update)
 {
     const auto domain = mesh.Geom(0).Domain();
     IntVect tile = domain.length();
@@ -119,11 +130,12 @@ void configure_line_layout(const Hierarchy& mesh, int axis, amrex::LPInfo& info,
         return;
     }
 
-    // Retain at least two tiles per rank on average at the first coarsening.
+    // A full strong line is preferable to splitting it at every color.
+    // Require capacity for one first-coarse tile per rank.
     constexpr int size = 2 * edge;
     amrex::BoxArray first(amrex::coarsen(domain, 2));
     first.maxSize(size);
-    if (first.size() < 2 * ranks || mesh.metrics(0).skew() || geom.isPeriodic(axis)
+    if (first.size() < ranks || mesh.metrics(0).skew() || geom.isPeriodic(axis)
         || domain.length(axis) > size) {
         return;
     }
@@ -614,11 +626,11 @@ Projection::Projection(const Hierarchy& mesh, const Boundary& boundary)
     const auto lines = configure_coarsening(mesh, peak, info);
     const int axis = lines.axis;
     if (axis >= 0) {
-        if (lines.cyclic) {
-            periodic_layout(mesh, axis, line_rhs_, line_pressure_);
+        if (lines.whole) {
+            whole_line_layout(mesh, axis, line_rhs_, line_pressure_);
         }
 #ifdef AMREX_USE_GPU
-        if (!lines.cyclic && !metrics.has_nodes()) {
+        if (!lines.whole && !metrics.has_nodes()) {
             configure_line_layout(mesh, axis, info, line_rhs_, line_pressure_);
         }
 #endif
@@ -626,8 +638,16 @@ Projection::Projection(const Hierarchy& mesh, const Boundary& boundary)
         op_ = std::make_unique<LineRelaxation>(
             mesh.Geom(0), layout, lines, info, outlet_.has_value());
     } else {
+        amrex::LPInfo point;
+#ifdef AMREX_USE_GPU
+        if (tensor_ && !metrics.has_inlet() && amrex::ParallelDescriptor::NProcs() > 1) {
+            // Gather one level earlier instead of exchanging small halos
+            // after every red and black pass on a distributed coarse grid.
+            point.setAgglomerationGridSize(2 * amrex::LPInfo::getDefaultAgglomerationGridSize());
+        }
+#endif
         op_.reset(new amrex::MLABecLaplacian(
-            {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
+            {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}, point));
     }
     if (line_rhs_.isDefined()) {
         for (int d = 0; d < 3; ++d) {

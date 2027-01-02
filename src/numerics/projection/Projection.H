@@ -46,6 +46,7 @@ private:
         amrex::IntVect walls{0};
         amrex::MultiFab residual;
         amrex::MultiFab work;
+        bool closed;
 #ifndef AMREX_USE_GPU
         // The CPU owner of a thin, uncoarsenable channel can factor the
         // normal part once. Only the complete tensor residual decides success.

@@ -509,7 +509,8 @@ void Projection::predict_centers(const amrex::MultiFab& acceleration, const Leve
 
 Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta, std::array<double, 3>& peak,
                            bool outlet)
-    : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
+    : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0),
+      closed(!mesh.metrics(0).has_inlet())
 {
     prepare(mesh, beta, affine, rows, walls, peak, outlet);
 }
@@ -657,7 +658,16 @@ void Projection::Tensor::cycle(amrex::MLABecLaplacian& op, int level, amrex::Mul
     }
 
     auto& t = transfers[level];
-    const int sweeps = level == 0 && work.nComp() == 1 ? 1 : 2;
+    int sweeps = level == 0 && work.nComp() == 1 ? 1 : 2;
+#ifdef AMREX_USE_GPU
+    // A single coarse Box up to the default GPU agglomeration size is
+    // launch-bound. Retain two sweeps on the newly consolidated level.
+    if (closed && work.nComp() == 1 && op.isSingular(0) && update.boxArray().size() == 1
+        && op.Geom(0, level).Domain().longside()
+               <= amrex::LPInfo::getDefaultAgglomerationGridSize()) {
+        sweeps = 1;
+    }
+#endif
     smooth(true, sweeps);
     op.correctionResidual(0, level, t.defect, update, rhs, amrex::MLLinOp::BCMode::Homogeneous);
     // Coarsen on the fine owners. Reuse the same staging field on the

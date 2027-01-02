@@ -126,7 +126,7 @@ if(AVWIS_RUN)
 endif()
 # Test probes can enter the solver even in a build without --run.
 if(TARGET avwis_solver)
-    set(run_profile "projected-v13-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "projected-v14-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
     set(run_profile "check-only-v4")
 endif()
