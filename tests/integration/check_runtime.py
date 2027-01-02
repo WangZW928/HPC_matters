@@ -270,14 +270,17 @@ rows = run("vortex")
 check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
 run("vortex", "integrator=unknown", fail="run.integrator")
-for method in ("midpoint", "rk3"):
+for method in ("midpoint", "rk3", "imex"):
     for row in run("vortex", "integrator="+method, "max_cfl=.05"):
         t = int(row["step"])*.001
         check(abs(float(row["mean_w"]) - (.25*t+t*t)) < 5.e-12, row)
         check(abs(float(row["pressure_time"]) - (t-.0005)) < 1.e-15, row)
         check(int(row["iterations"]) > 0, row)
     run("lid", "integrator="+method)
-    run("inlet", "integrator="+method)
+    if method == "imex":
+        run("inlet", "integrator=imex", fail="imex requires periodic")
+    else:
+        run("inlet", "integrator="+method)
 run("vortex", "max_cfl=0", fail="run.max_cfl")
 run("vortex", "max_cfl=.001", fail="advective CFL")
 check([int(r["step"]) for r in run("vortex", "log_interval=3")] == [3, 4], rows)
@@ -308,7 +311,7 @@ with TemporaryDirectory() as tmp:
         check([p.name for p in Path(tmp).iterdir()] == ["last.1.h5"], tmp)
         restart(Path(tmp))
         check_geometry(Path(tmp))
-        for method in ("midpoint", "rk3"):
+        for method in ("midpoint", "rk3", "imex"):
             check_multistage(Path(tmp), method)
     else:
         run("vortex", "snapshot="+tmp+"/bad", fail="HDF5")

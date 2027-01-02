@@ -208,7 +208,7 @@ def advance(path, ranks, cmd, hdf5):
         x = (i+.5)/m
         y = (j+.5)/m + .035*np.sin(math.tau*x)*math.cos(math.pi/m)
         z = (k+.5)/m
-        for method in ("midpoint", "rk3"):
+        for method in ("midpoint", "rk3", "imex"):
             prefix = path/("rate-"+method)
             steps(2, "avwis.run.integrator="+method, "avwis.run.force=1 -0.5 0.25",
                   "avwis.run.rate=2 1 -3", "avwis.run.snapshot="+str(prefix), "avwis.run.interval=1")

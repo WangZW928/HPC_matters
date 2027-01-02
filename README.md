@@ -1,6 +1,6 @@
 # AVWiS 逐项迁移
 
-`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [单层研究运行](DEVELOPMENT.md#单层研究运行)已接入 `avwis --run`。可在解析正交网格或 `xyz` 坐标轴上推进流场，按需启用 HDF5 输出和续算。[单层数值验证](experiments/verification.md)覆盖 Re=100 顶盖方腔、Taylor–Green 涡和时间加密。单块 `grid` 或 `binary` 节点网格可从均匀初场推进，支持周期方向、[曲线无滑移壁](experiments/mapped_momentum/README.md)、[非正交压力投影](experiments/mapped_pressure/README.md)和场快照。节点网格暂不支持续算。多层网格仍只做启动检查。
+`main` 继续提供现有求解能力。`dev` 以原版 VWiS 的科研任务为主，逐项迁移和验证 `main` 的可用能力。**目前可以检查网格、几何度量、混合交错初场、外边界流量和一层邻域。规则网格可指定一个静态加密区。** [单层研究运行](DEVELOPMENT.md#单层研究运行)已接入 `avwis --run`。可在解析正交网格或 `xyz` 坐标轴上推进流场，按需启用 HDF5 输出和续算。[单层数值验证](experiments/verification.md)覆盖 Re=100 顶盖方腔、Taylor–Green 涡和时间加密。单块 `grid` 或 `binary` 节点网格可从均匀初场推进，支持周期方向、[曲线无滑移壁](experiments/mapped_momentum/README.md)、[非正交压力投影](experiments/mapped_pressure/README.md)、快照和换分区续算。[扭曲通道对照](experiments/warped_channel/README.md)给出了与旧版的差异、二阶时间加密以及半隐式黏性的适用范围。多层网格仍只做启动检查。
 
 ## 编译和启动
 
