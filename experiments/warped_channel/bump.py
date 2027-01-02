@@ -94,13 +94,23 @@ def compare(path, xyz, fields, step, stencil):
     v = np.asarray(row["velocity"]).reshape(3, *shape)
     if not (np.isfinite(p).all() and np.isfinite(v).all()):
         raise ValueError("nonfinite legacy field")
+    if np.all(p == p.flat[0]):
+        raise ValueError("invalid legacy reference norm")
     dv = np.stack([fields[key] for key in "uvw"])-v
     def norm(a):
         return np.sqrt((a*a*vol).sum())
     def centered(a):
         return a-np.average(a, weights=vol)
+    def relative(diff, ref):
+        denom = norm(ref)
+        if not np.isfinite(denom) or denom <= 0.:
+            raise ValueError("invalid legacy reference norm")
+        error = norm(diff)/denom
+        if not np.isfinite(error):
+            raise ValueError("nonfinite relative error")
+        return error
     dp = centered(fields["pressure"]-p)
-    print("relative L2 velocity", norm(dv)/norm(v), "pressure", norm(dp)/norm(centered(p)))
+    print("relative L2 velocity", relative(dv, v), "pressure", relative(dp, centered(p)))
     print("legacy pressure drop", profile(p, xyz)[0])
     return profile(p, xyz)
 
