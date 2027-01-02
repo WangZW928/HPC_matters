@@ -66,16 +66,20 @@ struct Stencil {
     amrex::GpuArray<Field, 3> row{};
     IntVect walls;
     Field low{};
+    double reference = 0.;
 
     AMREX_GPU_DEVICE double gradient(Field p, int d, IntVect face) const noexcept
     {
-        const double high = component(p, d, face);
-        return low ? high + component(low, d, face) : high;
+        const double high = component(p, d, face, reference);
+        return low ? high + component(low, d, face, 0.) : high;
     }
 
-    AMREX_GPU_DEVICE double component(Field p, int d, IntVect face) const noexcept
+    AMREX_GPU_DEVICE double component(Field p, int d, IntVect face, double trace) const noexcept
     {
         if (walls[d] && (face[d] == 0 || face[d] == walls[d])) {
+            if (face[d] && row[d](face, d) != 0.) {
+                return row[d](face, d) * (trace - p(face - IntVect::TheDimensionVector(d)));
+            }
             return 0.0;
         }
         const auto lo = face - IntVect::TheDimensionVector(d);
@@ -116,17 +120,19 @@ Stencil stencil(const amrex::MFIter& it, const amrex::MultiFab& pressure, Affine
     return result;
 }
 
-double residual_norm(amrex::MultiFab& residual, const amrex::MultiFab& pressure,
-                     const amrex::MultiFab& rhs, Affine affine, const Rows& rows, IntVect walls)
+std::array<double, 2> residual_norm(amrex::MultiFab& residual, const amrex::MultiFab& pressure,
+                                    const amrex::MultiFab& rhs, Affine affine, const Rows& rows,
+                                    IntVect walls, const Metrics& metrics)
 {
-    amrex::ReduceOps<amrex::ReduceOpMax> ops;
-    amrex::ReduceData<double> data(ops);
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double, double> data(ops);
     using Result = decltype(data)::Type;
     for (amrex::MFIter it(residual); it.isValid(); ++it) {
         const auto g = stencil(it, pressure, affine, rows, walls);
         const auto r = residual.array(it);
         const auto b = rhs.const_array(it);
         const auto p = pressure.const_array(it);
+        const auto cells = metrics.has_inlet() ? metrics.view(it).cells : Field{};
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
             const IntVect cell(i, j, k);
             double value = b(cell);
@@ -135,11 +141,12 @@ double residual_norm(amrex::MultiFab& residual, const amrex::MultiFab& pressure,
                 value += g.gradient(p, d, hi) - g.gradient(p, d, cell);
             }
             r(cell) = value;
-            return {finite_magnitude(value)};
+            return {finite_magnitude(value), cells ? finite_magnitude(value / cells(cell, 3)) : 0.};
         });
     }
-    double norm = amrex::get<0>(data.value(ops));
-    amrex::ParallelDescriptor::ReduceRealMax(norm);
+    const auto local = data.value(ops);
+    std::array<double, 2> norm{amrex::get<0>(local), amrex::get<1>(local)};
+    amrex::ParallelDescriptor::ReduceRealMax(norm.data(), metrics.has_inlet() ? 2 : 1);
     return norm;
 }
 
@@ -150,6 +157,8 @@ using Vec = amrex::RealVect;
 void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges,
                  const amrex::MultiFab* acceleration = nullptr)
 {
+    const auto periodic = mesh.Geom(0).isPeriodicArray();
+    const auto extent = mesh.Geom(0).Domain().length();
     if (!edges.isDefined()) {
         edges.define(mesh.boxArray(0), mesh.DistributionMap(0), acceleration ? 3 : 9, 1);
     }
@@ -168,7 +177,28 @@ void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges,
                                    + (m.node(c + e + b) - m.node(c + b))
                                    + (m.node(c + e + a + b) - m.node(c + a + b)));
                 if (a_cell) {
-                    out(c, d) = dx.dotProduct(MetricView::vector(a_cell, c));
+                    auto value = MetricView::vector(a_cell, c);
+                    if (!periodic[d] && at_wall(c, d, extent[d])) {
+                        // Fit the endpoint to the one-sided transverse derivative.
+                        // For equal spacing it uses (b0 + 2 b1/3 - b2/3)/2.
+                        // With b1,b2 corrected by -D2/12, b0 needs +13 D2/36
+                        // to reproduce a quadratic acceleration on a straight line.
+                        const auto next = c[d] == 0 ? e : -e;
+                        const auto a1 = MetricView::vector(a_cell, c + next);
+                        const auto a2 = MetricView::vector(a_cell, c + 2 * next);
+                        value += (13. / 36.) * ((a2 - a1) - (a1 - value));
+                    } else {
+                        // On a uniform line the trapezoidal integral exceeds the
+                        // exact one by h^3 a''/12. Use equal and opposite volume
+                        // transfers at each interface, including width jumps.
+                        const double v = m.volume(c);
+                        const double l = m.volume(c - e);
+                        const double r = m.volume(c + e);
+                        const auto left = MetricView::vector(a_cell, c - e) - value;
+                        const auto right = MetricView::vector(a_cell, c + e) - value;
+                        value -= ((l / (v + l)) * left + (r / (v + r)) * right) / 6.;
+                    }
+                    out(c, d) = dx.dotProduct(value);
                 } else {
                     for (int t = 0; t < 3; ++t) {
                         out(c, 3 * d + t) = dx[t];
@@ -182,14 +212,20 @@ void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges,
 
 // A center-to-center line integral uses half of each cell's work. Average
 // the same two adjacent differences as the transverse pressure stencil.
-AMREX_GPU_DEVICE double transverse_work(Field work, IntVect c, int t) noexcept
+AMREX_GPU_DEVICE double transverse_work(Field work, IntVect c, int t, int end, double w) noexcept
 {
     const auto e = IntVect::TheDimensionVector(t);
+    if (at_wall(c, t, end)) {
+        const auto next = c[t] == 0 ? e : -e;
+        const double first = work(c, t) + work(c + next, t);
+        const double second = work(c + next, t) + work(c + 2 * next, t);
+        return 0.5 * (first - w * second);
+    }
     return 0.25 * (work(c - e, t) + 2.0 * work(c, t) + work(c + e, t));
 }
 
-void predict_periodic(const Rows& rows, const amrex::MultiFab& work, const LevelFields* current,
-                      LevelFields& trial, double dt, double weight)
+void predict_nodes(const Rows& rows, IntVect walls, const amrex::MultiFab& work,
+                   const LevelFields* current, LevelFields& trial, double dt, double weight)
 {
     for (int d = 0; d < 3; ++d) {
         const auto e = IntVect::TheDimensionVector(d);
@@ -200,15 +236,22 @@ void predict_periodic(const Rows& rows, const amrex::MultiFab& work, const Level
             const auto q = trial.flux[d].array(it);
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const IntVect f(i, j, k);
+                const double base = old ? old(f) : 0.;
+                if (walls[d] && (f[d] == 0 || f[d] == walls[d])) {
+                    q(f) = base;
+                    return;
+                }
                 const auto lo = f - e;
                 double rate = w(f, d) * (0.5 * (a(lo, d) + a(f, d)));
                 for (int t = 0; t < 3; ++t) {
                     if (t != d && w(f, t) != 0.) {
-                        rate +=
-                            w(f, t) * 0.5 * (transverse_work(a, lo, t) + transverse_work(a, f, t));
+                        const double factor =
+                            at_wall(f, t, walls[t]) ? w(f, wall_slot(d, t, walls)) : 0.;
+                        rate += w(f, t) * 0.5
+                                * (transverse_work(a, lo, t, walls[t], factor)
+                                   + transverse_work(a, f, t, walls[t], factor));
                     }
                 }
-                const double base = old ? old(f) : 0.;
                 q(f) =
                     weight == 1. ? base + dt * rate : base + weight * ((q(f) - base) + dt * rate);
             });
@@ -258,7 +301,7 @@ AMREX_GPU_DEVICE Peaks coupling(int d, double value, bool valid) noexcept
 }
 
 void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntVect& walls,
-             std::array<double, 3>& peak)
+             std::array<double, 3>& peak, bool outlet)
 {
     const auto& metrics = mesh.metrics(0);
     const auto& geom = mesh.Geom(0);
@@ -301,8 +344,13 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
                         for (int t = 0; t < 3; ++t) {
                             w(f, t) = 0.0;
                         }
-                        // Only the Neumann preconditioner needs a boundary coefficient.
-                        const double normal = area.dotProduct(area) / m.volume(f[d] ? f - e : f);
+                        double normal = area.dotProduct(area) / m.volume(f[d] ? f - e : f);
+                        if (outlet && d == 2 && f[d] == end) {
+                            // A constant trace has zero tangential derivative.
+                            // The preconditioner itself doubles the half-cell weight.
+                            w(f, d) = MetricView::norm(area) / m.wall_distances(f, d, -1)[0];
+                            normal = 0.5 * w(f, d);
+                        }
                         diagonal(f) = dx * dx * normal;
                         return coupling(
                             d, normal, diagonal(f) > 0 && amrex::Math::isfinite(diagonal(f)));
@@ -373,11 +421,12 @@ void accumulate(amrex::MultiFab& pressure, const amrex::MultiFab& correction)
 }
 
 void correct_tensor(Rows& fluxes, const amrex::MultiFab& phi, double dt, Affine affine,
-                    const Rows& rows, IntVect walls)
+                    const Rows& rows, IntVect walls, double reference)
 {
     for (int d = 0; d < 3; ++d) {
         for (amrex::MFIter it(fluxes[d]); it.isValid(); ++it) {
-            const auto g = stencil(it, phi, affine, rows, walls);
+            auto g = stencil(it, phi, affine, rows, walls);
+            g.reference = reference;
             const auto p = phi.const_array(it);
             const auto q = fluxes[d].array(it);
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
@@ -392,18 +441,22 @@ void correct_tensor(Rows& fluxes, const amrex::MultiFab& phi, double dt, Affine 
 void Projection::predict_centers(const amrex::MultiFab& acceleration, const LevelFields* current,
                                  LevelFields& trial, double dt, double weight)
 {
-    if (!mesh_.metrics(0).has_nodes() || !mesh_.Geom(0).isAllPeriodic()) {
+    if (!mesh_.metrics(0).has_nodes()) {
         predict(mesh_, acceleration, current, trial, dt, weight);
         return;
     }
+    if (acceleration.nGrowVect().min() < 1) {
+        throw CollectiveError("mapped prediction requires one acceleration halo");
+    }
     build_edges(mesh_, impulse_, &acceleration);
-    predict_periodic(tensor_->rows, impulse_, current, trial, dt, weight);
+    predict_nodes(tensor_->rows, tensor_->walls, impulse_, current, trial, dt, weight);
 }
 
-Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta, std::array<double, 3>& peak)
+Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta, std::array<double, 3>& peak,
+                           bool outlet)
     : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
-    prepare(mesh, beta, affine, rows, walls, peak);
+    prepare(mesh, beta, affine, rows, walls, peak, outlet);
 }
 
 void Projection::Tensor::prepare_cycle(const amrex::MLABecLaplacian& op, bool compensated)
@@ -495,9 +548,11 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
         solver.prepareLinOp();
     }
     RunOptions inner = options;
-    // One decade of reduction suffices for the preconditioner. Only the
-    // full tensor residual below controls convergence of the projection.
-    inner.rtol = 0.1;
+    // Only the full tensor residual controls acceptance of the projection.
+    const auto& metrics = projection.mesh_.metrics(0);
+    // For the elongated open channel a loose inner solve leaves the
+    // streamwise pressure mode almost unchanged across defect iterations.
+    inner.rtol = metrics.has_inlet() ? std::min(0.1, std::sqrt(std::sqrt(options.rtol))) : 0.1;
     while (result.iterations < options.max_iter) {
         if (packed) {
             defect.ParallelCopy(residual);
@@ -525,14 +580,16 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
         accumulate(pressure, correction);
         pressure.FillBoundary(periodicity);
         const double before = remaining;
-        remaining = residual_norm(residual, pressure, rhs, affine, rows, walls);
+        const auto norms = residual_norm(residual, pressure, rhs, affine, rows, walls, metrics);
+        remaining = norms[0];
         // Switch to a converged diagonal solve if a cycle fails to contract.
         use_cycle = use_cycle && remaining < before;
         result.relative_residual = remaining / norm;
         if (!std::isfinite(result.relative_residual)) {
             throw CollectiveError("nonfinite mapped projection residual");
         }
-        if (result.relative_residual <= options.rtol) {
+        if (result.relative_residual <= options.rtol
+            && options.dt * norms[1] <= 0.5 * options.div_tol) {
             if (compensated) {
                 amrex::MultiFab::Copy(output, pressure, 0, 0, 1, 0);
             }
@@ -542,8 +599,9 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
     throw CollectiveError("mapped projection iteration limit reached");
 }
 
-void Projection::Tensor::correct(Rows& fluxes, const amrex::MultiFab& phi, double dt) const
+void Projection::Tensor::correct(Rows& fluxes, const amrex::MultiFab& phi, double dt,
+                                 double reference) const
 {
-    correct_tensor(fluxes, phi, dt, affine, rows, walls);
+    correct_tensor(fluxes, phi, dt, affine, rows, walls, reference);
 }
 } // namespace avwis

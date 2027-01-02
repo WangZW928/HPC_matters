@@ -1,4 +1,5 @@
 #include "numerics/operators/Momentum.H"
+#include "conditions/Profiles.H"
 #include "execution/Collective.H"
 #include "RunProfile.H"
 #include AVWIS_USER_FUNCTIONS
@@ -25,24 +26,58 @@ bool mapped_grid(const Hierarchy& mesh)
     return true;
 }
 
-// No transport through a solid wall. The velocity is constant along it,
-// so the normal derivative determines the entire viscous transfer.
-AMREX_GPU_DEVICE RealVect wall_transfer(const MetricView& m, Field u, int d, IntVect face,
-                                        int inward, RealVect speed, double viscosity) noexcept
+// On a skew inlet the two velocity samples project to different points on
+// the prescribed profile. Subtract the trace at each projected location.
+AMREX_GPU_DEVICE double inlet_trace(const MetricView& m, IntVect face, IntVect c) noexcept
+{
+    const auto* y = m.inlet[1];
+    const int j = face[1];
+    const double top = y[m.extent[1]];
+    const double h = top - y[0];
+    const auto delta = MetricView::center_offset(m.nodes, c, m.node(face));
+    const double offset = delta[1];
+    const double mid = amrex::min((y[j] - y[0]) + offset, (top - y[j]) - offset) / h;
+    return profiles::strip_average(mid, (y[j + 1] - y[j]) / h);
+}
+
+AMREX_GPU_DEVICE RealVect
+viscous_transfer(const MetricView& m, Field u, int d, IntVect face, int inward, RealVect speed,
+                 double viscosity, VelocityProfile profile = VelocityProfile::uniform) noexcept
 {
     if (viscosity == 0.0) {
         return RealVect(0.0);
     }
     const auto e = IntVect::TheDimensionVector(d);
     const auto first = inward > 0 ? face : face - e;
-    const auto a = MetricView::vector(u, first) - speed;
-    const auto b = MetricView::vector(u, first + inward * e) - speed;
+    const auto second = first + inward * e;
+    const bool varying = profile == VelocityProfile::parabolic_y;
+    const auto a =
+        MetricView::vector(u, first) - (varying ? inlet_trace(m, face, first) * speed : speed);
+    const auto b =
+        MetricView::vector(u, second) - (varying ? inlet_trace(m, face, second) * speed : speed);
     const auto r = m.wall_distances(face, d, inward);
     RealVect slope;
     for (int c = 0; c < 3; ++c) {
         slope[c] = wall_gradient(r[0], r[1], a[c], b[c]);
     }
     return (-viscosity * MetricView::norm(m.area(d, face))) * slope;
+}
+
+// A zero physical normal derivative does not imply a zero logical
+// derivative along an oblique grid line. At either end of an open
+// channel differentiate the interior samples, including the skew part.
+AMREX_GPU_DEVICE RealVect span(const MetricView& m, Field u, IntVect c, int t) noexcept
+{
+    const auto e = IntVect::TheDimensionVector(t);
+    if (t == 2 && m.inlet[1] && (c[t] == 0 || c[t] == m.extent[t] - 1)) {
+        const int sign = c[t] == 0 ? 1 : -1;
+        const auto next = sign * e;
+        const auto a = MetricView::vector(u, c);
+        const auto b = MetricView::vector(u, c + next);
+        const auto last = MetricView::vector(u, c + 2 * next);
+        return double(sign) * (3. * (b - a) - (last - b));
+    }
+    return MetricView::vector(u, c + e) - MetricView::vector(u, c - e);
 }
 
 // Integrated positive-face transfer into the low cell. Both neighbors use the
@@ -79,12 +114,7 @@ AMREX_GPU_DEVICE RealVect mapped_transfer(const MetricView& m, Field u, double f
         // use the reciprocal of the center distance, even across a width jump.
         const auto gradient = (t == d && m.nodes) ? (2.0 / (vl + vr)) * area
                                                   : 0.5 * (m.row(t, l) / vl + m.row(t, r) / vr);
-        const auto e = IntVect::TheDimensionVector(t);
-        const auto delta =
-            t == d ? right - left
-                   : 0.25
-                         * ((MetricView::vector(u, hi + e) - MetricView::vector(u, hi - e))
-                            + (MetricView::vector(u, lo + e) - MetricView::vector(u, lo - e)));
+        const auto delta = t == d ? right - left : 0.25 * (span(m, u, hi, t) + span(m, u, lo, t));
         transfer += (viscosity * area.dotProduct(gradient)) * delta;
     }
     return transfer;
@@ -110,12 +140,14 @@ void momentum(const Hierarchy& mesh, const LevelFields* fields, const amrex::Mul
     const amrex::RealVect rate(run.rate[0], run.rate[1], run.rate[2]);
     const auto extent = mesh.Geom(0).Domain().length();
     const auto periodic = mesh.Geom(0).isPeriodicArray();
+    const bool channel = mesh.metrics(0).has_inlet();
+    const auto inlet = boundary[4].profile;
     amrex::GpuArray<bool, 6> wall;
     amrex::GpuArray<amrex::RealVect, 6> wall_velocity;
     for (int side = 0; side < 6; ++side) {
         const auto& bc = boundary[side];
         wall[side] = bc.kind == BoundaryKind::wall;
-        if (mapped && !periodic[side / 2] && !wall[side]) {
+        if (mapped && !periodic[side / 2] && !wall[side] && !(channel && side >= 4)) {
             throw CollectiveError("mapped momentum requires no-slip walls");
         }
         const auto& u = bc.value.velocity;
@@ -144,18 +176,30 @@ void momentum(const Hierarchy& mesh, const LevelFields* fields, const amrex::Mul
                 const auto step = IntVect::TheDimensionVector(d);
                 if (mapped) {
                     const auto hi = cell + step;
-                    const auto upper =
-                        !periodic[d] && hi[d] == extent[d]
-                            ? wall_transfer(
-                                  metrics, u, d, hi, -1, wall_velocity[2 * d + 1], viscosity)
-                            : mapped_transfer(
-                                  metrics, u, transport ? flux[d](hi) : 0.0, d, hi, viscosity);
-                    const auto lower =
-                        !periodic[d] && cell[d] == 0
-                            ? wall_transfer(metrics, u, d, cell, 1, wall_velocity[2 * d], viscosity)
-                            : -mapped_transfer(
-                                  metrics, u, transport ? flux[d](cell) : 0.0, d, cell, viscosity);
-                    rhs += upper + lower;
+                    const double out = transport ? flux[d](hi) : 0.;
+                    const double in = transport ? flux[d](cell) : 0.;
+                    RealVect pair;
+                    if (periodic[d] || hi[d] < extent[d]) {
+                        pair = mapped_transfer(metrics, u, out, d, hi, viscosity);
+                    } else if (channel && d == 2) {
+                        // Zero normal viscous transfer at the exit.
+                        pair = (-out) * value;
+                    } else {
+                        pair = viscous_transfer(
+                            metrics, u, d, hi, -1, wall_velocity[2 * d + 1], viscosity);
+                    }
+                    if (periodic[d] || cell[d] > 0) {
+                        pair -= mapped_transfer(metrics, u, in, d, cell, viscosity);
+                    } else {
+                        const auto speed = wall_velocity[2 * d];
+                        const bool entry = channel && d == 2;
+                        if (entry) {
+                            pair += (in * profiles::scale(inlet, metrics, cell, d)) * speed;
+                        }
+                        pair += viscous_transfer(metrics, u, d, cell, 1, speed, viscosity,
+                                                 entry ? inlet : VelocityProfile::uniform);
+                    }
+                    rhs += pair;
                     continue;
                 }
                 const double h = metrics.width(d, cell);

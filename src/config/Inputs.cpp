@@ -182,6 +182,8 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
     std::string inlet;
     if (!in.periodic[2] && in.grid_format != "grid" && in.grid_format != "binary") {
         scalar(pp, "run.inlet", inlet, true);
+    } else if (in.boundary[4].kind == BoundaryKind::inlet) {
+        scalar(pp, "run.inlet", inlet);
     }
     configure_conditions(in, mode, has_bulk ? std::optional<double>(bulk) : std::nullopt, inlet);
 }

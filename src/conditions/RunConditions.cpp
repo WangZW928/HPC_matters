@@ -20,6 +20,26 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
         throw std::invalid_argument("imex requires periodic directions or no-slip walls");
     }
     if (nodes) {
+        if (in.periodic == Index{1, 0, 0} && in.boundary[4].kind == BoundaryKind::inlet) {
+            auto& entry = in.boundary[4];
+            const auto exit = in.boundary[5].kind;
+            const double speed = entry.value.velocity[2];
+            const bool parabola = inlet == "parabolic";
+            if ((exit != BoundaryKind::balance && exit != BoundaryKind::pressure)
+                || in.boundary[2].kind != BoundaryKind::wall
+                || in.boundary[3].kind != BoundaryKind::wall || run.integrator == Integrator::imex
+                || !(speed > 0) || entry.value.velocity != Point{0, 0, speed}
+                || (bulk && *bulk != speed) || (!parabola && !inlet.empty() && inlet != "uniform")
+                || (mode != (parabola ? "poiseuille" : "uniform")
+                    && !(restart && mode == "uniform"))
+                || (!restart && in.velocity != Point{})) {
+                throw std::invalid_argument("invalid mapped inlet, outlet or time integrator");
+            }
+            run.bulk = speed;
+            run.initial = parabola ? Initial::poiseuille : Initial::uniform;
+            entry.profile = parabola ? VelocityProfile::parabolic_y : VelocityProfile::uniform;
+            return;
+        }
         if (mode != "uniform" || bulk || !inlet.empty()) {
             throw std::invalid_argument("node grids require uniform initial velocity");
         }

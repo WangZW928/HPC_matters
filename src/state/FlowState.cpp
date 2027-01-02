@@ -289,12 +289,12 @@ FlowState::FlowState(const Hierarchy& mesh, Point velocity, double pressure, int
             seed(mesh, lev, current_->fields_[lev], current_->clock_);
         }
     }
-    if (const auto error = synchronize(*current_, velocity_)) {
+    if (const auto error = synchronize(*current_, velocity_, bool(seed))) {
         throw CollectiveError(error);
     }
 }
 
-const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
+const char* FlowState::synchronize(Snapshot& state, Velocities& velocity, bool supplied_flux)
 {
     state.boundary_ = base_;
     if (profile_) {
@@ -318,7 +318,8 @@ const char* FlowState::synchronize(Snapshot& state, Velocities& velocity)
         if (lev == 1) {
             impose_fine_walls(mesh_, fields, state.boundary_);
         } else {
-            if (auto error = impose(mesh_, fields, state.boundary_, state.budget_)) {
+            if (auto error = impose(mesh_, fields, state.boundary_, state.budget_,
+                                    supplied_flux && mesh_.metrics(0).has_inlet())) {
                 return error;
             }
         }
@@ -419,7 +420,7 @@ bool FlowState::refresh_trial()
         throw std::logic_error("no active trial");
     }
     prepared_ = (!check_intermediate_ || finite_state(mesh_.finestLevel(), *spare_))
-                && !synchronize(*spare_, trial_velocity_);
+                && !synchronize(*spare_, trial_velocity_, true);
     return prepared_;
 }
 

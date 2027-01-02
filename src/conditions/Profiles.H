@@ -21,13 +21,33 @@ AMREX_GPU_HOST_DEVICE inline double parabolic(const MetricView& metrics, int axi
     return 6.0 * eta * (1.0 - eta);
 }
 
-// The channel prescribes only axial velocity. A y face is staggered in
-// the profile direction and its normal component is identically zero.
+// Exact average of 6 eta (1-eta) over a strip of normalized width dy.
+// Either wall can be used as the origin for the midpoint.
+AMREX_GPU_HOST_DEVICE inline double strip_average(double mid, double dy) noexcept
+{
+    return 6. * mid * (1. - mid) - 0.5 * dy * dy;
+}
+
+// A mapped y face can have a nonzero projection onto the inlet velocity.
+// Sample at the y node there and integrate over strips elsewhere.
 AMREX_GPU_HOST_DEVICE inline double scale(VelocityProfile profile, const MetricView& metrics,
                                           amrex::IntVect point, int face = -1) noexcept
 {
-    if (profile == VelocityProfile::uniform || face == 1) {
+    if (profile == VelocityProfile::uniform || (face == 1 && !metrics.inlet[1])) {
         return 1.0;
+    }
+    if (metrics.inlet[1]) {
+        // Exact strip average of 6 eta (1-eta) on the inlet section.
+        const auto* y = metrics.inlet[1];
+        const int j = point[1];
+        const double top = y[metrics.extent[1]];
+        const double h = top - y[0];
+        if (face == 1) {
+            return strip_average(amrex::min(y[j] - y[0], top - y[j]) / h, 0.);
+        }
+        const double width = (y[j + 1] - y[j]) / h;
+        const double mid = amrex::min(y[j] - y[0], top - y[j + 1]) / h + 0.5 * width;
+        return strip_average(mid, width);
     }
     return parabolic(metrics, 1, point[1]);
 }

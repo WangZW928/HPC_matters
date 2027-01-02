@@ -21,6 +21,38 @@ amrex::Box strip(amrex::Box box, int dir, int index)
     return box.setRange(dir, index);
 }
 
+// Reuse this prediction during active-set refinements. It never reads
+// the outlet itself, even after the original flux has been clipped.
+struct Donor {
+    MetricView::Field normal, x, y;
+
+    AMREX_GPU_DEVICE double operator()(const MetricView& m, IntVect f, IntVect step) const noexcept
+    {
+        const auto inner = f - step;
+        const double q = normal(inner);
+        if (!x) {
+            return q;
+        }
+        // A constant velocity gives different discharges on different
+        // strips. Transfer only the change in area using the last complete
+        // interior cell. Both samples belong to this boundary Box.
+        const auto c = inner - step;
+        const RealVect mean(0.5 * (x(c) + x(c + IntVect(1, 0, 0))),
+                            0.5 * (y(c) + y(c + IntVect(0, 1, 0))), 0.5 * (normal(c) + q));
+        return q + (m.area(2, f) - m.area(2, inner)).dotProduct(m.cartesian(c, mean));
+    }
+};
+
+Donor donor(const Metrics& metrics, const LevelFields& fields, const amrex::MFIter& it, int side)
+{
+    Donor result{fields.flux[side / 2].const_array(it), {}, {}};
+    if (side == 5 && metrics.has_inlet() && metrics.valid_wall_stencil()) {
+        result.x = fields.flux[0].const_array(it);
+        result.y = fields.flux[1].const_array(it);
+    }
+    return result;
+}
+
 // Each exterior face belongs to just one cell Box. Tangential indices
 // are cell centered, including when a tangential direction is periodic.
 void prescribe(const Hierarchy& mesh, LevelFields& fields, int level, int side,
@@ -43,10 +75,14 @@ void prescribe(const Hierarchy& mesh, LevelFields& fields, int level, int side,
         }
         const auto q = flux.array(it);
         const auto metrics = mesh.metrics(level).view(it);
+        const auto sample = donor(mesh.metrics(level), fields, it, side);
         amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const IntVect face(i, j, k);
             if (kind == BoundaryKind::balance) {
-                q(face) = outward_sign * amrex::max(0.0, outward_sign * q(face - step));
+                q(face) =
+                    outward_sign * amrex::max(0.0, outward_sign * sample(metrics, face, step));
+            } else if (kind == BoundaryKind::pressure) {
+                q(face) = sample(metrics, face, step);
             } else if (kind == BoundaryKind::inlet) {
                 const double factor = profiles::scale(profile, metrics, face, dir);
                 q(face) = factor * velocity.dotProduct(metrics.area(dir, face));
@@ -177,9 +213,10 @@ double close_outlet(const Hierarchy& mesh, LevelFields& fields, int side)
         if (box.ok()) {
             const auto q = flux.array(it);
             const auto metrics = mesh.metrics(0).view(it);
+            const auto sample = donor(mesh.metrics(0), fields, it, side);
             ops.eval(box, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
                 const IntVect f(i, j, k);
-                const double predicted = amrex::max(0.0, sign * q(f - step));
+                const double predicted = amrex::max(0.0, sign * sample(metrics, f, step));
                 const double speed = predicted / MetricView::norm(metrics.area(dir, f));
                 q(f) = 0.;
                 return {speed};
@@ -206,11 +243,12 @@ void correct(const Hierarchy& mesh, LevelFields& fields, int side, double shift,
         }
         const auto q = flux.array(it);
         const auto metrics = mesh.metrics(0).view(it);
+        const auto sample = donor(mesh.metrics(0), fields, it, side);
         amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const IntVect face(i, j, k);
             // Re-evaluate the original prediction. An upward refinement
             // can reopen a face clipped by a rounded global sum.
-            const double predicted = amrex::max(0.0, outward_sign * q(face - step));
+            const double predicted = amrex::max(0.0, outward_sign * sample(metrics, face, step));
             const double area = MetricView::norm(metrics.area(dir, face));
             const double shifted = std::fma(shift, area, predicted);
             const double trial = std::fma(offset.sum, area, shifted) + offset.remainder * area;
@@ -226,6 +264,16 @@ bool valid_walls(const Hierarchy& mesh, const Boundary& bc)
     return !measure(mesh, nullptr, bc).invalid;
 }
 
+const char* predict_exit(const Hierarchy& mesh, LevelFields& trial, const Boundary& bc)
+{
+    if (bc[5].kind == BoundaryKind::balance) {
+        FluxBudget budget;
+        return impose(mesh, trial, bc, budget);
+    }
+    prescribe(mesh, trial, 0, 5, bc[5]);
+    return nullptr;
+}
+
 void impose_fine_walls(const Hierarchy& mesh, LevelFields& fields, const Boundary& bc)
 {
     for (int side = 0; side < 6; ++side) {
@@ -237,7 +285,7 @@ void impose_fine_walls(const Hierarchy& mesh, LevelFields& fields, const Boundar
 }
 
 const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& bc,
-                   FluxBudget& budget)
+                   FluxBudget& budget, bool preserve_outlet)
 {
     budget = {};
     int outlet = -1;
@@ -258,6 +306,11 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
             continue;
         }
         if (kind == BoundaryKind::balance) {
+            if (preserve_outlet) {
+                // The seed or the projected stage already owns this face.
+                // A second extrapolation would invalidate the last cell's divergence.
+                continue;
+            }
             if (outlet >= 0 || mesh.Geom(0).Domain().length(side / 2) < 2) {
                 return "balance requires one outlet and an interior face";
             }

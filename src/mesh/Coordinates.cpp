@@ -189,6 +189,57 @@ Values read_coordinates(const Inputs& in)
 
 namespace {
 
+void section(const Inputs& in, const Values& data, Values& x, Values& y, Values& heights)
+{
+    const int nx = in.cells[0];
+    const int ny = in.cells[1];
+    const int nz = in.cells[2];
+    x.resize(nx + 1);
+    y.resize(ny + 1);
+    heights.resize(2 * nx * (nz + 1));
+    int bad = 0;
+    namespace pd = amrex::ParallelDescriptor;
+    if (pd::IOProcessor()) {
+        const auto node = [&](int i, int j, int k, int d) {
+            return data[i + (nx + 1) * (j + (ny + 1) * (k + (nz + 1) * d))];
+        };
+        for (int i = 0; i <= nx; ++i) {
+            x[i] = node(i, 0, 0, 0);
+            bad |= i && x[i] <= x[i - 1];
+        }
+        for (int j = 0; j <= ny; ++j) {
+            y[j] = node(0, j, 0, 1);
+            bad |= j && y[j] <= y[j - 1];
+            for (int i = 0; i <= nx; ++i) {
+                bad |= node(i, j, 0, 0) != x[i] || node(i, j, 0, 1) != y[j]
+                       || node(i, j, 0, 2) != node(0, 0, 0, 2)
+                       || node(i, j, nz, 2) != node(0, 0, nz, 2);
+            }
+        }
+        for (int k = 0; k <= nz; ++k) {
+            for (int i = 0; i < nx; ++i) {
+                const int r = 2 * (i + nx * k);
+                const auto edge = [&](int j) {
+                    return 0.5 * node(i, j, k, 1) + 0.5 * node(i + 1, j, k, 1);
+                };
+                heights[r] = edge(0);
+                heights[r + 1] = edge(ny);
+                for (int j = 0; j < ny; ++j) {
+                    bad |= !(edge(j + 1) > edge(j));
+                }
+            }
+        }
+    }
+    pd::Bcast(&bad, 1, pd::IOProcessorNumber());
+    if (bad) {
+        throw CollectiveError(
+            "mapped channel requires a rectangular z inlet, planar z outlet and ordered y edges");
+    }
+    pd::Bcast(x.data(), nx + 1, pd::IOProcessorNumber());
+    pd::Bcast(y.data(), ny + 1, pd::IOProcessorNumber());
+    pd::Bcast(heights.data(), static_cast<int>(heights.size()), pd::IOProcessorNumber());
+}
+
 void distribute(const Values& values, const amrex::Box& domain, amrex::MultiFab& nodes)
 {
     amrex::BoxArray full(amrex::surroundingNodes(domain));
@@ -212,6 +263,23 @@ Metrics::Metrics(const Inputs& in, const Values& values, int level, const amrex:
     : shear_(in.shear), affine_(in.grid_format == "analytic" && in.stretch == Point{})
 {
     if (in.grid_format == "grid" || in.grid_format == "binary") {
+        const bool declared = in.boundary[4].kind == BoundaryKind::inlet;
+        const bool inlet = in.run.steps > 0 && declared;
+        check_only_inlet_ = declared && !inlet;
+        int count = inlet;
+        amrex::ParallelDescriptor::ReduceIntSum(count);
+        if (count && count != amrex::ParallelDescriptor::NProcs()) {
+            throw CollectiveError("inconsistent mapped inlet configuration");
+        }
+        if (inlet) {
+            section(in, values, host_axes_[0], host_axes_[1], host_axes_[2]);
+            for (int d : {0, 1, 2}) {
+                const auto& axis = host_axes_[d];
+                axes_[d].resize(axis.size());
+                amrex::Gpu::copy(
+                    amrex::Gpu::hostToDevice, axis.begin(), axis.end(), axes_[d].begin());
+            }
+        }
         nodes_.define(amrex::convert(boxes, amrex::IntVect::TheNodeVector()), owners, 3, 0);
         distribute(values, geom.Domain(), nodes_);
         // Mapped fluxes use the volume on both sides of each interior face.
@@ -257,6 +325,15 @@ MetricView Metrics::view(const amrex::MFIter& it) const
     MetricView v;
     if (nodes_.isDefined()) {
         v.nodes = nodes_.const_array(it);
+        if (has_inlet()) {
+            v.heights = axes_[2].data();
+            for (int d : {0, 1}) {
+                v.inlet[d] = axes_[d].data();
+                v.extent[d] = static_cast<int>(axes_[d].size() - 1);
+            }
+            // One pair of wall heights per x interval on every z section.
+            v.extent[2] = static_cast<int>(axes_[2].size() / 2 / v.extent[0]) - 1;
+        }
         v.cells = cells_.const_array(it);
         for (int d = 0; d < 3; ++d) {
             v.areas[d] = areas_[d].const_array(it);

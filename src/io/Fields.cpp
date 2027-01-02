@@ -148,9 +148,11 @@ std::string metadata(const Inputs& in)
     const auto& run = in.run;
     std::ostringstream os;
     os.exceptions(std::ios::badbit);
-    os << "kji SI pressure-midpoint-mean-zero profiles=" << profiles::version
-       << " initial=" << static_cast<int>(run.initial) << std::hexfloat << " bulk=" << run.bulk
-       << " nu=" << run.viscosity << " dt=" << run.dt;
+    os << (in.boundary[5].kind == BoundaryKind::pressure
+               ? "kji SI pressure-midpoint-outlet profiles="
+               : "kji SI pressure-midpoint-mean-zero profiles=")
+       << profiles::version << " initial=" << static_cast<int>(run.initial) << std::hexfloat
+       << " bulk=" << run.bulk << " nu=" << run.viscosity << " dt=" << run.dt;
     os << " user_source=" << run.user_source;
     if (run.initial == Initial::user || run.user_source) {
         os << " udf=" << AVWIS_USER_REVISION;

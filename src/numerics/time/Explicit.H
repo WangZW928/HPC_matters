@@ -15,7 +15,8 @@ public:
 private:
     void assemble(const LevelFields&, const amrex::MultiFab&, const Boundary&, double,
                   amrex::MultiFab&);
-    void predict_stage(const LevelFields&, LevelFields&, double dt, double weight = 1.0);
+    void predict_stage(const LevelFields&, LevelFields&, const Boundary&, double dt,
+                       double weight = 1.0);
     const Hierarchy& mesh_;
     RunOptions stage_;
     const RunOptions& run_;

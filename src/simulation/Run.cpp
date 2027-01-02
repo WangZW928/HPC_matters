@@ -15,7 +15,7 @@ namespace avwis {
 // finish_trial can change the step, so the fixed schedule needs one agreement.
 class FixedSteps {
 public:
-    FixedSteps(FlowState& state, const RunOptions& run)
+    FixedSteps(FlowState& state, const RunOptions& run, bool channel)
         : state_(state), dt_(run.dt), stop_(run.steps)
     {
         const auto& now = state_.current().clock();
@@ -30,6 +30,7 @@ public:
                                double(run.interval),
                                double(method),
                                run.max_cfl,
+                               run.bulk,
                                run.viscosity,
                                run.force[0],
                                run.force[1],
@@ -54,7 +55,8 @@ public:
               && now.step <= stop_ && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
               && run.log_interval > 0 && reference == local && run.max_cfl >= 0.0
               && run.viscosity >= 0.0 && run.max_iter > 0 && run.rtol > 0.0 && run.rtol < 1.0
-              && run.div_tol > 0.0 && (!state_.has_boundary_callback() || run.checkpoint.empty())
+              && run.div_tol > 0.0 && !(channel && method == Integrator::imex)
+              && (!state_.has_boundary_callback() || (!channel && run.checkpoint.empty()))
               && (method == Integrator::euler
                   || (!state_.has_boundary_callback() && fraction * dt_ > 0.0)));
         amrex::ParallelDescriptor::ReduceIntMax(bad);
@@ -163,7 +165,7 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in,
             [[maybe_unused]] const FieldIO& io)
 {
     const auto& run = in.run;
-    const FixedSteps steps(state, run);
+    const FixedSteps steps(state, run, mesh.metrics(0).has_inlet());
     const MaxAndSums reduction;
     const auto initial = measure(mesh, state.current().level(0), state.velocity(0), reduction);
     if (!valid(initial, mesh.metrics(0).quality().volume, run.div_tol)) {
@@ -231,7 +233,9 @@ void run_simulation(const Inputs& in, std::ostream& report)
 #endif
         initialize_faces(hierarchy, fields, run);
     };
-    FlowState state(mesh, in.velocity, in.pressure, 1, in.boundary, nullptr, seed);
+    const double pressure =
+        in.boundary[5].kind == BoundaryKind::pressure ? in.boundary[5].value.pressure : in.pressure;
+    FlowState state(mesh, in.velocity, pressure, 1, in.boundary, nullptr, seed);
     // Each stage overwrites the full trial. refresh_trial still validates all fields,
     // reconstructed velocities and halos after synchronizing shared faces.
     state.check_intermediate_values(false);

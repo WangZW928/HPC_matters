@@ -5,8 +5,15 @@
 namespace avwis {
 namespace {
 
-const Hierarchy& step_mesh(const Hierarchy& mesh)
+const Hierarchy& step_mesh(const Hierarchy& mesh, Integrator method)
 {
+    if (mesh.metrics(0).has_inlet()) {
+        int unsupported = method == Integrator::imex;
+        amrex::ParallelDescriptor::ReduceIntMax(unsupported);
+        if (unsupported) {
+            throw CollectiveError("mapped inlet requires explicit time integration");
+        }
+    }
     if (mesh.metrics(0).skew() && !mesh.metrics(0).has_nodes()) {
         throw CollectiveError("momentum requires an orthogonal grid");
     }
@@ -85,9 +92,8 @@ void conserve_momentum(const Hierarchy& mesh, const amrex::MultiFab& initial,
 
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run,
                                  const Boundary& boundary)
-    : mesh_(step_mesh(mesh)), stage_(run), run_(run), projection_(mesh),
-      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, periodic_nodes(mesh) ? 0 : 1),
-      transport_(run)
+    : mesh_(step_mesh(mesh, run.integrator)), stage_(run), run_(run), projection_(mesh, boundary),
+      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1), transport_(run)
 {
     if (run.viscosity > 0.0 && dual_volumes(mesh, boundary)) {
         transport_.viscosity = 0.0;
@@ -111,13 +117,18 @@ void ExplicitStepper::assemble(const LevelFields& fields, const amrex::MultiFab&
     }
 }
 
-void ExplicitStepper::predict_stage(const LevelFields& fields, LevelFields& trial, double dt,
-                                    double weight)
+void ExplicitStepper::predict_stage(const LevelFields& fields, LevelFields& trial,
+                                    const Boundary& boundary, double dt, double weight)
 {
     if (center_.isDefined()) {
         predict_faces(mesh_, acceleration_, &fields, trial, dt, weight);
     } else {
         projection_.predict_centers(acceleration_, &fields, trial, dt, weight);
+    }
+    if (mesh_.metrics(0).has_inlet()) {
+        if (const auto error = predict_exit(mesh_, trial, boundary)) {
+            throw CollectiveError(error);
+        }
     }
 }
 
@@ -143,7 +154,7 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
         if (diffusion_) {
             info = diffusion_->solve(state, acceleration_, trial, projection_, stage_);
         }
-        predict_stage(fields, trial, stage_.dt);
+        predict_stage(fields, trial, current.boundary(), stage_.dt);
         info.add(projection_.apply(trial, stage_, guess));
         if (periodic_nodes(mesh_)) {
             conserve_momentum(
@@ -161,7 +172,7 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
     assemble(state.trial(0), velocity, current.boundary(), time, acceleration_);
     auto& trial = state.edit_trial(0);
     const double weight = stages() == 2 ? 1.0 : (end_time ? 0.25 : 2.0 / 3.0);
-    predict_stage(fields, trial, run_.dt, weight);
+    predict_stage(fields, trial, current.boundary(), run_.dt, weight);
     // The projected stage entering the blend is solenoidal. Scale the
     // pressure gradient by the same weight as the new acceleration.
     stage_.dt = weight * run_.dt;

@@ -8,33 +8,36 @@
 
 namespace avwis {
 
-// One level. Non-periodic normal fluxes must already be prescribed.
+// One level. Prescribe normal fluxes before projection except at a pressure exit.
 // On mapped grids the residual and correction include all transverse terms.
 class Projection {
 public:
-    explicit Projection(const Hierarchy& mesh);
+    // An open node channel requires its inlet and outlet on every rank.
+    explicit Projection(const Hierarchy& mesh, const Boundary& boundary = {});
 
     // Collective, in place. Euler stores the non-incremental kinematic pressure
-    // at half time with zero arithmetic mean. Refresh the trial before using halos.
+    // at half time with zero mean or prescribed outlet pressure. Refresh trial halos before use.
     // Optional previous pressure has the same layout and synchronized interior/periodic halos.
     SolveInfo apply(LevelFields& predictor, const RunOptions& options,
                     const amrex::MultiFab* previous = nullptr);
 
     // Use the accepted pressure gradient in the predictor, solve for its
-    // increment and leave the full, mean-free pressure in the trial.
+    // increment and leave the full pressure in the trial.
     SolveInfo increment(LevelFields& predictor, const RunOptions&, const amrex::MultiFab& base);
 
-    // Periodic node impulses use the same tensor as pressure differences.
+    // Node impulses use the pressure tensor. Supply one synchronized halo
+    // of cell acceleration at all Box interfaces and periodic seams.
     void predict_centers(const amrex::MultiFab&, const LevelFields*, LevelFields&, double dt,
                          double weight = 1.0);
 
 private:
     amrex::MultiFab impulse_;
     struct Tensor {
-        Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta, std::array<double, 3>& peak);
+        Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta, std::array<double, 3>& peak,
+               bool outlet);
         SolveInfo solve_tensor(Projection&, amrex::MultiFab&, const amrex::MultiFab&, double,
                                const RunOptions&, const amrex::Periodicity&);
-        void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
+        void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double, double) const;
 
         amrex::GpuArray<double, 4> affine{};
         std::array<amrex::MultiFab, 3> rows;
@@ -57,11 +60,13 @@ private:
         void cycle(amrex::MLLinOp&, int level, amrex::MultiFab& update, const amrex::MultiFab& rhs);
     };
     std::unique_ptr<Tensor> tensor_;
-    void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
+    void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double,
+                        double reference = 0.) const;
     // An identically zero RHS needs no solve, halo exchange or flux correction.
     std::optional<SolveInfo> solve_pressure(LevelFields&, const RunOptions&,
                                             const amrex::MultiFab* guess);
     const Hierarchy& mesh_;
+    std::optional<double> outlet_;
     std::unique_ptr<amrex::MLABecLaplacian> op_;
     std::array<amrex::MultiFab, 3> conductance_;
     amrex::MultiFab rhs_;

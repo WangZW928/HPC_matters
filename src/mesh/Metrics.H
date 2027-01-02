@@ -14,6 +14,9 @@ struct MetricView {
     using I = amrex::IntVect;
     using Field = amrex::Array4<const double>;
     amrex::GpuArray<const double*, 3> axis{};
+    // Transverse coordinates on a rectangular z inlet, never interior axes.
+    amrex::GpuArray<const double*, 2> inlet{};
+    const double* heights = nullptr;
     amrex::IntVect extent{};
     double shear = 0.0;
     Field nodes{};
@@ -151,6 +154,8 @@ public:
     bool valid_wall_stencil() const { return wall_stencil_; }
     const amrex::MultiFab& nodes() const { return nodes_; }
     bool has_nodes() const { return nodes_.isDefined(); }
+    bool has_inlet() const { return has_nodes() && !axes_[0].empty(); }
+    bool check_only_inlet() const { return check_only_inlet_; }
     bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
     double affine_shear() const { return affine_ ? shear_ : 0.0; }
     MetricView view(const amrex::MFIter& it) const;
@@ -163,6 +168,7 @@ private:
     double shear_ = 0.0;
     bool affine_ = false;
     bool wall_stencil_ = true;
+    bool check_only_inlet_ = false;
     amrex::MultiFab nodes_;
     amrex::MultiFab cells_;
     amrex::MultiFab areas_[3];

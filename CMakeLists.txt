@@ -126,9 +126,9 @@ if(AVWIS_RUN)
 endif()
 # Test probes can enter the solver even in a build without --run.
 if(TARGET avwis_solver)
-    set(run_profile "projected-v11-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "projected-v12-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
-    set(run_profile "check-only-v3")
+    set(run_profile "check-only-v4")
 endif()
 # Source-specific definitions still invalidate the target-wide flags.make.
 # Keep the changing digest on the four translation units that consume it.

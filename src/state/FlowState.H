@@ -91,7 +91,7 @@ private:
     Velocities trial_velocity_;
 
     void start_trial(const Clock& next, TrialStart start);
-    const char* synchronize(Snapshot& state, Velocities& velocity);
+    const char* synchronize(Snapshot& state, Velocities& velocity, bool supplied_flux);
 };
 
 } // namespace avwis

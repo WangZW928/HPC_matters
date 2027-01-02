@@ -3,6 +3,7 @@
 #include "numerics/operators/Divergence.H"
 #include <AMReX_Reduce.H>
 #include <algorithm>
+#include <limits>
 
 namespace avwis {
 
@@ -146,9 +147,9 @@ void configure_line_layout(const Hierarchy& mesh, int axis, amrex::LPInfo& info,
 class LineRelaxation final : public amrex::MLABecLaplacian {
 public:
     LineRelaxation(const amrex::Geometry& geom, const amrex::MultiFab& layout, Lines lines,
-                   const amrex::LPInfo& info)
+                   const amrex::LPInfo& info, bool outlet)
         : amrex::MLABecLaplacian({geom}, {layout.boxArray()}, {layout.DistributionMap()}, info),
-          axis_(lines.axis)
+          axis_(lines.axis), outlet_(outlet)
     {
         for (int m = 0; m < NMGLevels(0); ++m) {
             const auto& layout = *getACoeffs(0, m);
@@ -205,6 +206,7 @@ public:
         const auto f = rhs.const_arrays();
         const auto upper = upper_[m].arrays();
         const bool cyclic = upper_[m].nComp() == 2;
+        const bool outlet = outlet_;
 #ifdef AMREX_USE_GPU
         const auto stride = strides_[m];
         if (stride == 0) {
@@ -270,7 +272,10 @@ public:
                                 lower = w;
                             }
                         }
-                        if (cell[d] < domain.bigEnd(d) || (periodic[d] && !(cyclic && d == axis))) {
+                        if (outlet && d == 2 && cell[d] == domain.bigEnd(d)) {
+                            diagonal += 2. * beta[d][n](cell + e) * h[d] * h[d];
+                        } else if (cell[d] < domain.bigEnd(d)
+                                   || (periodic[d] && !(cyclic && d == axis))) {
                             const double w = beta[d][n](cell + e) * h[d] * h[d];
                             diagonal += w;
                             if (d == axis && t < hi) {
@@ -318,6 +323,7 @@ public:
 
 private:
     int axis_;
+    bool outlet_;
 #ifdef AMREX_USE_GPU
     amrex::Vector<amrex::Long> strides_;
 #endif
@@ -435,15 +441,79 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
     return reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local));
 }
 
-bool compatible(double rhs_norm, double sum, amrex::Long cells)
+double compatibility_limit(double rhs_norm, amrex::Long cells)
 {
     // Allow roundoff in the global sum on the square-root scale. A coherent
     // imbalance grows linearly with the number of cells and must be rejected.
     constexpr double compatibility_tol = 1.0e-13;
+    return compatibility_tol * std::sqrt(double(cells)) * rhs_norm;
+}
+
+bool compatible(double rhs_norm, double sum, amrex::Long cells)
+{
     if (!std::isfinite(rhs_norm) || !std::isfinite(sum)) {
         throw CollectiveError("nonfinite projection RHS");
     }
-    return std::abs(sum) <= compatibility_tol * std::sqrt(double(cells)) * rhs_norm;
+    return std::abs(sum) <= compatibility_limit(rhs_norm, cells);
+}
+
+// The area correction at a balanced exit rounds each discharge separately.
+// Put the remaining roundoff on one active face that can represent it, in
+// global index order. Never repair a physical mismatch or change the RHS alone.
+void close_roundoff(const Hierarchy& mesh, amrex::MultiFab& flux, double correction,
+                    double tolerance, double bulk)
+{
+    const auto& x = mesh.metrics(0).axis(0);
+    const auto& y = mesh.metrics(0).axis(1);
+    const double flow = bulk * (x.back() - x.front()) * (y.back() - y.front());
+    const bool compatible_flow =
+        std::isfinite(flow)
+        && std::abs(correction) <= 16. * std::numeric_limits<double>::epsilon() * flow;
+    const auto domain = mesh.Geom(0).Domain();
+    const int end = domain.length(2);
+    const int nx = domain.length(0);
+    constexpr auto missing = std::numeric_limits<int>::max();
+    amrex::ReduceOps<amrex::ReduceOpMin> ops;
+    amrex::ReduceData<int> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        auto box = it.validbox();
+        if (box.bigEnd(2) != end) {
+            continue;
+        }
+        const auto q = flux.const_array(it);
+        ops.eval(
+            box.setRange(2, end), data,
+            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                const double old = q(i, j, k);
+                const double next = old + correction;
+                return {old > 0. && next > 0. && std::abs((next - old) - correction) <= tolerance
+                            ? i + j * nx
+                            : missing};
+            });
+    }
+    // A direct caller can supply a different flow scale on one rank. An
+    // invalid correction must win the same reduction as every candidate.
+    int index = amrex::get<0>(data.value(ops));
+    if (!compatible_flow) {
+        index = -1;
+    }
+    amrex::ParallelDescriptor::ReduceIntMin(index);
+    if (index < 0) {
+        throw CollectiveError("incompatible outlet flux");
+    }
+    if (index == missing) {
+        throw CollectiveError("unrepresentable outlet flux correction");
+    }
+    const IntVect pivot(index % nx, index / nx, end);
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        if (it.validbox().contains(pivot)) {
+            const auto q = flux.array(it);
+            amrex::ParallelFor(1, [=] AMREX_GPU_DEVICE(int) noexcept {
+                q(pivot) += correction;
+            });
+        }
+    }
 }
 
 void remove_mean_pressure(amrex::MultiFab& pressure, amrex::Long cells)
@@ -475,18 +545,40 @@ void correct_orthogonal(FaceFields& fluxes, const amrex::MultiFab& phi,
     }
 }
 
+// Direct callers may not have a FlowState. Agree on the pressure trace
+// before constructing different kinds of linear operator on different ranks.
+std::optional<double> outlet_pressure(const Metrics& metrics, const Boundary& boundary)
+{
+    const auto& side = boundary[5];
+    const bool pressure = side.kind == BoundaryKind::pressure;
+    const double value = pressure ? side.value.pressure : 0.;
+    const bool inlet = boundary[4].kind == BoundaryKind::inlet;
+    const bool outlet = pressure || side.kind == BoundaryKind::balance;
+    const bool valid = metrics.has_inlet() ? inlet && outlet && std::isfinite(value)
+                                           : !metrics.check_only_inlet() && !inlet && !outlet;
+    const double level = valid ? value : 0.;
+    // Maxima of x and -x give the full range in one setup collective.
+    double range[]{double(!valid), double(pressure), -double(pressure), level, -level};
+    amrex::ParallelDescriptor::ReduceRealMax(range, 5);
+    if (range[0] != 0. || range[1] != -range[2] || range[3] != -range[4]) {
+        throw CollectiveError("invalid or inconsistent mapped pressure boundary");
+    }
+    return pressure ? std::optional<double>{value} : std::nullopt;
+}
+
 } // namespace
 
-void Projection::correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, double dt) const
+void Projection::correct_fluxes(FaceFields& fluxes, const amrex::MultiFab& phi, double dt,
+                                double reference) const
 {
     if (tensor_) {
-        tensor_->correct(fluxes, phi, dt);
+        tensor_->correct(fluxes, phi, dt, reference);
     } else {
         correct_orthogonal(fluxes, phi, conductance_, mesh_.Geom(0), dt);
     }
 }
 
-Projection::Projection(const Hierarchy& mesh)
+Projection::Projection(const Hierarchy& mesh, const Boundary& boundary)
     : mesh_(mesh), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
     if (mesh.finestLevel() != 0) {
@@ -507,7 +599,10 @@ Projection::Projection(const Hierarchy& mesh)
         for (int d = 0; d < 3; ++d) {
             bc[d] = geom.isPeriodic(d) ? amrex::LinOpBCType::Periodic : amrex::LinOpBCType::Neumann;
         }
-        tensor_ = std::make_unique<Tensor>(mesh, beta, peak);
+        if (metrics.has_nodes()) {
+            outlet_ = outlet_pressure(metrics, boundary);
+        }
+        tensor_ = std::make_unique<Tensor>(mesh, beta, peak, outlet_.has_value());
     } else {
         coefficients(mesh, conductance_, bc, beta);
     }
@@ -524,7 +619,8 @@ Projection::Projection(const Hierarchy& mesh)
         }
 #endif
         const auto& layout = line_rhs_.isDefined() ? line_rhs_ : rhs_;
-        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, lines, info);
+        op_ = std::make_unique<LineRelaxation>(
+            mesh.Geom(0), layout, lines, info, outlet_.has_value());
     } else {
         op_.reset(new amrex::MLABecLaplacian(
             {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
@@ -538,7 +634,11 @@ Projection::Projection(const Hierarchy& mesh)
             beta[d] = std::move(packed);
         }
     }
-    op_->setDomainBC(bc, bc);
+    auto high = bc;
+    if (outlet_) {
+        high[2] = amrex::LinOpBCType::Dirichlet;
+    }
+    op_->setDomainBC(bc, high);
     op_->setLevelBC(0, nullptr);
     op_->setScalars(0.0, 1.0);
     op_->setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
@@ -551,6 +651,13 @@ Projection::Projection(const Hierarchy& mesh)
     solver_->setConvergenceNormType(amrex::MLMGNormType::bnorm);
     solver_->setBottomVerbose(0);
     solver_->setThrowException(true);
+    if (metrics.has_inlet()) {
+        // A thin block may not coarsen at all. Give CG one iteration per
+        // bottom unknown on small blocks, falling back to BiCGStab.
+        solver_->setBottomSolver(amrex::BottomSolver::cgbicg);
+        const auto count = op_->Geom(0, op_->NMGLevels(0) - 1).Domain().numPts();
+        solver_->setBottomMaxIter(static_cast<int>(std::clamp<amrex::Long>(count, 200, 4096)));
+    }
     if (axis >= 0) {
 #ifdef AMREX_USE_GPU
         // The orthogonal -DG is positive on the mean-free subspace. CG
@@ -578,9 +685,14 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
         // The orthogonal initial-residual screen omits the mixed derivatives.
         previous = nullptr;
     }
-    const auto [rhs_norm, sum, residual] =
-        assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
-    if (!compatible(rhs_norm, sum, cells)) {
+    auto stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+    if (mesh_.metrics(0).has_inlet() && !outlet_ && !compatible(stats[0], stats[1], cells)) {
+        close_roundoff(mesh_, predictor.flux[2], dt * stats[1],
+                       0.5 * compatibility_limit(stats[0], cells) * dt, options.bulk);
+        stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+    }
+    const auto [rhs_norm, sum, residual] = stats;
+    if (!compatible(rhs_norm, sum, cells) && !outlet_) {
         throw CollectiveError("incompatible projection RHS");
     }
     const bool reuse = previous && residual < rhs_norm;
@@ -619,6 +731,16 @@ SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
                             const amrex::MultiFab* previous)
 {
     const auto result = solve_pressure(predictor, options, previous);
+    if (outlet_) {
+        // Solve for p - p_exit. Restore the absolute level only after the
+        // correction, including the zero-RHS case.
+        auto& pressure = predictor.pressure;
+        if (result) {
+            correct_fluxes(predictor.flux, tensor_->solution(pressure), options.dt);
+        }
+        pressure.plus(*outlet_, 0, 1, 0);
+        return result.value_or(SolveInfo{});
+    }
     if (!result) {
         return {};
     }
@@ -634,7 +756,7 @@ SolveInfo Projection::increment(LevelFields& predictor, const RunOptions& option
                                 const amrex::MultiFab& base)
 {
     const auto& geom = mesh_.Geom(0);
-    correct_fluxes(predictor.flux, base, options.dt);
+    correct_fluxes(predictor.flux, base, options.dt, outlet_.value_or(0.));
     const auto result = solve_pressure(predictor, options, nullptr);
     auto& delta = predictor.pressure;
     if (result) {
@@ -646,7 +768,9 @@ SolveInfo Projection::increment(LevelFields& predictor, const RunOptions& option
 
     // Reuse the increment storage. The trial refresh will fill the full pressure halos.
     amrex::MultiFab::Add(delta, base, 0, 0, 1, 0);
-    remove_mean_pressure(delta, geom.Domain().numPts());
+    if (!outlet_) {
+        remove_mean_pressure(delta, geom.Domain().numPts());
+    }
     return result.value_or(SolveInfo{});
 }
 

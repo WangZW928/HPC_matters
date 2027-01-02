@@ -62,8 +62,7 @@ double relaxation(const MultiFab& r, const MultiFab& ar, double scale)
 
 Diffusion::Diffusion(const Hierarchy& mesh, bool on_faces)
     : mesh_(mesh), on_faces_(on_faces), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0),
-      residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3,
-                mesh.metrics(0).has_nodes() && mesh.Geom(0).isAllPeriodic() ? 0 : 1),
+      residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
       image_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0)
 {
     if (!on_faces_) {
