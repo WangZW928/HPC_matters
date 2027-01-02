@@ -3,8 +3,8 @@ question = "曲线网格上的面输运、黏性通量与中心到面的加速�
 scope = "单层常黏度。全周期扭曲节点和均匀仿射斜切单独检查动量。单块外部节点可从均匀初场推进，检查周期、静止壁、恒定切向移动壁、体力驱动通道、快照及换分区续算。"
 baseline = "2b9d441 的 amrex_port/examples/channel.in 确定体力驱动的迁移目标。当前用全周期散度为零的平面波及其解析导数独立验证空间算子。"
 reuse = "复用单块节点读入、面积、体积、速度重构、周期同步和动量入口。保留原有正交壁面模板。"
-non_goals = "不承诺旧版通道逐场重现、开口、滑移、多块和多层。"
-budget = "FP64。动量算子取 16³、32³、64³，Box 边长上限 16。扭曲通道取 6³ 至 96³，Box 边长上限 4 至 48。串行、单节点双进程 CPU、单卡及双卡。"
+non_goals = "不承诺旧版通道逐场重现、滑移、多块和多层。开口边界按 open_channel 和 bump 计划单独检查。"
+budget = "FP64。动量算子取 16³、32³、64³，Box 边长上限 16。扭曲通道取 6³ 至 96³，Box 边长上限 4 至 48。串行和双进程 CPU。固定 48³ 通道和 64³ 周期线测单节点一、二、四卡及两节点各双卡。"
 promote_if = "完成曲线压力与动量联合推进、物理边界处理和旧版通道对照，并核对时间层和收支后再复核。"
 stop_if = "面副本不一致、自由流或动量收支超限，或任一被测项失去收敛时保留失败。"
 review_at = "开放自由出口、长期文件格式或多块耦合前。"
@@ -26,6 +26,13 @@ inputs = [
     "experiments/warped_channel/Restore.cpp",
     "experiments/warped_channel/channel.py",
     "experiments/warped_channel/audit.py",
+    "experiments/warped_channel/impulse.py",
+    "experiments/warped_channel/scaling.py",
+    "tests/performance/Traffic.cpp",
+    "tests/performance/traffic.py",
+    "tests/performance/analyze.py",
+    "tests/performance/collect.py",
+    "tests/performance/reference.py",
     "experiments/warped_channel/restart.py",
     "src/numerics/time/Diffusion.H",
     "src/numerics/time/Diffusion.cpp",

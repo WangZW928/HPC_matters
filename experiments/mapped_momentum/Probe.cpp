@@ -1,11 +1,15 @@
 #include "execution/Collective.H"
 #include "execution/Launch.H"
 #include "execution/MaxAndSums.H"
+#include "numerics/operators/Halo.H"
 #include "numerics/operators/Momentum.H"
 #include "numerics/projection/Projection.H"
+#include "numerics/time/Explicit.H"
+#include "simulation/Run.H"
 #include <AMReX_Reduce.H>
 #include <algorithm>
 #include <iomanip>
+#include <string_view>
 
 namespace {
 using amrex::IntVect;
@@ -164,8 +168,198 @@ void check_copies(const avwis::LevelFields& predicted, const amrex::Periodicity&
     }
 }
 
+template <class F> void require_rejection(F attempt, std::string_view reason)
+{
+    int rejected = 0;
+    try {
+        attempt();
+    } catch (const avwis::CollectiveError& error) {
+        rejected = error.what() == reason;
+    }
+    amrex::ParallelDescriptor::ReduceIntMin(rejected);
+    if (!rejected) {
+        throw avwis::CollectiveError("accepted an unsupported mapped channel");
+    }
+}
+
+// One outlet strip carries an extra roundoff-sized flux. Only the root
+// regards it as roundoff, but every rank must reject it before any write.
+void check_roundoff(const avwis::Hierarchy& mesh, const avwis::Inputs& in)
+{
+    avwis::Projection projection(mesh, in.boundary);
+    avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    fields.pressure.setVal(0.);
+    fields.flux[0].setVal(0.);
+    fields.flux[1].setVal(0.);
+    auto& flux = fields.flux[2];
+    flux.setVal(1. / (in.cells[0] * in.cells[1]));
+    const IntVect pivot(0, 0, in.cells[2]);
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        if (it.validbox().contains(pivot)) {
+            const auto q = flux.array(it);
+            amrex::ParallelFor(1, [=] AMREX_GPU_DEVICE(int) noexcept {
+                q(pivot) += 0x1p-50;
+            });
+        }
+    }
+    auto run = in.run;
+    run.dt = 1.;
+    run.bulk = amrex::ParallelDescriptor::IOProcessor() ? 1. : 0.001;
+    require_rejection(
+        [&] {
+            projection.apply(fields, run);
+        },
+        "incompatible outlet flux");
+}
+
+void check_channel_interfaces(const avwis::Hierarchy& mesh, const avwis::Inputs& in)
+{
+    constexpr auto invalid = "invalid or inconsistent mapped pressure boundary";
+    auto check = in;
+    check.run.steps = 0;
+    const avwis::Hierarchy startup(check);
+    require_rejection(
+        [&] {
+            avwis::Projection missing(startup, check.boundary);
+        },
+        invalid);
+    require_rejection(
+        [&] {
+            avwis::Projection omitted(mesh);
+        },
+        invalid);
+    if (amrex::ParallelDescriptor::NProcs() > 1) {
+        auto bc = in.boundary;
+        const bool pressure = bc[5].kind == avwis::BoundaryKind::pressure;
+        bc[5].value.pressure = 0.;
+        if (!amrex::ParallelDescriptor::IOProcessor()) {
+            bc[5].kind = avwis::BoundaryKind::pressure;
+            bc[5].value.pressure = pressure ? 2. : 0.;
+        }
+        require_rejection(
+            [&] {
+                avwis::Projection different(mesh, bc);
+            },
+            invalid);
+        if (!pressure) {
+            check_roundoff(mesh, in);
+        }
+    }
+    avwis::FlowState state(mesh, in);
+    auto implicit = in;
+    implicit.run.integrator = avwis::Integrator::imex;
+    require_rejection(
+        [&] {
+            avwis::evolve(mesh, state, implicit);
+        },
+        "invalid or inconsistent fixed schedule");
+    require_rejection(
+        [&] {
+            avwis::ExplicitStepper step(mesh, implicit.run, in.boundary);
+        },
+        "mapped inlet requires explicit time integration");
+    if (state.current().clock().step || state.previous()) {
+        throw avwis::CollectiveError("rejected channel changed accepted state");
+    }
+}
+
+// The y faces are oblique. Check the reflection at each y node, including
+// the intersections with the two walls, using the actual state halos.
+double inlet_halo(const avwis::Hierarchy& mesh, const avwis::Inputs& in)
+{
+    const avwis::BoundaryFunction sample = [](int side, const avwis::BoundarySide& bc, double,
+                                              double time) noexcept {
+        auto value = bc.value;
+        if (side == 5 && bc.kind == avwis::BoundaryKind::pressure) {
+            value.pressure = time;
+        }
+        return value;
+    };
+    avwis::FlowState state(mesh, in, sample);
+    const auto& flux = state.current().level(0).flux[1];
+    const double h = 1. / in.cells[1];
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        auto box = it.validbox();
+        if (box.smallEnd(2) != 0) {
+            continue;
+        }
+        const auto m = mesh.metrics(0).view(it);
+        const auto q = flux.const_array(it);
+        ops.eval(
+            box.setRange(2, 0), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                const double y = j * h;
+                const auto area = m.area(1, IntVect(i, j, k));
+                const double target = 6. * y * (1. - y) * area[2];
+                return {avwis::finite_magnitude(0.5 * (q(i, j, -1) + q(i, j, 0)) - target)};
+            });
+    }
+    double error = amrex::get<0>(data.value(ops));
+    amrex::ParallelDescriptor::ReduceRealMax(error);
+    require_rejection(
+        [&] {
+            avwis::evolve(mesh, state, in);
+        },
+        "invalid or inconsistent fixed schedule");
+    if (state.current().clock().step || state.previous()) {
+        throw avwis::CollectiveError("accepted mapped outlet callback");
+    }
+    return error;
+}
+
+// Prescribe the quadratic strip averages only on valid cells. The real
+// halo fill and the two end stencils must preserve the viscous derivative.
+void inlet_viscosity(const avwis::Inputs& in, std::ostream& out)
+{
+    avwis::Hierarchy mesh(in);
+    check_channel_interfaces(mesh, in);
+    const double h = 1. / in.cells[1];
+    amrex::MultiFab velocity(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1);
+    amrex::MultiFab result(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0);
+    for (amrex::MFIter it(velocity); it.isValid(); ++it) {
+        const auto u = velocity.array(it);
+        const auto m = mesh.metrics(0).view(it);
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const auto center = m.center(IntVect(i, j, k));
+            const double y = center[1];
+            u(i, j, k, 0) = 0.;
+            u(i, j, k, 1) = 0.;
+            u(i, j, k, 2) = 6. * y * (1. - y) - 0.5 * h * h;
+        });
+    }
+    avwis::fill_velocity(mesh, 0, velocity, in.boundary);
+    avwis::RunOptions run;
+    run.viscosity = nu;
+    avwis::momentum(mesh, nullptr, velocity, in.boundary, 0., result, run);
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    auto strip = mesh.Geom(0).Domain();
+    strip.grow(1, -1);
+    for (amrex::MFIter it(result); it.isValid(); ++it) {
+        const auto a = result.const_array(it);
+        const auto box = it.validbox() & strip;
+        if (box.ok()) {
+            ops.eval(box, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                return {avwis::finite_magnitude(a(i, j, k, 2) + 12. * nu)};
+            });
+        }
+    }
+    double error = amrex::get<0>(data.value(ops));
+    amrex::ParallelDescriptor::ReduceRealMax(error);
+    const auto halo = inlet_halo(mesh, in);
+    out << " channel_diffusion=" << error << " inlet_halo=" << halo;
+}
+
 void probe(const avwis::Inputs& in, std::ostream& out)
 {
+    if (in.periodic == avwis::Index{1, 0, 0}
+        && in.boundary[4].profile == avwis::VelocityProfile::parabolic_y
+        && in.grid_format == "binary" && in.run.steps > 0) {
+        return inlet_viscosity(in, out);
+    }
     // The seed uses level-zero geometry, including for high-side face nodes.
     if (in.refined() || in.periodic != avwis::Index{1, 1, 1}
         || *std::min_element(in.cells.begin(), in.cells.end()) < 4) {

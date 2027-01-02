@@ -56,7 +56,45 @@ def check(cmd, path, ranks, n, box, shear, reject=False):
     return [float(row[key]) for key in ("advection", "diffusion", "face")]
 
 
+def inlet(cmd, path, n, slope, pressure):
+    grid = path/"inlet.dat"
+    with grid.open("wb") as f:
+        f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+        for d in range(3):
+            array("d", ((i/n, (j+k*slope)/n, k/n)[d]
+                        for k in range(n+1) for j in range(n+1) for i in range(n+1))).tofile(f)
+    cfg = path/"inlet"
+    outlet = "pressure\navwis.bc.zhi.pressure = 0" if pressure else "balance"
+    cfg.write_text(f"""avwis.n_cell = {n} {n} {n}
+avwis.max_grid_size = 4
+avwis.grid_file = {grid}
+avwis.grid_format = binary
+avwis.periodic = 1 0 0
+avwis.bc.ylo = wall
+avwis.bc.yhi = wall
+avwis.bc.zlo = inlet
+avwis.bc.zlo.velocity = 0 0 1
+avwis.bc.zhi = {outlet}
+avwis.run.inlet = parabolic
+avwis.run.initial = poiseuille
+avwis.run.dt = .001
+avwis.run.nu = .01
+avwis.run.steps = 1
+""")
+    p = run_checked([*cmd, "--check", str(cfg)], timeout=120)
+    print(p.stdout, flush=True)
+    p.check_returncode()
+    line, = [s for s in p.stdout.splitlines() if s.startswith("AVWiS check ")]
+    terms = dict(token.split("=", 1) for token in line.split() if "=" in token)
+    if not all(0 <= float(terms[key]) < 1e-11 for key in ("channel_diffusion", "inlet_halo")):
+        raise ValueError(line)
+
+
 def study(cmd, ranks, path, debug=False):
+    for n in (8, 16):
+        for slope in (-.125, 0., .125):
+            for pressure in (False, True):
+                inlet(cmd, path, n, slope, pressure)
     sizes = (16, 20, 24) if debug else (16, 32, 64)
     for shear in (0., .25):
         previous = None

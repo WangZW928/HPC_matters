@@ -1,0 +1,41 @@
+stage = "research"
+question = "给定入口体积流率后，出口平衡与定压投影能否分别保持逐单元连续性和全截面流量？"
+scope = "单块节点，x 周期，y 无滑移，z 矩形入口、平面出口。入口均匀或按抛物线分布，出口平衡流量或给定恒定运动学压力。"
+baseline = "2b9d441 的 amrex_port/examples/bump.in 给出开口通道设置。以直通道线性压力解、独立截面积分和同一时刻连续推进为参照。"
+reuse = "复用已有入口和出口类型、边界流量修正、显式推进、单块张量投影与换分区续算。"
+non_goals = "不承诺任意方向、反向来流、非平面出口、时变剖面、IMEX 或多块连接。"
+budget = "FP64，8³，单进程与双进程，CPU 和 A100，Box 4 与 8。"
+promote_if = "逐面入口、截面流量、壁面零穿透、定压出口响应及换分区恢复均经独立复算，另有物理对照。"
+stop_if = "出口修正破坏局部连续性、改变给定入口通量或改变检查点中的已接受状态。"
+review_at = "扩展入口几何、回流模型或压力边界类型前。"
+decision = "沿用现有配置做单块研究试算。正式支持另行复核。"
+inputs = [
+    "@core",
+    "src/conditions/Initial.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/UserFunctions.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/execution/MaxAndSums.H",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Divergence.H",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Tensor.cpp",
+    "src/numerics/time/Explicit.H",
+    "src/numerics/time/Explicit.cpp",
+    "src/numerics/time/Diffusion.H",
+    "src/numerics/time/Diffusion.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
+    "tests/integration/check_nodes.py",
+    "tests/integration/check_mapped_momentum.py",
+    "experiments/mapped_momentum/Probe.cpp",
+    "experiments/warped_channel/Restore.cpp",
+    "experiments/warped_channel/sections.py",
+]

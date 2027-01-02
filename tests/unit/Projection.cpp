@@ -543,7 +543,7 @@ void check_schedule(avwis::Inputs in)
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh, in);
     const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
-    for (int field = 0; field < (serial ? 3 : 19); ++field) {
+    for (int field = 0; field < (serial ? 3 : 20); ++field) {
         auto test = in;
         if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
             if (field == 0) {
@@ -574,8 +574,10 @@ void check_schedule(avwis::Inputs in)
                 test.run.force[field - 12] += 1.;
             } else if (field < 18) {
                 test.run.rate[field - 15] += 1.;
-            } else {
+            } else if (field == 18) {
                 test.run.user_source = !in.run.user_source;
+            } else {
+                test.run.bulk += 1.;
             }
         }
         int rejected = 0;

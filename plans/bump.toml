@@ -1,0 +1,41 @@
+stage = "research"
+question = "在完整三维凸起网格上，出口条件如何影响截面流量、运动学压差和换分区续算？"
+scope = "保留 5×45×21 组节点及展向扰动。另测壁法向抽稀、进出口各延长一层直段的配对网格。"
+baseline = "2b9d441 的 amrex_port/tests/legacy_replay/bump_channel.py 提供坐标重排及抽稀规则。按节点独立重算体积、逐截面流率和压差。"
+reuse = "复用 open_channel 的入口、流函数初场、出口、投影及 HDF5 读写。"
+non_goals = "没有复演旧版局部混合初场、PETSc 时间积分或可压缩湍流算例。"
+budget = "FP64，单块 4×20×44 和 4×9×46，各 21 步，单进程和双进程 CPU。"
+promote_if = "取得同初态、同边界与时间层的旧版对照，完成压力敏感性、网格加密及步长研究。"
+stop_if = "节点、各截面总流量、壁面零穿透、局部连续性或续算时钟任一检查失败。"
+review_at = "扩大到更密网格、引入长时间统计或对外发布压差前。"
+decision = "先核对守恒和出口条件，压差保留为研究记录。"
+inputs = [
+    "@core",
+    "src/conditions/Initial.H",
+    "src/conditions/Initial.cpp",
+    "src/conditions/UserFunctions.H",
+    "src/diagnostics/Step.H",
+    "src/diagnostics/Step.cpp",
+    "src/execution/MaxAndSums.H",
+    "src/io/Fields.H",
+    "src/io/Fields.cpp",
+    "src/numerics/linear/Solve.H",
+    "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Divergence.H",
+    "src/numerics/operators/Momentum.H",
+    "src/numerics/operators/Momentum.cpp",
+    "src/numerics/projection/Projection.H",
+    "src/numerics/projection/Projection.cpp",
+    "src/numerics/projection/Tensor.cpp",
+    "src/numerics/time/Explicit.H",
+    "src/numerics/time/Explicit.cpp",
+    "src/numerics/time/Diffusion.H",
+    "src/numerics/time/Diffusion.cpp",
+    "src/simulation/Run.H",
+    "src/simulation/Run.cpp",
+    "tests/integration/check_nodes.py",
+    "tests/integration/check_mapped_momentum.py",
+    "experiments/mapped_momentum/Probe.cpp",
+    "experiments/warped_channel/Restore.cpp",
+    "experiments/warped_channel/sections.py",
+]

@@ -214,8 +214,104 @@ def periodic_impulse(path, cmd):
                 raise ValueError(("periodic momentum", method, total, expected))
 
 
+def open_channel(path, cmd):
+    import h5py
+    import numpy as np
+    n = 8
+    cfg = setup(path, n, 4, True)
+    k, j, i = np.indices((n+1,)*3)
+    y = (j/n)**1.5
+
+    def grid(height):
+        bump = height*np.sin(np.pi*k/n)**2
+        with (path/"nodes.dat").open("wb") as f:
+            f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+            np.stack((i/n, y+(1-y)*bump, k/n)).tofile(f)
+
+    args = [*cmd, "--run", cfg, "avwis.periodic=1 0 0", "avwis.bc.zlo=inlet",
+            "avwis.bc.zlo.velocity=0 0 1", "avwis.run.integrator=midpoint",
+            "avwis.run.steps=2", "avwis.run.dt=0.001", "avwis.run.nu=0"]
+    pressure = ["avwis.bc.zhi=pressure", "avwis.bc.zhi.pressure=2"]
+    balance = ["avwis.bc.zhi=balance"]
+    # A uniform Cartesian velocity and the streamfunction seed differ on
+    # a duct sheared in x. Never silently replace an explicit initial speed.
+    with (path/"nodes.dat").open("wb") as f:
+        f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+        np.stack((i/n+k/(8*n), j/n, k/n)).tofile(f)
+    for outlet in (pressure, balance):
+        execute([*args, *outlet, "avwis.velocity=0 0 1"], "invalid mapped inlet")
+    grid(0)
+    # Constant axial forcing balanced exactly by a linear pressure,
+    # including the half-cell at the nonzero Dirichlet exit.
+    execute([*args, *pressure, "avwis.run.force=0 0 1", f"avwis.run.snapshot={path}/linear"])
+    with h5py.File(path/"linear.2.h5") as f:
+        p = 1+(np.arange(n)+.5)/n
+        if not (np.max(abs(f["pressure"][:]-p[:, None, None])) < 5e-10
+                and np.max(abs(f["w"][:]-1)) < 5e-12):
+            raise ValueError("incorrect outlet trace or increment")
+
+    grid(.04)
+    profile = ["avwis.run.initial=poiseuille", "avwis.run.inlet=parabolic", "avwis.run.nu=.01"]
+    execute([*args, *profile, *pressure, "avwis.run.integrator=imex"], "invalid mapped inlet")
+    eta = y[0, :, 0]
+    inlet = np.diff(eta**2*(3-2*eta))/n
+    execute([*cmd, "--check", *args[len(cmd)+1:], *profile, *balance])
+    for exit_args in (pressure, balance):
+        prefix = path/exit_args[0].split("=")[1]
+        run = [*args, *profile, *exit_args]
+        execute([*run, f"avwis.run.snapshot={prefix}", f"avwis.run.checkpoint={prefix}-c",
+                 "avwis.run.interval=1"])
+        execute([*run, f"avwis.run.restart={prefix}-c.1.h5", "avwis.max_grid_size=8",
+                 f"avwis.run.snapshot={prefix}-continued"])
+        with h5py.File(f"{prefix}.2.h5") as f, h5py.File(f"{prefix}-continued.2.h5") as g:
+            x, v, z = (f[c][:] for c in ("qx", "qy", "qz"))
+            net = np.roll(x, -1, axis=2)-x + np.diff(v, axis=1) + np.diff(z, axis=0)
+            if not (np.max(abs(z[0]-inlet[:, None])) < 5e-15
+                    and np.max(abs(z.sum(axis=(1, 2))-1)) < 5e-12
+                    and np.all(v[:, (0, -1)] == 0) and np.max(abs(net)) < 5e-14):
+                raise ValueError("open section flux")
+            for key in ("qx", "qy", "qz", "pressure", "u", "v", "w", "clock"):
+                if not np.max(abs(f[key][:]-g[key][:])) < 5e-10:
+                    raise ValueError(("open restart", key))
+    execute([*args, *profile, *pressure, "avwis.run.restart="+str(path/"balance-c.1.h5")],
+            "metadata mismatch")
+    with (path/"nodes.dat").open("wb") as f:
+        f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+        np.stack((i/n, y, k/n+.005*y)).tofile(f)
+    execute([*args, *pressure], "rectangular z inlet")
+
+    # A straight duct can have different strip areas at adjacent sections.
+    # Copying the donor discharge preserves total flow but corrupts free stream.
+    eta = j/n
+    with (path/"nodes.dat").open("wb") as f:
+        f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+        np.stack((i/n, eta+.125*(k/n)*eta*(1-eta), k/n)).tofile(f)
+    for exit_args, level in ((pressure, 2), (balance, 0)):
+        for dt in (.001, .0005):
+            prefix = path/f"free-{level}-{dt}"
+            execute([*args, *exit_args, "avwis.run.steps=1", f"avwis.run.dt={dt}",
+                     f"avwis.run.snapshot={prefix}"])
+            with h5py.File(f"{prefix}.1.h5") as f:
+                for name, exact in (("u", 0), ("v", 0), ("w", 1), ("pressure", level)):
+                    if not np.max(abs(f[name][:]-exact)) < 5e-12:
+                        raise ValueError(("free stream at outlet", name, dt))
+
+    # Subtracting two cumulative integrals would erase the last strip.
+    eps = 2.**-30
+    setup(path, 4, 4, True)
+    small_grid(path, lambda i, j, k: (i/4, (0., .25, .5, 1-eps, 1.)[j], k/4))
+    execute([*args, *pressure, *profile, "avwis.run.nu=0", "avwis.run.steps=1",
+             f"avwis.run.snapshot={path}/thin"])
+    with h5py.File(path/"thin.1.h5") as f:
+        top = .25*eps**2*(3-2*eps)
+        if not np.max(abs(f["qz"][:, -1, :]/top-1)) < 5e-12:
+            raise ValueError("lost top strip discharge")
+
+
 def advance(path, ranks, cmd, hdf5, custom_udf=False):
     stretched_walls(path, cmd, hdf5)
+    if hdf5:
+        open_channel(path, cmd)
     n = 12
     dt = .00025
     nu = .01
