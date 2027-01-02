@@ -3,7 +3,6 @@
 #include "diagnostics/Step.H"
 #include "numerics/time/Explicit.H"
 #include "execution/Collective.H"
-#include "io/Fields.H"
 #include <AMReX_Reduce.H>
 #include <AMReX_Utility.H>
 #include <algorithm>
@@ -138,7 +137,8 @@ void advance(const Hierarchy& mesh, FlowState& state, ExplicitStepper& integrato
 
 } // namespace
 
-void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
+void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in,
+            [[maybe_unused]] const FieldIO& io)
 {
     const auto& run = in.run;
     const FixedSteps steps(state, run);
@@ -164,10 +164,10 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in)
 #ifdef AVWIS_HDF5
         if (step == run.steps || (run.interval && step % run.interval == 0)) {
             if (!run.snapshot.empty()) {
-                save_fields(mesh, state, in, run.snapshot, false);
+                io.save_fields(mesh, state, in, run.snapshot, false);
             }
             if (!run.checkpoint.empty()) {
-                save_fields(mesh, state, in, run.checkpoint, true);
+                io.save_fields(mesh, state, in, run.checkpoint, true);
             }
         }
 #endif
@@ -197,10 +197,11 @@ void run_simulation(const Inputs& in, std::ostream& report)
             throw CollectiveError("initial velocity must be tangential to every physical face");
         }
     }
+    FieldIO io;
     const auto seed = [&](const Hierarchy& hierarchy, int, LevelFields& fields, Clock& clock) {
 #ifdef AVWIS_HDF5
         if (!run.restart.empty()) {
-            load_checkpoint(hierarchy, fields, clock, in);
+            io.load_checkpoint(hierarchy, fields, clock, in);
             return;
         }
 #else
@@ -212,7 +213,7 @@ void run_simulation(const Inputs& in, std::ostream& report)
     // Each stage overwrites the full trial. refresh_trial still validates all fields,
     // reconstructed velocities and halos after synchronizing shared faces.
     state.check_intermediate_values(false);
-    evolve(mesh, state, in);
+    evolve(mesh, state, in, io);
     const auto& clock = state.current().clock();
     report << std::setprecision(17) << " integrator=" << integrator_name(run.integrator)
            << " steps=" << clock.step << " time=" << clock.time << " dt=" << clock.dt

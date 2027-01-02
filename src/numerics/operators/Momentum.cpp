@@ -99,7 +99,7 @@ void momentum(const Hierarchy& mesh, const FlowState& state, amrex::MultiFab& ac
              acceleration, run);
 }
 
-void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::MultiFab& velocity,
+void momentum(const Hierarchy& mesh, const LevelFields* fields, const amrex::MultiFab& velocity,
               const Boundary& boundary, double time, amrex::MultiFab& acceleration,
               const RunOptions& run)
 {
@@ -126,9 +126,12 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
         const auto u = velocity.const_array(it);
         const auto metrics = mesh.metrics(0).view(it);
         const auto result = acceleration.array(it);
-        amrex::GpuArray<MetricView::Field, 3> flux;
-        for (int d = 0; d < 3; ++d) {
-            flux[d] = fields.flux[d].const_array(it);
+        amrex::GpuArray<MetricView::Field, 3> flux{};
+        const bool transport = fields != nullptr;
+        if (transport) {
+            for (int d = 0; d < 3; ++d) {
+                flux[d] = fields->flux[d].const_array(it);
+            }
         }
 
         // All components use the same face geometry, donor and normal flux.
@@ -145,11 +148,13 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
                         !periodic[d] && hi[d] == extent[d]
                             ? wall_transfer(
                                   metrics, u, d, hi, -1, wall_velocity[2 * d + 1], viscosity)
-                            : mapped_transfer(metrics, u, flux[d](hi), d, hi, viscosity);
+                            : mapped_transfer(
+                                  metrics, u, transport ? flux[d](hi) : 0.0, d, hi, viscosity);
                     const auto lower =
                         !periodic[d] && cell[d] == 0
                             ? wall_transfer(metrics, u, d, cell, 1, wall_velocity[2 * d], viscosity)
-                            : -mapped_transfer(metrics, u, flux[d](cell), d, cell, viscosity);
+                            : -mapped_transfer(
+                                  metrics, u, transport ? flux[d](cell) : 0.0, d, cell, viscosity);
                     rhs += upper + lower;
                     continue;
                 }
@@ -176,7 +181,7 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
                             donor[d] = periodic[d] ? (sign < 0 ? extent[d] - 1 : 0) : cell[d];
                         }
                         const double neighbor_width = metrics.width(d, donor);
-                        const double outward = sign * flux[d](face);
+                        const double outward = transport ? sign * flux[d](face) : 0.0;
                         for (int c = 0; c < 3; ++c) {
                             const double other = u(neighbor, c);
                             const double transported =
@@ -205,7 +210,7 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
     }
 }
 
-void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields& current,
+void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields* current,
              LevelFields& next, double dt, double weight)
 {
     const bool mapped = mapped_grid(mesh);
@@ -216,13 +221,16 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
         for (amrex::MFIter it(next.flux[d]); it.isValid(); ++it) {
             const auto metrics = mesh.metrics(0).view(it);
             const auto rhs = acceleration.const_array(it);
-            const auto current_flux = current.flux[d].const_array(it);
+            const bool increment = current == nullptr;
+            const auto current_flux =
+                increment ? MetricView::Field{} : current->flux[d].const_array(it);
             const auto predicted_flux = next.flux[d].array(it);
 
             amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const IntVect face(i, j, k);
+                const double base = increment ? 0.0 : current_flux(face);
                 if (!periodic && (face[d] == 0 || face[d] == n)) {
-                    predicted_flux(face) = current_flux(face);
+                    predicted_flux(face) = base;
                     return;
                 }
 
@@ -251,11 +259,11 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
                     }
                     const double left_width = metrics.width(d, lo);
                     const double right_width = metrics.width(d, hi);
+                    // Half of each cell's impulse belongs to this dual volume.
                     change = dt * area[d]
-                             * (right_width * rhs(face - step, d) + left_width * rhs(face, d))
+                             * (left_width * rhs(face - step, d) + right_width * rhs(face, d))
                              / (left_width + right_width);
                 }
-                const double base = current_flux(face);
                 // The RHS is complete. Each thread reads only the face it overwrites.
                 predicted_flux(face) =
                     weight == 1.0 ? base + change

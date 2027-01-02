@@ -113,7 +113,7 @@ if(AVWIS_RUN)
     target_compile_definitions(avwis PRIVATE AVWIS_RUN)
     target_link_libraries(avwis PRIVATE avwis_solver)
     install(DIRECTORY cases/runtime cases/laminar_channel DESTINATION share/avwis/cases)
-    set(run_profile "projected-v3-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "projected-v4-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
     set(run_profile "check-only")
 endif()
@@ -219,7 +219,10 @@ if(BUILD_TESTING)
                 add_test(NAME node_restart_mpi COMMAND "${Python3_EXECUTABLE}"
                     "${warped}/restart.py" --probe $<TARGET_FILE:test_restore> --ranks 2 $<TARGET_FILE:avwis>
                     "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
-                set_tests_properties(node_restart_mpi PROPERTIES PROCESSORS 2)
+                add_test(NAME imex_node_restart_mpi COMMAND "${Python3_EXECUTABLE}"
+                    "${warped}/restart.py" --probe $<TARGET_FILE:test_restore> --method imex --ranks 2 $<TARGET_FILE:avwis>
+                    "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+                set_tests_properties(node_restart_mpi imex_node_restart_mpi PROPERTIES PROCESSORS 2)
             endif()
             # Debug instruments every stencil access. Exercise the cold and
             # previous-pressure paths on all three meshes.

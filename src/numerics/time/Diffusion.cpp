@@ -61,25 +61,25 @@ double relaxation(const MultiFab& r, const MultiFab& ar, double scale)
 } // namespace
 
 Diffusion::Diffusion(const Hierarchy& mesh)
-    : mesh_(mesh), zero_(mesh.boxArray(0), mesh.DistributionMap(0), 0),
-      velocity_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
+    : mesh_(mesh), velocity_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
       rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0),
       residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
       image_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0)
-{
-    for (auto& flux : zero_.flux) {
-        flux.setVal(0.0);
-    }
-}
+{}
 
-SolveInfo Diffusion::solve(MultiFab& acceleration, LevelFields& trial, Projection& projection,
-                           const RunOptions& half, Boundary boundary)
+SolveInfo Diffusion::solve(const FlowState& state, MultiFab& acceleration, LevelFields& trial,
+                           Projection& projection, const RunOptions& half)
 {
     SolveInfo info;
-    const double norm = magnitude(acceleration);
+    // F_n is consumed only on valid cells. Exchange ghosts on each actual
+    // predictor input, including the final residual check below.
+    momentum(mesh_, state, rhs_, half);
+    const double norm = magnitude(rhs_);
+    acceleration.setVal(0.0);
     if (norm == 0) {
         return info;
     }
+    auto boundary = state.current().boundary();
     // Moving walls and external forcing are already in F_n. The linear
     // increment has homogeneous walls and no explicit transport or source.
     for (auto& side : boundary) {
@@ -93,20 +93,18 @@ SolveInfo Diffusion::solve(MultiFab& acceleration, LevelFields& trial, Projectio
     const auto apply = [&](MultiFab& v) {
         const auto periodicity = mesh_.Geom(0).periodicity();
         v.FillBoundary(periodicity);
-        predict(mesh_, v, zero_, trial, half.dt);
+        predict(mesh_, v, nullptr, trial, half.dt);
         info.add(projection.apply(trial, half));
         for (auto& q : trial.flux) {
             q.OverrideSync(periodicity);
         }
         reconstruct(mesh_, 0, trial, velocity_);
         fill_velocity(mesh_, 0, velocity_, boundary);
-        momentum(mesh_, zero_, velocity_, boundary, 0, image_, viscous);
+        momentum(mesh_, nullptr, velocity_, boundary, 0, image_, viscous);
         MultiFab::LinComb(image_, 1, v, 0, -1, image_, 0, 0, 3, 0);
     };
 
-    MultiFab::Copy(rhs_, acceleration, 0, 0, 3, 0);
     MultiFab::Copy(residual_, rhs_, 0, 0, 3, 0);
-    acceleration.setVal(0.0);
     double scale = norm;
     for (int i = 0; i < half.max_iter; ++i) {
         apply(residual_);

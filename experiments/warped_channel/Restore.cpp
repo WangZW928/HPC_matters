@@ -10,12 +10,13 @@ void restore(const avwis::Inputs& in, std::ostream& report)
         throw avwis::CollectiveError("restore probe needs both restart and snapshot");
     }
     avwis::Hierarchy mesh(in);
+    avwis::FieldIO io;
     const auto seed = [&](const avwis::Hierarchy& hierarchy, int, avwis::LevelFields& fields,
                           avwis::Clock& clock) {
-        avwis::load_checkpoint(hierarchy, fields, clock, in);
+        io.load_checkpoint(hierarchy, fields, clock, in);
     };
     avwis::FlowState state(mesh, in.velocity, in.pressure, 1, in.boundary, nullptr, seed);
-    avwis::save_fields(mesh, state, in, in.run.snapshot, false);
+    io.save_fields(mesh, state, in, in.run.snapshot, false);
     int fewest = state.current().level(0).pressure.local_size();
     int most = fewest;
     amrex::ParallelDescriptor::ReduceIntMin(fewest);

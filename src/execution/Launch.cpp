@@ -32,7 +32,7 @@ constexpr auto backend = "serial";
 
 // ParmParse reads both rank-local overrides and a file broadcast by the IO rank.
 // Agree on the inputs before any rank can enter a different file or grid collective.
-bool same_command(int argc, char** argv, const char* app, bool running)
+bool same_command(int argc, char** argv, const char* app)
 {
     if (amrex::ParallelDescriptor::NProcs() == 1) {
         return true;
@@ -46,7 +46,8 @@ bool same_command(int argc, char** argv, const char* app, bool running)
     };
     append(app);
     append(backend);
-    append(running ? AVWIS_RUN_PROFILE : "check");
+    // Check probes can run the same projection and parallel I/O as --run.
+    append(AVWIS_RUN_PROFILE);
     append(defaults ? defaults : "");
     for (int i = 1; i < argc; ++i) {
         append(argv[i]);
@@ -62,7 +63,7 @@ bool same_command(int argc, char** argv, const char* app, bool running)
 
 std::string check_command(int argc, char** argv, const char* app, bool running)
 {
-    if (!same_command(argc, argv, app, running)) {
+    if (!same_command(argc, argv, app)) {
         // Even argc=1 would still parse FILE directives from inconsistent
         // environments. All peers agreed on this fatal error before ParmParse.
         if (amrex::ParallelDescriptor::IOProcessor()) {

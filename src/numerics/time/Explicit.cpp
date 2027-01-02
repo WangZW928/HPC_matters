@@ -38,11 +38,12 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
     const auto* guess = current.clock().step > 0 ? &fields.pressure : nullptr;
     if (stage == 0) {
         stage_.dt = stages() == 2 ? 0.5 * run_.dt : run_.dt;
-        momentum(mesh_, state, acceleration_, run_);
         auto& trial = state.edit_trial(0);
         SolveInfo info;
         if (diffusion_) {
-            info = diffusion_->solve(acceleration_, trial, projection_, stage_, current.boundary());
+            info = diffusion_->solve(state, acceleration_, trial, projection_, stage_);
+        } else {
+            momentum(mesh_, state, acceleration_, run_);
         }
         predict(mesh_, acceleration_, fields, trial, stage_.dt);
         info.add(projection_.apply(trial, stage_, guess));

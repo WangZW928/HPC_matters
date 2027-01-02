@@ -105,14 +105,14 @@ void check_column(const avwis::Hierarchy& mesh, avwis::Projection& projection,
 void probe(const avwis::Inputs& in, std::ostream& out)
 {
     avwis::Hierarchy mesh(in);
-    if (!mesh.metrics(0).has_nodes()) {
-        throw avwis::CollectiveError("expected node grid");
-    }
     avwis::Projection projection(mesh);
     avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
     if (in.cells == avwis::Index{4, 4, 4} && mesh.Geom(0).isAllPeriodic()) {
         check_column(mesh, projection, fields, out);
         return;
+    }
+    if (!mesh.metrics(0).has_nodes()) {
+        throw avwis::CollectiveError("expected node grid");
     }
     amrex::MultiFab exact(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0);
     for (amrex::MFIter it(exact); it.isValid(); ++it) {

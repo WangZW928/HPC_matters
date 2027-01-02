@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <new>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
@@ -41,9 +43,42 @@ private:
     herr_t (*release_)(hid_t);
 };
 
+// All ranks leave the parallel file scope before formatting a diagnostic.
+struct FileError {
+    const char* context;
+    const char* dataset = nullptr;
+
+    [[noreturn]] void report() const
+    {
+        if (dataset) {
+            throw CollectiveError(std::string(context) + dataset);
+        }
+        throw CollectiveError(std::string("HDF5 ") + context);
+    }
+};
+
 void require_all(bool success, const char* context)
 {
-    reject_if_any(success ? std::string{} : std::string("HDF5 ") + context);
+    int failed = success ? 0 : 1;
+    pd::ReduceIntMax(failed);
+    if (failed) {
+        throw FileError{context};
+    }
+}
+
+// Only local operations are allowed here. Never catch an exception from
+// a collective and try to rendezvous with ranks still inside it.
+template <typename F> void prepare_all(const char* context, F prepare)
+{
+    bool ready = false;
+    try {
+        ready = prepare();
+    } catch (const std::bad_alloc&) {
+        ready = false;
+    } catch (const std::length_error&) {
+        ready = false;
+    }
+    require_all(ready, context);
 }
 
 hid_t open_file(const std::string& path, bool writing)
@@ -76,7 +111,7 @@ hid_t dataset(hid_t file, const char* name, hid_t type, int rank, const hsize_t*
         pd::ReduceIntMax(bad);
         if (bad) {
             H5Dclose(id);
-            throw CollectiveError(std::string("incompatible HDF5 dataset ") + name);
+            throw FileError{"incompatible HDF5 dataset ", name};
         }
     }
     return id;
@@ -101,14 +136,19 @@ void record(hid_t file, const char* name, hid_t stored, hid_t native, T* values,
 
 // The profile version covers the compiled initial, boundary and body force laws.
 // Linear solver tolerances, iteration budgets and output cadence may change on restart.
-std::string metadata(const Inputs& in, bool checkpoint)
+std::string signature(Integrator method, bool checkpoint)
+{
+    return std::string("avwis-") + integrator_name(method)
+           + (method == Integrator::euler ? "-v2 " : "-v1 ")
+           + (checkpoint ? "checkpoint " : "snapshot ");
+}
+
+std::string metadata(const Inputs& in)
 {
     const auto& run = in.run;
     std::ostringstream os;
-    os << "avwis-" << integrator_name(run.integrator)
-       << (run.integrator == Integrator::euler ? "-v2 " : "-v1 ")
-       << (checkpoint ? "checkpoint" : "snapshot")
-       << " kji SI pressure-midpoint-mean-zero profiles=" << profiles::version
+    os.exceptions(std::ios::badbit);
+    os << "kji SI pressure-midpoint-mean-zero profiles=" << profiles::version
        << " initial=" << static_cast<int>(run.initial) << std::hexfloat << " bulk=" << run.bulk
        << " nu=" << run.viscosity << " dt=" << run.dt;
     os << " user_source=" << run.user_source;
@@ -145,6 +185,7 @@ std::string metadata(const Inputs& in, bool checkpoint)
 std::string continuation(const std::string& metadata, bool user_source)
 {
     std::istringstream stream(metadata);
+    stream.exceptions(std::ios::badbit);
     std::string key;
     for (std::string token; stream >> token;) {
         if (token.rfind("initial=", 0) == 0 || token.rfind("bulk=", 0) == 0
@@ -156,30 +197,43 @@ std::string continuation(const std::string& metadata, bool user_source)
     return key;
 }
 
-void header(hid_t file, const Hierarchy& mesh, const Inputs& in, bool writing, bool checkpoint,
-            Clock& clock)
+void header(hid_t file, const Hierarchy& mesh, const Inputs& in, bool writing, Clock& clock,
+            std::string& actual)
 {
-    const auto expected = metadata(in, checkpoint);
-    auto actual = expected;
     if (!writing) {
         Handle data(H5Dopen2(file, "metadata", H5P_DEFAULT), H5Dclose);
         require_all(data >= 0, "metadata");
         Handle space(H5Dget_space(data), H5Sclose);
         const auto length = space >= 0 ? H5Sget_simple_extent_npoints(space) : -1;
-        require_all(length > 0 && length <= 16384, "metadata size");
-        actual.resize(length);
+        prepare_all("metadata size or allocation", [&] {
+            if (length <= 0 || length > 16384) {
+                return false;
+            }
+            actual.resize(length);
+            return true;
+        });
     }
     record(file, "metadata", H5T_STD_U8LE, H5T_NATIVE_UCHAR, actual.data(), actual.size(), writing);
     if (!writing) {
-        require_all(
-            continuation(actual, in.run.user_source) == continuation(expected, in.run.user_source),
-            "metadata mismatch");
+        prepare_all("metadata mismatch", [&] {
+            const auto prefix = signature(in.run.integrator, true);
+            if (actual.rfind(prefix, 0) != 0) {
+                return false;
+            }
+            actual.erase(0, prefix.size());
+            return continuation(actual, in.run.user_source)
+                   == continuation(metadata(in), in.run.user_source);
+        });
     }
     if (in.grid_format == "xyz") {
         const char* names[]{"x_nodes", "y_nodes", "z_nodes"};
         for (int d = 0; d < 3; ++d) {
             const auto& axis = mesh.metrics(0).axis(d);
-            auto nodes = axis;
+            amrex::Vector<double> nodes;
+            prepare_all("coordinate allocation", [&] {
+                nodes = axis;
+                return true;
+            });
             record(file, names[d], H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, nodes.data(), nodes.size(),
                    writing);
             require_all(nodes == axis, "coordinate mismatch");
@@ -242,11 +296,23 @@ public:
 
     void select(hid_t space, const amrex::MultiFab& values, const amrex::Box& domain, bool periodic)
     {
+        prepare_all("field selection or allocation", [&] {
+            return prepare(space, values, domain, periodic);
+        });
+    }
+
+private:
+    bool prepare(hid_t space, const amrex::MultiFab& values, const amrex::Box& domain,
+                 bool periodic)
+    {
         bool ok = H5Sselect_none(space) >= 0;
         rows_.clear();
         constexpr Shape one{1, 1, 1};
         for (amrex::MFIter it(values); it.isValid(); ++it) {
             const auto box = owned_box(it.validbox(), domain, periodic);
+#ifdef AMREX_USE_GPU
+            buffer_.reserve(it.fabbox().numPts());
+#endif
             const auto start = kji(box.smallEnd());
             const auto block = kji(box.length());
             ok = ok
@@ -270,11 +336,11 @@ public:
             offsets_[row.order] = size_;
             size_ += row.length;
         }
-        require_all(
-            ok && H5Sget_select_npoints(space) == static_cast<hssize_t>(size_), "field selection");
         packed_.resize(std::max<hsize_t>(1, size_));
+        return ok && H5Sget_select_npoints(space) == static_cast<hssize_t>(size_);
     }
 
+public:
     void transfer(hid_t data, hid_t space, bool writing)
     {
         const hsize_t capacity = packed_.size();
@@ -449,19 +515,28 @@ void primary(FieldTransfer& io, hid_t file, const amrex::Geometry& geom, const C
 
 } // namespace
 
-void save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in,
-                 const std::string& prefix, bool checkpoint)
+void FieldIO::save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in,
+                          const std::string& prefix, bool checkpoint) const
 {
     auto clock = state.current().clock();
-    const auto path = prefix + "." + std::to_string(clock.step) + ".h5";
     std::string tmp;
-    if (pd::IOProcessor()) {
-        tmp = path + ".partial." + amrex::UniqueString();
-    }
-    amrex::BroadcastString(tmp, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
-    Handle file(open_file(tmp, true), H5Fclose);
+    bool created = false;
     try {
-        header(file, mesh, in, true, checkpoint, clock);
+        std::string actual;
+        std::string path;
+        prepare_all("output metadata or path allocation", [&] {
+            actual = signature(in.run.integrator, checkpoint)
+                     + (provenance_.empty() ? metadata(in) : provenance_);
+            path = prefix + "." + std::to_string(clock.step) + ".h5";
+            if (pd::IOProcessor()) {
+                tmp = path + ".partial." + amrex::UniqueString();
+            }
+            return true;
+        });
+        amrex::BroadcastString(tmp, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
+        Handle file(open_file(tmp, true), H5Fclose);
+        created = true;
+        header(file, mesh, in, true, clock, actual);
         FieldTransfer io;
         coordinates(io, file, mesh, true);
         primary(io, file, mesh.Geom(0), clock, &state.current().level(0), nullptr);
@@ -473,34 +548,44 @@ void save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in
         }
         require_all(H5Fflush(file, H5F_SCOPE_GLOBAL) >= 0, "file flush");
         require_all(file.close(), "file close");
-        std::error_code error;
-        if (pd::IOProcessor()) {
-            // Atomic publication without replacing a previous completed file.
-            std::filesystem::create_hard_link(tmp, path, error);
+        prepare_all("cannot publish output (path exists or filesystem error)", [&] {
+            std::error_code error;
+            if (pd::IOProcessor()) {
+                // Atomic publication without replacing a previous completed file.
+                std::filesystem::create_hard_link(tmp, path, error);
+            }
+            return !error;
+        });
+    } catch (const FileError& error) {
+        if (created) {
+            if (pd::IOProcessor()) {
+                std::remove(tmp.c_str());
+            }
+            // A second allocation failure in report() can abort all peers.
+            pd::Barrier();
         }
-        require_all(!error, "cannot publish output (path exists or filesystem error)");
-    } catch (const CollectiveError&) {
-        file.close();
-        if (pd::IOProcessor()) {
-            std::error_code ignored;
-            std::filesystem::remove(tmp, ignored);
-        }
-        throw;
+        error.report();
     }
     if (pd::IOProcessor()) {
-        std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
+        std::remove(tmp.c_str());
     }
 }
 
-void load_checkpoint(const Hierarchy& mesh, LevelFields& fields, Clock& clock, const Inputs& in)
+void FieldIO::load_checkpoint(const Hierarchy& mesh, LevelFields& fields, Clock& clock,
+                              const Inputs& in)
 {
-    Handle file(open_file(in.run.restart, false), H5Fclose);
-    header(file, mesh, in, false, true, clock);
-    FieldTransfer io;
-    coordinates(io, file, mesh, false);
-    primary(io, file, mesh.Geom(0), clock, nullptr, &fields);
-    require_all(file.close(), "file close");
+    try {
+        Handle file(open_file(in.run.restart, false), H5Fclose);
+        std::string actual;
+        header(file, mesh, in, false, clock, actual);
+        FieldTransfer io;
+        coordinates(io, file, mesh, false);
+        primary(io, file, mesh.Geom(0), clock, nullptr, &fields);
+        require_all(file.close(), "file close");
+        provenance_ = std::move(actual);
+    } catch (const FileError& error) {
+        error.report();
+    }
 }
 
 } // namespace avwis
