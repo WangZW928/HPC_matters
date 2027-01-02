@@ -47,7 +47,18 @@ if __name__ == "__main__":
             for n in (8, 12, 16):
                 for length in (1, 2, 4, 8, 16, 32, 64):
                     check(*settings, n, n//2, (length, 1, 1))
+            for n in (16, 32):
+                for x, z in ((16, 9), (16, 8), (64, 33), (64, 32), (64, 16), (64, 8)):
+                    check(*settings, n, n//4, (x, 1, z))
+            for box in (4, 8, 16, 32, 64):
+                check(*settings, 64, box, (16, 1, 16))
         check(*settings, 8, 8, (1, 4, 1))
         check(*settings, 12, 6, (64, 1, 1), .125)
         check(*settings, 16, 4, (1, 1, 64))
         check(*settings, 12, 4, (16, 1, 16))
+        # Strong periodic lines cross rank boundaries on both sides of
+        # the semicoarsening transition. Rotate the strong axis as well.
+        check(*settings, 16, 4, (16, 1, 9))
+        check(*settings, 16, 4, (16, 1, 8))
+        check(*settings, 16, 4, (1, 64, 16))
+        check(*settings, 16, 4, (64, 32, 1))

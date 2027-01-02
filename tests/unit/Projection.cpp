@@ -208,6 +208,152 @@ void check_thin_grid()
     }
 }
 
+void check_face_cancellation(int small, bool three_scales = false)
+{
+    avwis::Inputs in;
+    in.cells = {4, 4, 4};
+    in.length = {0x1p-20, 0x1p-20, 0x1p-20};
+    in.max_grid_size = 2;
+    in.periodic = {1, 1, 1};
+    in.run.dt = three_scales ? 0x1p-85 : 0x1p-26;
+    in.run.steps = 1;
+    const auto seed = [small, three_scales](
+                          const avwis::Hierarchy&, int, avwis::LevelFields& fields, avwis::Clock&) {
+        const int a = (small + 1) % 3;
+        const int b = (small + 2) % 3;
+        for (int d = 0; d < 3; ++d) {
+            for (amrex::MFIter it(fields.flux[d]); it.isValid(); ++it) {
+                const auto q = fields.flux[d].array(it);
+                amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j,
+                                                                       int k) noexcept {
+                    const amrex::IntVect p(i, j, k);
+                    const bool odd = (p[a] + p[b]) & 1;
+                    // In even columns, 2^12,-2^-44,-2^12,2^-44 leave
+                    // opposite partial sums that can both swallow 2^-99.
+                    const double large = odd ? (three_scales ? 0x1p12 : -0x1p-44) : 0x1p-44;
+                    const double tiny = three_scales && odd ? 0. : 0x1p-99;
+                    q(p) = d == small ? ((p[small] & 1) ? -tiny : tiny) : (d == a ? large : -large);
+                });
+            }
+        }
+    };
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh, {}, 0., 1, in.boundary, nullptr, seed);
+    avwis::MaxAndSums reduction;
+    const auto balance =
+        avwis::measure(mesh, state.current().level(0), state.velocity(0), reduction);
+    // Two opposite large differences cancel. The remaining 2^-98 per cell
+    // divided by the volume 2^-66 exceeds the default divergence limit.
+    if (balance.divergence != 0x1p-32 || balance.net_flux != 0.) {
+        throw avwis::CollectiveError("lost small flux difference");
+    }
+    bool rejected = false;
+    try {
+        avwis::evolve(mesh, state, in);
+    } catch (const avwis::CollectiveError& error) {
+        rejected = std::string_view(error.what()) == "invalid initial mass or divergence";
+    }
+    if (!rejected || state.current().clock().step != 0 || state.previous()) {
+        throw avwis::CollectiveError("accepted divergent initial field");
+    }
+    avwis::Projection projection(mesh);
+    state.begin_trial(in.run.dt, 0.5 * in.run.dt);
+    const auto info = projection.apply(state.edit_trial(0), in.run);
+    if (!state.refresh_trial() || info.iterations == 0) {
+        throw avwis::CollectiveError("projection missed small flux difference");
+    }
+    // In the three-scale case some corrections are below one ulp of
+    // the stored transverse flux. Check a nonzero solve and the actual field.
+    const auto after = avwis::measure(mesh, state.trial(0), state.trial_velocity(0), reduction);
+    if (!(three_scales ? after.divergence < balance.divergence
+                       : after.divergence <= in.run.div_tol)) {
+        throw avwis::CollectiveError("incorrect correction of small flux difference");
+    }
+    state.finish_trial(false);
+    const auto restored =
+        avwis::measure(mesh, state.current().level(0), state.velocity(0), reduction);
+    if (restored.divergence != balance.divergence || restored.net_flux != 0.
+        || state.current().clock().step != 0 || state.previous()) {
+        throw avwis::CollectiveError("rejected correction changed initial state");
+    }
+}
+
+void check_partial_overflow()
+{
+    avwis::Inputs in;
+    in.cells = {4, 4, 4};
+    in.length = {4., 4., 4.};
+    in.periodic = {1, 1, 1};
+    in.max_grid_size = 2;
+    in.run.dt = 1.;
+    avwis::Hierarchy mesh(in);
+    avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
+    for (int d = 0; d < 3; ++d) {
+        for (amrex::MFIter it(fields.flux[d]); it.isValid(); ++it) {
+            const auto q = fields.flux[d].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                // Three consecutive positive terms overflow before cancellation.
+                constexpr double a = 0x1.8p1022;
+                const double x = ((i + k) & 1) ? -a : a;
+                q(i, j, k) = d == 0 ? x : (d == 1 ? a : -x);
+            });
+        }
+    }
+    amrex::MultiFab velocity(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0);
+    velocity.setVal(0.);
+    const avwis::MaxAndSums reduction;
+    const auto balance = avwis::measure(mesh, fields, velocity, reduction);
+    avwis::Projection projection(mesh);
+    if (balance.divergence != 0. || balance.net_flux != 0.
+        || projection.apply(fields, in.run).iterations != 0) {
+        throw avwis::CollectiveError("overflow of compatible fluxes");
+    }
+}
+
+// A moving lid generates a nontrivial first projection from exact rest.
+// Force rejection at the stage check, then reuse the same state.
+void check_stage_rollback()
+{
+    avwis::Inputs in;
+    in.cells = {8, 8, 4};
+    in.max_grid_size = 4;
+    in.periodic = {0, 0, 1};
+    for (int s = 0; s < 4; ++s) {
+        in.boundary[s].kind = avwis::BoundaryKind::wall;
+    }
+    in.boundary[3].value.velocity[0] = 1.;
+    in.run.dt = .001;
+    in.run.viscosity = .01;
+    in.run.steps = 1;
+    avwis::Hierarchy mesh(in);
+    avwis::FlowState state(mesh, in);
+    auto strict = in;
+    strict.run.div_tol = 0x1p-90;
+    bool rejected = false;
+    try {
+        avwis::evolve(mesh, state, strict);
+    } catch (const avwis::CollectiveError& error) {
+        rejected = std::string_view(error.what())
+                   == "rejected at step=0 mass or divergence outside tolerance";
+    }
+    const auto& clock = state.current().clock();
+    const auto& fields = state.current().level(0);
+    if (!rejected || state.previous() || clock.step || clock.time != 0. || clock.dt != 0.
+        || clock.pressure_time != 0. || fields.pressure.norm0() != 0.) {
+        throw avwis::CollectiveError("stage rejection changed accepted state");
+    }
+    for (int d = 0; d < 3; ++d) {
+        if (fields.flux[d].norm0() != 0. || state.velocity(0).norm0(d) != 0.) {
+            throw avwis::CollectiveError("stage rejection changed accepted velocity");
+        }
+    }
+    avwis::evolve(mesh, state, in);
+    if (state.current().clock().step != 1 || !state.previous()
+        || state.previous()->clock().step != 0) {
+        throw avwis::CollectiveError("failed retry after stage rejection");
+    }
+}
+
 void check_cancellation(int box_size)
 {
     avwis::Inputs in;
@@ -397,7 +543,7 @@ void check_schedule(avwis::Inputs in)
     avwis::Hierarchy mesh(in);
     avwis::FlowState state(mesh, in);
     const bool serial = amrex::ParallelDescriptor::NProcs() == 1;
-    for (int field = 0; field < (serial ? 3 : 12); ++field) {
+    for (int field = 0; field < (serial ? 3 : 19); ++field) {
         auto test = in;
         if (serial || amrex::ParallelDescriptor::MyProc() != 0) {
             if (field == 0) {
@@ -422,8 +568,14 @@ void check_schedule(avwis::Inputs in)
                 test.run.div_tol *= 0.5;
             } else if (field == 10) {
                 test.run.snapshot = "rank-local-snapshot";
-            } else {
+            } else if (field == 11) {
                 test.run.checkpoint = "rank-local-checkpoint";
+            } else if (field < 15) {
+                test.run.force[field - 12] += 1.;
+            } else if (field < 18) {
+                test.run.rate[field - 15] += 1.;
+            } else {
+                test.run.user_source = !in.run.user_source;
             }
         }
         int rejected = 0;
@@ -435,6 +587,74 @@ void check_schedule(avwis::Inputs in)
         amrex::ParallelDescriptor::ReduceIntMin(rejected);
         if (!rejected || state.current().clock().step != 0 || state.previous()) {
             throw avwis::CollectiveError("fixed schedule changed the accepted state");
+        }
+    }
+}
+
+void check_callback(const avwis::Inputs& in)
+{
+    avwis::Hierarchy mesh(in);
+    const bool root = amrex::ParallelDescriptor::IOProcessor();
+    const avwis::BoundaryFunction sample = [](int, const avwis::BoundarySide& side, double,
+                                              double) noexcept {
+        return side.value;
+    };
+    avwis::FlowState sampled(mesh, in, sample);
+    auto output = in;
+    output.run.checkpoint = "invalid-callback";
+    output.run.steps = 0;
+    bool blocked = false;
+    try {
+        avwis::evolve(mesh, sampled, output);
+    } catch (const avwis::CollectiveError& error) {
+        blocked = std::string_view(error.what()) == "invalid or inconsistent fixed schedule";
+    }
+    if (!blocked || sampled.current().clock().step != 0) {
+        throw avwis::CollectiveError("permitted checkpoint of a boundary callback");
+    }
+#ifdef AVWIS_HDF5
+    for (int mode = 0; mode < 3; ++mode) {
+        if (mode && amrex::ParallelDescriptor::NProcs() == 1) {
+            break;
+        }
+        const bool checkpoint = mode == 0 || (mode == 1 ? root : !root);
+        const auto expected =
+            mode ? "inconsistent field output mode" : "cannot checkpoint a boundary callback";
+        int denied = 0;
+        try {
+            avwis::FieldIO{}.save_fields(mesh, sampled, in, output.run.checkpoint, checkpoint);
+        } catch (const avwis::CollectiveError& error) {
+            denied = std::string_view(error.what()) == expected;
+        }
+        amrex::ParallelDescriptor::ReduceIntMin(denied);
+        if (!denied) {
+            throw avwis::CollectiveError("inconsistent rejection of field output");
+        }
+    }
+#endif
+    if (amrex::ParallelDescriptor::NProcs() == 1) {
+        return;
+    }
+    for (int mode = 0; mode < 4; ++mode) {
+        auto boundary = in.boundary;
+        if (mode == 2 && root) {
+            boundary[3].value.velocity[0] += 1.;
+        }
+        avwis::InitialField seed;
+        if (mode == 3 && root) {
+            seed = [](const avwis::Hierarchy&, int, avwis::LevelFields&, avwis::Clock&) {};
+        }
+        const bool enabled = mode == 0 ? root : (mode == 1 && !root);
+        int rejected = 0;
+        try {
+            avwis::FlowState state(mesh, {}, 0., 1, boundary, enabled ? sample : nullptr, seed);
+        } catch (const avwis::CollectiveError& error) {
+            rejected =
+                std::string_view(error.what()) == "inconsistent boundary or callback configuration";
+        }
+        amrex::ParallelDescriptor::ReduceIntMin(rejected);
+        if (!rejected) {
+            throw avwis::CollectiveError("accepted inconsistent boundary or callback");
         }
     }
 }
@@ -561,7 +781,11 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_rejection(in);
     check_nonfinite();
     check_thin_grid();
+    check_face_cancellation(2, true);
+    check_partial_overflow();
+    check_stage_rollback();
     for (int d = 0; d < 3; ++d) {
+        check_face_cancellation(d);
         check_guess(d);
         check_segmented_lines(d, false);
         check_segmented_lines(d, true);
@@ -573,6 +797,7 @@ void check(const avwis::Inputs& in, std::ostream&)
     check_rank_cancellation(0.0);
     check_rank_cancellation(1.0);
     check_schedule(in);
+    check_callback(in);
     check_affine_domain();
     check_mapped_walls();
     check_wall(0);

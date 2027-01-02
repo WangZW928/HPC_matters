@@ -128,7 +128,52 @@ def shear_step(path, cmd):
                     raise ValueError(("interior viscous flux", kind, w, expected))
 
 
-def advance(path, ranks, cmd, hdf5):
+def periodic_impulse(path, cmd):
+    import h5py
+    import numpy as np
+    # The example source samples cos(2 pi y). At these centers it equals
+    # cos(2 pi z), hence its oscillatory part is a periodic pressure gradient.
+    for n, sign in ((4, -1), (8, 1)):
+        inputs = setup(path, n, n//2, False)
+        k, j, i = np.indices((n+1,)*3)
+        shift = sign*.125*np.sin(math.tau*(k % n)/n)
+        with (path/"nodes.dat").open("wb") as f:
+            f.write(struct.pack("=4i", 1, n+1, n+1, n+1))
+            np.stack((i/n+shift, j+k/n-.5, k/n)).tofile(f)
+        prefix = path/f"impulse-{n}"
+        execute([*cmd, "--run", inputs, "avwis.run.steps=2", "avwis.run.dt=0.01",
+                 "avwis.run.nu=0", "avwis.run.force=0 0 -0.01", "avwis.run.rate=0 0 1",
+                 "avwis.run.source=user", "avwis.run.snapshot="+str(prefix)])
+        with h5py.File(str(prefix)+".2.h5") as f:
+            # Euler applies a uniform z impulse on step one and a pure gradient on step two.
+            u = np.stack([f[c][:] for c in "uvw"])
+            u[2] += 1.e-4
+            if not (np.max(abs(u)) < 5.e-12 and abs(math.fsum(f["qx"][:,:,0].ravel())) < 5.e-12):
+                raise ValueError(("periodic gradient", n, np.max(abs(u))))
+
+    # Triangular map with two shears. V = dx*dy*dz even on unequal cells.
+    # Integrate the actual sampled source, independently of the pressure solve.
+    inputs = setup(path, 4, 2, False)
+    shift = np.array([0., .035, .015, -.02, 0.])
+    y = np.array([0., .2, .5, .7, 1.])
+    z = np.array([0., .3, .45, .7, 1.])
+    small_grid(path, lambda i, j, k: (i/4+shift[k], y[j]+shift[i], z[k]))
+    yc = .5*(y[1:]+y[:-1])[:, None] + .5*(shift[1:]+shift[:-1])
+    volume = .25*np.diff(z)[:, None, None]*np.diff(y)[None, :, None]
+    rate = np.sum(volume*(1+np.cos(math.tau*yc)))
+    for method in ("euler", "midpoint", "rk3", "imex"):
+        prefix = path/("momentum-"+method)
+        execute([*cmd, "--run", inputs, "avwis.run.steps=3", "avwis.run.dt=0.01",
+                 "avwis.run.integrator="+method, "avwis.run.nu=0.01", "avwis.run.rate=0 0 1",
+                 "avwis.run.source=user", "avwis.run.snapshot="+str(prefix)])
+        with h5py.File(str(prefix)+".3.h5") as f:
+            expected = rate*(3 if method == "euler" else 4.5)*.01**2
+            total = np.array([math.fsum((volume*f[c][:]).ravel()) for c in "uvw"])
+            if not np.max(abs(total-[0, 0, expected])) < 5.e-13:
+                raise ValueError(("periodic momentum", method, total, expected))
+
+
+def advance(path, ranks, cmd, hdf5, custom_udf=False):
     n = 12
     dt = .00025
     nu = .01
@@ -235,6 +280,8 @@ def advance(path, ranks, cmd, hdf5):
             free_stream(path, prefix, 8, velocity)
 
         shear_step(path, cmd)
+        if not custom_udf:
+            periodic_impulse(path, cmd)
 
     # A constant Cartesian force must also work without physical walls.
     setup(path, n, 4, False)
@@ -265,6 +312,7 @@ if __name__ == "__main__":
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--hdf5", action="store_true")
+    parser.add_argument("--custom-udf", action="store_true")
     parser.add_argument("ranks", type=int)
     parser.add_argument("probe")
     parser.add_argument("app")
@@ -275,4 +323,4 @@ if __name__ == "__main__":
         pressure(root, args.ranks, [*args.prefix, args.probe],
                  (12, 16, 20) if args.debug else (16, 24, 32))
         if args.run:
-            advance(root, args.ranks, [*args.prefix, args.app], args.hdf5)
+            advance(root, args.ranks, [*args.prefix, args.app], args.hdf5, args.custom_udf)
