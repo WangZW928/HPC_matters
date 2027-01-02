@@ -4,7 +4,7 @@ scope = "单层全周期均匀斜切，或单块节点网格上的周期方向�
 baseline = "固定快照 mapped_pressure_wave.in 提供剪切与长度，独立傅里叶符号及连续梯度提供数值参照。"
 reuse = "复用单层面流率、相容性检查及 MLMG 对角预条件。对完整通量算子重新计算残差。"
 non_goals = "不处理自由出口、非均匀解析斜切和多层网格。壁面通道的整步检查见 curvilinear_flow。"
-budget = "FP64，16²、32²、64² 各四层展向单元。三维扭曲与波形通道取 16³、24³、32³。串行、双进程及双卡。"
+budget = "FP64，16²、32²、64² 各四层展向单元。三维扭曲与波形通道取 16³、24³、32³。仿射节点压力波取 8³、12³、16³，长度比 1 至 64。串行、双进程及双卡。"
 promote_if = "离散恢复、完整残差、自由流、连续压力波加密和失败退出分别核对后复核。"
 stop_if = "任何共享面出现不一致、残差超限或增量压力被当作全压力时保留失败。"
 review_at = "引入开放边界、变密度系数或改变求解路线前。"
@@ -23,6 +23,8 @@ inputs = [
     "experiments/mapped_pressure/Probe.cpp",
     "experiments/mapped_pressure/Nodes.cpp",
     "tests/integration/check_nodes.py",
+    "tests/unit/Anisotropy.cpp",
+    "tests/integration/check_anisotropy.py",
     "tests/integration/check_mapped_momentum.py",
     "experiments/mapped_pressure/inputs",
     "experiments/mapped_pressure/refine.py",
