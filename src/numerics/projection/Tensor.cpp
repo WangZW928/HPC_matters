@@ -10,6 +10,61 @@ using Affine = amrex::GpuArray<double, 4>;
 using Rows = std::array<amrex::MultiFab, 3>;
 using Field = MetricView::Field;
 
+#ifdef AMREX_USE_CUDA
+// Once a whole coarse grid fits in one block there are no off-rank
+// neighbors. Damped Jacobi also works across odd-length periodic seams.
+// The diagonal operator here has periodic and zero-flux boundaries only.
+void smooth_block(const amrex::MLABecLaplacian& op, int level, amrex::MultiFab& update,
+                  const amrex::MultiFab& rhs, int sweeps)
+{
+    if (update.local_size() == 0) {
+        return;
+    }
+    const auto& geom = op.Geom(0, level);
+    const auto n = geom.Domain().length();
+    const auto h = geom.InvCellSizeArray();
+    const auto periodic = geom.isPeriodicArray();
+    const auto b = op.getBCoeffs(0, level);
+    const amrex::GpuArray<Field, 3> beta{
+        b[0]->const_array(0), b[1]->const_array(0), b[2]->const_array(0)};
+    const auto u = update.array(0);
+    const auto f = rhs.const_array(0);
+    const int cells = static_cast<int>(geom.Domain().numPts());
+    amrex::launch(1, cells, amrex::Gpu::gpuStream(), [=] AMREX_GPU_DEVICE() noexcept {
+        __shared__ double values[2][512];
+        const int id = threadIdx.x;
+        const IntVect c(id % n[0], id / n[0] % n[1], id / (n[0] * n[1]));
+        int neighbor[6];
+        double weight[6];
+        double diagonal = 0.;
+        int stride = 1;
+        for (int d = 0; d < 3; ++d) {
+            for (int side = 0; side < 2; ++side) {
+                const int m = 2 * d + side;
+                const int offset = 2 * side - 1;
+                const bool end = c[d] == (side ? n[d] - 1 : 0);
+                const auto face = c + side * IntVect::TheDimensionVector(d);
+                neighbor[m] = id + offset * stride * (end ? 1 - n[d] : 1);
+                weight[m] = end && !periodic[d] ? 0. : h[d] * h[d] * beta[d](face);
+                diagonal += weight[m];
+            }
+            stride *= n[d];
+        }
+        values[0][id] = u(c);
+        for (int s = 0; s < sweeps; ++s) {
+            __syncthreads();
+            const auto* old = values[s % 2];
+            double sum = f(c);
+            for (int m = 0; m < 6; ++m) {
+                sum += weight[m] * old[neighbor[m]];
+            }
+            values[1 - s % 2][id] = (old[id] + 2. * (sum / diagonal)) / 3.;
+        }
+        u(c) = values[sweeps % 2][id];
+    });
+}
+#endif
+
 Affine affine_weights(const Hierarchy& mesh)
 {
     const double slope = mesh.metrics(0).affine_shear();
@@ -484,21 +539,126 @@ void Projection::Tensor::prepare_cycle(const amrex::MLABecLaplacian& op, bool co
     }
 }
 
+#ifndef AMREX_USE_GPU
+void Projection::Tensor::Band::prepare(const amrex::Geometry& geom, const Rows& rows, bool outlet)
+{
+    // x is periodic. Cutting between z planes gives a half bandwidth
+    // of nx*ny, including the wrap in x. Bound setup work and storage.
+    const auto domain = geom.Domain();
+    const auto n = domain.length();
+    const auto plane = amrex::Long(n[0]) * n[1];
+    if (!geom.isPeriodic(0) || geom.isPeriodic(1) || geom.isPeriodic(2) || plane > 128
+        || domain.numPts() > (1 << 20) / (plane + 1)) {
+        return;
+    }
+    const int size = static_cast<int>(domain.numPts());
+    width = static_cast<int>(plane) + 1;
+    lower.assign(size * width, 0.);
+    // With a balanced outlet remove the first row and column to fix the gauge.
+    first = outlet ? 0 : 1;
+    const auto entry = [&](int i, int j) -> double& {
+        return lower[i * width + i - j];
+    };
+    for (int d = 0; d < 3; ++d) {
+        const auto w = rows[d].const_array(0);
+        const auto e = IntVect::TheDimensionVector(d);
+        for (int i = 0; i < size; ++i) {
+            const auto cell = domain.atOffset(i);
+            auto face = cell + e;
+            const double a = w(face, d);
+            if (face[d] == n[d]) {
+                if (d != 0) {
+                    entry(i, i) += a;
+                    continue;
+                }
+                face[d] = 0;
+            }
+            const int j = static_cast<int>(domain.index(face));
+            entry(i, i) += a;
+            entry(j, j) += a;
+            entry(std::max(i, j), std::min(i, j)) -= a;
+        }
+    }
+    for (int i = first; i < size; ++i) {
+        const int start = std::max(first, i - width + 1);
+        for (int j = start; j <= i; ++j) {
+            double v = entry(i, j);
+            for (int k = start; k < j; ++k) {
+                v -= entry(i, k) * entry(j, k);
+            }
+            if (i == j && !(v > 0. && std::isfinite(v))) {
+                lower.clear();
+                return;
+            }
+            entry(i, j) = i == j ? std::sqrt(v) : v / entry(j, j);
+        }
+    }
+    values.resize(size);
+}
+
+void Projection::Tensor::Band::solve(amrex::MultiFab& update, const amrex::MultiFab& rhs)
+{
+    const auto box = rhs.boxArray()[0];
+    const auto f = rhs.const_array(0);
+    const auto u = update.array(0);
+    const int size = static_cast<int>(box.numPts());
+    // Project the preconditioner RHS off the null space. Otherwise the
+    // pinned cell absorbs the entire rounding error in the global sum.
+    CompensatedSum total(0.);
+    if (first) {
+        for (int i = 0; i < size; ++i) {
+            total += f(box.atOffset(i));
+        }
+    }
+    const double mean = (total.sum + total.correction) / size;
+    for (int i = first; i < size; ++i) {
+        const auto* row = lower.data() + i * width;
+        double v = f(box.atOffset(i)) - mean;
+        for (int j = std::max(first, i - width + 1); j < i; ++j) {
+            v -= row[i - j] * values[j];
+        }
+        values[i] = v / row[0];
+    }
+    for (int i = size - 1; i >= first; --i) {
+        const auto* row = lower.data() + i * width;
+        values[i] /= row[0];
+        for (int j = std::max(first, i - width + 1); j < i; ++j) {
+            values[j] -= row[i - j] * values[i];
+        }
+    }
+    for (int i = 0; i < size; ++i) {
+        u(box.atOffset(i)) = values[i];
+    }
+}
+#endif
+
 // A single diagonal V-cycle preconditions the *full* residual. No inner
 // norms or Krylov reductions. The constant mode is never inverted: smooth
 // from zero, test the original equation and fix the gauge after convergence.
-void Projection::Tensor::cycle(amrex::MLLinOp& op, int level, amrex::MultiFab& update,
+void Projection::Tensor::cycle(amrex::MLABecLaplacian& op, int level, amrex::MultiFab& update,
                                const amrex::MultiFab& rhs)
 {
     update.setVal(0.0);
+    const auto smooth = [&](bool first, int count) {
+#ifdef AMREX_USE_CUDA
+        const auto& domain = op.Geom(0, level).Domain();
+        if (work.nComp() == 1 && op.isSingular(0) && update.boxArray().size() == 1
+            && domain.numPts() <= 512 && domain.shortside() > 1) {
+            smooth_block(op, level, update, rhs, 3 * count);
+            return;
+        }
+#endif
+        op.smooth(0, level, update, rhs, first, count);
+    };
     if (level == transfers.size()) {
         // AMReX's default bottom smoother on a small coarse domain.
-        op.smooth(0, level, update, rhs, true, 8);
+        smooth(true, 8);
         return;
     }
 
     auto& t = transfers[level];
-    op.smooth(0, level, update, rhs, true, 2);
+    const int sweeps = level == 0 && work.nComp() == 1 ? 1 : 2;
+    smooth(true, sweeps);
     op.correctionResidual(0, level, t.defect, update, rhs, amrex::MLLinOp::BCMode::Homogeneous);
     // Coarsen on the fine owners. Reuse the same staging field on the
     // return trip so average_down needs no temporary after agglomeration.
@@ -517,13 +677,13 @@ void Projection::Tensor::cycle(amrex::MLLinOp& op, int level, amrex::MultiFab& u
     } else {
         op.interpolation(0, level, update, t.coarse_update);
     }
-    op.smooth(0, level, update, rhs, false, 2);
+    smooth(false, sweeps);
 }
 
 SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiFab& output,
                                            const amrex::MultiFab& rhs, double norm,
                                            const RunOptions& options,
-                                           const amrex::Periodicity& periodicity)
+                                           const amrex::Periodicity& periodicity, bool trial_guess)
 {
     // Defect correction. MLMG inverts only the diagonal metric. Charge all
     // inner cycles to the same budget and check b + DGp against the original b.
@@ -539,25 +699,52 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
     if (compensated) {
         pressure.setVal(0.);
     }
-    amrex::MultiFab::Copy(residual, rhs, 0, 0, 1, 0);
     double remaining = norm;
     SolveInfo result;
-    auto& op = solver.getLinOp();
+    const auto& metrics = projection.mesh_.metrics(0);
+    if (trial_guess) {
+        const auto norms = residual_norm(residual, pressure, rhs, affine, rows, walls, metrics);
+        if (norms[0] < norm) {
+            remaining = norms[0];
+            result.pressure_reuses = 1;
+            result.relative_residual = remaining / norm;
+            if (result.relative_residual <= options.rtol
+                && options.dt * norms[1] <= 0.5 * options.div_tol) {
+                return result;
+            }
+        } else {
+            pressure.setVal(0.);
+        }
+    }
+    if (!result.pressure_reuses) {
+        amrex::MultiFab::Copy(residual, rhs, 0, 0, 1, 0);
+    }
+    auto& op = *projection.op_;
     bool use_cycle = !transfers.empty();
+#ifndef AMREX_USE_GPU
+    bool use_band = !band.values.empty();
+    double pair_start = norm;
+#else
+    constexpr bool use_band = false;
+#endif
     if (use_cycle) {
         solver.prepareLinOp();
     }
     RunOptions inner = options;
     // Only the full tensor residual controls acceptance of the projection.
-    const auto& metrics = projection.mesh_.metrics(0);
     // For the elongated open channel a loose inner solve leaves the
     // streamwise pressure mode almost unchanged across defect iterations.
     inner.rtol = metrics.has_inlet() ? std::min(0.1, std::sqrt(std::sqrt(options.rtol))) : 0.1;
     while (result.iterations < options.max_iter) {
-        if (packed) {
+        if (packed && !use_band) {
             defect.ParallelCopy(residual);
         }
-        if (use_cycle) {
+        if (use_band) {
+#ifndef AMREX_USE_GPU
+            band.solve(correction, residual);
+            ++result.iterations;
+#endif
+        } else if (use_cycle) {
 #ifdef AMREX_USE_GPU
             amrex::Gpu::SingleStreamRegion single_stream;
             amrex::Gpu::NoSyncRegion defer_sync;
@@ -574,7 +761,7 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
             }
             result.iterations += step.iterations;
         }
-        if (packed) {
+        if (packed && !use_band) {
             correction.ParallelCopy(update);
         }
         accumulate(pressure, correction);
@@ -584,6 +771,14 @@ SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiF
         remaining = norms[0];
         // Switch to a converged diagonal solve if a cycle fails to contract.
         use_cycle = use_cycle && remaining < before;
+#ifndef AMREX_USE_GPU
+        // Mixed derivatives can move the maximum between alternating
+        // cells. Test contraction over a pair of normal solves.
+        if (use_band && result.iterations % 2 == 0) {
+            use_band = remaining < pair_start;
+            pair_start = remaining;
+        }
+#endif
         result.relative_residual = remaining / norm;
         if (!std::isfinite(result.relative_residual)) {
             throw CollectiveError("nonfinite mapped projection residual");

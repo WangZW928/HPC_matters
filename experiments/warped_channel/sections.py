@@ -89,8 +89,9 @@ def check_metadata(f, outlet, shape, dt, nu):
             raise ValueError((f.filename, key, numbers, ref))
 
 
-def snapshot(path, xyz, paired, step, outlet):
-    dt = .0002 if paired else 1e-5
+def snapshot(path, xyz, paired, step, outlet, dt=None):
+    if dt is None:
+        dt = .0002 if paired else 1e-5
     nz, ny, nx = shape = tuple(n-1 for n in xyz.shape[:3])
     sizes = dict.fromkeys(("pressure", "u", "v", "w", "qx"), shape)
     sizes.update(qy=(nz, ny+1, nx), qz=(nz+1, ny, nx), clock=(4,))

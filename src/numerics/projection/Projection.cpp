@@ -406,7 +406,7 @@ AMREX_GPU_DEVICE inline double initial_residual(const amrex::Array4<const double
 
 MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt,
                                 const MaxAndSums& reduction, const FaceFields& conductance,
-                                const amrex::MultiFab* previous)
+                                const amrex::MultiFab* previous, bool trial_pressure)
 {
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpMax> ops;
     amrex::ReduceData<double, CompensatedSum, double> data(ops);
@@ -438,7 +438,11 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
         });
     }
     const auto local = data.value(ops);
-    return reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local));
+    // Include ranks without cells. A missing candidate anywhere vetoes
+    // reuse on every rank before any conditional halo exchange or reduction.
+    const double screen =
+        previous || trial_pressure ? amrex::get<2>(local) : std::numeric_limits<double>::infinity();
+    return reduction.reduce(amrex::get<0>(local), amrex::get<1>(local), screen);
 }
 
 double compatibility_limit(double rhs_norm, amrex::Long cells)
@@ -645,6 +649,12 @@ Projection::Projection(const Hierarchy& mesh, const Boundary& boundary)
 
     if (tensor_) {
         tensor_->prepare_cycle(*op_, axis >= 0 && metrics.has_nodes());
+#ifndef AMREX_USE_GPU
+        if (metrics.has_inlet() && tensor_->transfers.empty() && rhs_.boxArray().size() == 1
+            && amrex::ParallelDescriptor::NProcs() == 1) {
+            tensor_->band.prepare(mesh.Geom(0), tensor_->rows, outlet_.has_value());
+        }
+#endif
     }
     solver_ = std::make_unique<amrex::MLMG>(*op_);
     solver_->setVerbose(0);
@@ -681,20 +691,25 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     auto& pressure = predictor.pressure;
 
     synchronize_fluxes(predictor.flux, geom);
+    const bool candidate = tensor_ && !mesh_.metrics(0).has_inlet() && tensor_->work.nComp() == 1
+                           && options.integrator == Integrator::imex && previous == &pressure;
     if (tensor_) {
         // The orthogonal initial-residual screen omits the mixed derivatives.
         previous = nullptr;
     }
-    auto stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+    auto stats =
+        assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous, candidate);
     if (mesh_.metrics(0).has_inlet() && !outlet_ && !compatible(stats[0], stats[1], cells)) {
         close_roundoff(mesh_, predictor.flux[2], dt * stats[1],
                        0.5 * compatibility_limit(stats[0], cells) * dt, options.bulk);
-        stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
+        stats =
+            assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous, candidate);
     }
     const auto [rhs_norm, sum, residual] = stats;
     if (!compatible(rhs_norm, sum, cells) && !outlet_) {
         throw CollectiveError("incompatible projection RHS");
     }
+    const bool trial_guess = tensor_ && std::isfinite(residual);
     const bool reuse = previous && residual < rhs_norm;
     if (!tensor_ && line_rhs_.isDefined() && rhs_norm > 0.0) {
         line_rhs_.ParallelCopy(rhs_);
@@ -712,7 +727,7 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     if (reuse) {
         amrex::MultiFab::Copy(pressure, *previous, 0, 0, 1, 0);
         pressure.setBndry(0.0);
-    } else {
+    } else if (!trial_guess || rhs_norm == 0.) {
         pressure.setVal(0.0);
     }
     if (rhs_norm == 0.0) {
@@ -720,7 +735,8 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     }
 
     if (tensor_) {
-        return tensor_->solve_tensor(*this, pressure, rhs_, rhs_norm, options, geom.periodicity());
+        return tensor_->solve_tensor(
+            *this, pressure, rhs_, rhs_norm, options, geom.periodicity(), trial_guess);
     }
     auto result = solve(*solver_, pressure, rhs_, rhs_norm, options);
     result.pressure_reuses = reuse;

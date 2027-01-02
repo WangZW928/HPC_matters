@@ -77,7 +77,8 @@ def difference(one, two, ranks):
 
 def study(args, name):
     root = args.output/name
-    cfg = line(root) if name == "line" else inputs(root, 48, 24)[0]
+    size, box = (96, 32) if args.large else (48, 24)
+    cfg = line(root) if name == "line" else inputs(root, size, box)[0]
     method = "imex" if name == "imex" else "midpoint"
 
     def sample(app, label, count):
@@ -120,6 +121,7 @@ def study(args, name):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--large", action="store_true", help="96 cubed midpoint, Box 32")
     cli.add_argument("build", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("ranks", type=int)
@@ -130,5 +132,5 @@ if __name__ == "__main__":
     options.output.mkdir(parents=True)
     manifest = instrument(options.build, options.output/"pmpi", "mpi")
     (options.output/"instrument.json").write_text(json.dumps(manifest, indent=2)+"\n")
-    for case in ("midpoint", "imex", "line"):
+    for case in (("midpoint",) if options.large else ("midpoint", "imex", "line")):
         study(options, case)

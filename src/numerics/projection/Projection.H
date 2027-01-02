@@ -5,6 +5,7 @@
 #include "numerics/linear/Solve.H"
 #include "execution/MaxAndSums.H"
 #include <optional>
+#include <vector>
 
 namespace avwis {
 
@@ -18,6 +19,7 @@ public:
     // Collective, in place. Euler stores the non-incremental kinematic pressure
     // at half time with zero mean or prescribed outlet pressure. Refresh trial halos before use.
     // Optional previous pressure has the same layout and synchronized interior/periodic halos.
+    // For a closed node grid the predictor's own pressure can seed the full IMEX half step.
     SolveInfo apply(LevelFields& predictor, const RunOptions& options,
                     const amrex::MultiFab* previous = nullptr);
 
@@ -36,7 +38,7 @@ private:
         Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta, std::array<double, 3>& peak,
                bool outlet);
         SolveInfo solve_tensor(Projection&, amrex::MultiFab&, const amrex::MultiFab&, double,
-                               const RunOptions&, const amrex::Periodicity&);
+                               const RunOptions&, const amrex::Periodicity&, bool trial_guess);
         void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double, double) const;
 
         amrex::GpuArray<double, 4> affine{};
@@ -44,6 +46,18 @@ private:
         amrex::IntVect walls{0};
         amrex::MultiFab residual;
         amrex::MultiFab work;
+#ifndef AMREX_USE_GPU
+        // The CPU owner of a thin, uncoarsenable channel can factor the
+        // normal part once. Only the complete tensor residual decides success.
+        struct Band {
+            std::vector<double> lower;
+            std::vector<double> values;
+            int width = 0;
+            int first = 0;
+            void prepare(const amrex::Geometry&, const std::array<amrex::MultiFab, 3>&, bool);
+            void solve(amrex::MultiFab&, const amrex::MultiFab&);
+        } band;
+#endif
         const amrex::MultiFab& solution(const amrex::MultiFab& pressure) const
         {
             return work.nComp() == 2 ? work : pressure;
@@ -57,7 +71,8 @@ private:
         };
         amrex::Vector<Transfer> transfers;
         void prepare_cycle(const amrex::MLABecLaplacian&, bool compensated);
-        void cycle(amrex::MLLinOp&, int level, amrex::MultiFab& update, const amrex::MultiFab& rhs);
+        void cycle(amrex::MLABecLaplacian&, int level, amrex::MultiFab& update,
+                   const amrex::MultiFab& rhs);
     };
     std::unique_ptr<Tensor> tensor_;
     void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double,

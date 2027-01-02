@@ -154,8 +154,11 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
         if (diffusion_) {
             info = diffusion_->solve(state, acceleration_, trial, projection_, stage_);
         }
+        // The accepted flux can carry a small divergence. Always project
+        // the full predictor. Only reuse the inner pressure as a guess.
+        const bool inner = info.diffusion_iterations > 0 && mesh_.metrics(0).has_nodes();
         predict_stage(fields, trial, current.boundary(), stage_.dt);
-        info.add(projection_.apply(trial, stage_, guess));
+        info.add(projection_.apply(trial, stage_, inner ? &trial.pressure : guess));
         if (periodic_nodes(mesh_)) {
             conserve_momentum(
                 mesh_, state.velocity(0), state.velocity(0), acceleration_, trial, stage_.dt, 1.);
