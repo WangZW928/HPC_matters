@@ -134,7 +134,7 @@ done
 
 运行 CTest 需要 Python 3.7 以上版本。各构建都执行启动、网格、边界和通道回归。MPI 构建另跑双进程，CPU MPI 增加四进程边界回归。使用可识别的 Open MPI 或 Hydra 启动器时，`startup_mismatch` 检查不同进程收到不同参数的情形，其他启动器跳过此项。在分配的 GPU 上使用 CUDA 版 AMReX 和匹配的编译器与设备架构，CUDA 单进程测试只用一张卡。双进程需要分配两个进程可用的设备，允许共享同一张卡时只能验证功能。用 `-DBUILD_TESTING=OFF` 可单独构建程序。仅需启动检查时可同时指定 `-DAVWIS_RUN=OFF`。`cmake --install <构建目录> --prefix <安装前缀>` 安装两个程序和示例输入。
 
-CUDA 构建会检查编译选项。若 AMReX 传入 `--use_fast_math`，可用 `-DAMReX_CUDA_FASTMATH=OFF -DAMReX_FASTMATH=OFF` 重新构建 AMReX。还需检查工具链及环境变量是否启用了快速数学选项。
+非有限值检查和补偿求和依赖浮点运算顺序。主机端的编译和链接选项须移除 `-ffast-math`、`-Ofast` 等快速数学选项。CMake 在配置时检查这些选项，编译时还检查编译器提供的浮点模式宏。若 AMReX 向 CUDA 目标传入 `--use_fast_math`，可用 `-DAMReX_CUDA_FASTMATH=OFF -DAMReX_FASTMATH=OFF` 重新构建 AMReX。还需核对工具链及环境变量。
 
 ### 启动检查的范围
 
