@@ -36,6 +36,7 @@ inputs = [
     "experiments/mapped_pressure/Nodes.cpp",
     "tests/integration/check_nodes.py",
     "src/execution/MaxAndSums.H",
+    "src/numerics/operators/Divergence.H",
     "src/numerics/operators/Momentum.H",
     "src/numerics/operators/Momentum.cpp",
     "experiments/mapped_momentum/Probe.cpp",

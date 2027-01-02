@@ -93,7 +93,7 @@ void check_column(const avwis::Hierarchy& mesh, avwis::Projection& projection,
     }
     avwis::RunOptions run;
     run.dt = 0.00025;
-    avwis::predict(mesh, acceleration, fields, fields, run.dt);
+    projection.predict_centers(acceleration, &fields, fields, run.dt);
     projection.apply(fields, run);
     const double residual = face_error(mesh, fields, run.dt);
     if (!(residual <= 5.e-12)) {

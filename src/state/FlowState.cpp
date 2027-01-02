@@ -139,23 +139,7 @@ void reconstruct(const Hierarchy& mesh, int level, const LevelFields& fields, Fi
                     return;
                 }
 
-                RealVect rows[3];
-                for (int d = 0; d < 3; ++d) {
-                    rows[d] = metric.row(d, p);
-                    const double length = MetricView::norm(rows[d]);
-                    rows[d] /= length;
-                    mean_flux[d] /= length;
-                }
-
-                const auto& a = rows[0];
-                const auto& b = rows[1];
-                const auto& c = rows[2];
-                const RealVect b_cross_c = b.crossProduct(c);
-                const double det = a.dotProduct(b_cross_c);
-                const RealVect cell_velocity =
-                    (mean_flux[0] * b_cross_c + mean_flux[1] * c.crossProduct(a)
-                     + mean_flux[2] * a.crossProduct(b))
-                    / det;
+                const auto cell_velocity = metric.cartesian(p, mean_flux);
                 for (int d = 0; d < 3; ++d) {
                     out(cell, d) = cell_velocity[d];
                 }
@@ -203,6 +187,30 @@ bool finite_state(int finest, const Snapshot& state, const std::vector<Field>* v
     int ok = amrex::get<0>(data.value(ops));
     amrex::ParallelDescriptor::ReduceIntMin(ok);
     return ok != 0;
+}
+
+void check_boundary(const Boundary& boundary, bool profile, bool seed)
+{
+    // Compare data and participation, never function addresses across processes.
+    // This must precede both the initial field callback and the first sample.
+    std::array<double, 2 + 6 * 6> local{double(profile), double(seed)};
+    int n = 2;
+    for (const auto& side : boundary) {
+        local[n++] = double(side.kind);
+        local[n++] = double(side.profile);
+        for (double v : side.value.velocity) {
+            local[n++] = v;
+        }
+        local[n++] = side.value.pressure;
+    }
+    auto reference = local;
+    amrex::ParallelDescriptor::Bcast(reference.data(), static_cast<int>(reference.size()),
+                                     amrex::ParallelDescriptor::IOProcessorNumber());
+    int mismatch = reference != local;
+    amrex::ParallelDescriptor::ReduceIntMax(mismatch);
+    if (mismatch) {
+        throw CollectiveError("inconsistent boundary or callback configuration");
+    }
 }
 
 const char* sample_boundary(BoundaryFunction profile, const Boundary& base, const Clock& clock,
@@ -269,6 +277,7 @@ FlowState::FlowState(const Hierarchy& mesh, Point velocity, double pressure, int
       current_(std::make_unique<Snapshot>(mesh, ghosts)), slip_(mesh.finestLevel() + 1),
       velocity_(mesh.finestLevel() + 1), trial_velocity_(mesh.finestLevel() + 1)
 {
+    check_boundary(base_, profile_ != nullptr, bool(seed));
     if (mesh.finestLevel() == 1) {
         restricted_ = std::make_unique<LevelFields>(
             amrex::coarsen(mesh.boxArray(1), 2), mesh.DistributionMap(1), 1, 1);

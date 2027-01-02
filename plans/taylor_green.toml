@@ -21,6 +21,7 @@ inputs = [
     "src/io/Fields.cpp",
     "src/numerics/linear/Solve.H",
     "src/numerics/linear/Solve.cpp",
+    "src/numerics/operators/Divergence.H",
     "src/numerics/operators/Momentum.H",
     "src/numerics/operators/Momentum.cpp",
     "src/numerics/projection/Projection.H",

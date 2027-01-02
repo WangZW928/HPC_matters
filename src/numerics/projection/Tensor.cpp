@@ -1,4 +1,5 @@
 #include "numerics/projection/Projection.H"
+#include "numerics/operators/Momentum.H"
 #include "execution/Collective.H"
 #include <AMReX_Reduce.H>
 
@@ -129,12 +130,16 @@ using Vec = amrex::RealVect;
 
 // Store directed distances between opposite face centers. Unlike absolute
 // coordinates, these vectors are periodic even across a translated seam.
-void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges)
+void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges,
+                 const amrex::MultiFab* acceleration = nullptr)
 {
-    edges.define(mesh.boxArray(0), mesh.DistributionMap(0), 9, 1);
+    if (!edges.isDefined()) {
+        edges.define(mesh.boxArray(0), mesh.DistributionMap(0), acceleration ? 3 : 9, 1);
+    }
     for (amrex::MFIter it(edges); it.isValid(); ++it) {
         const auto m = mesh.metrics(0).view(it);
         const auto out = edges.array(it);
+        const auto a_cell = acceleration ? acceleration->const_array(it) : Field{};
         amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const IntVect c(i, j, k);
             for (int d = 0; d < 3; ++d) {
@@ -145,13 +150,53 @@ void build_edges(const Hierarchy& mesh, amrex::MultiFab& edges)
                                 * ((m.node(c + e) - m.node(c)) + (m.node(c + e + a) - m.node(c + a))
                                    + (m.node(c + e + b) - m.node(c + b))
                                    + (m.node(c + e + a + b) - m.node(c + a + b)));
-                for (int t = 0; t < 3; ++t) {
-                    out(c, 3 * d + t) = dx[t];
+                if (a_cell) {
+                    out(c, d) = dx.dotProduct(MetricView::vector(a_cell, c));
+                } else {
+                    for (int t = 0; t < 3; ++t) {
+                        out(c, 3 * d + t) = dx[t];
+                    }
                 }
             }
         });
     }
     edges.FillBoundary(mesh.Geom(0).periodicity());
+}
+
+// A center-to-center line integral uses half of each cell's work. Average
+// the same two adjacent differences as the transverse pressure stencil.
+AMREX_GPU_DEVICE double transverse_work(Field work, IntVect c, int t) noexcept
+{
+    const auto e = IntVect::TheDimensionVector(t);
+    return 0.25 * (work(c - e, t) + 2.0 * work(c, t) + work(c + e, t));
+}
+
+void predict_periodic(const Rows& rows, const amrex::MultiFab& work, const LevelFields* current,
+                      LevelFields& trial, double dt, double weight)
+{
+    for (int d = 0; d < 3; ++d) {
+        const auto e = IntVect::TheDimensionVector(d);
+        for (amrex::MFIter it(rows[d]); it.isValid(); ++it) {
+            const auto a = work.const_array(it);
+            const auto w = rows[d].const_array(it);
+            const auto old = current ? current->flux[d].const_array(it) : Field{};
+            const auto q = trial.flux[d].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect f(i, j, k);
+                const auto lo = f - e;
+                double rate = w(f, d) * (0.5 * (a(lo, d) + a(f, d)));
+                for (int t = 0; t < 3; ++t) {
+                    if (t != d && w(f, t) != 0.) {
+                        rate +=
+                            w(f, t) * 0.5 * (transverse_work(a, lo, t) + transverse_work(a, f, t));
+                    }
+                }
+                const double base = old ? old(f) : 0.;
+                q(f) =
+                    weight == 1. ? base + dt * rate : base + weight * ((q(f) - base) + dt * rate);
+            });
+        }
+    }
 }
 
 AMREX_GPU_DEVICE Vec edge(Field edges, IntVect c, int d) noexcept
@@ -308,6 +353,17 @@ void correct_tensor(Rows& fluxes, const amrex::MultiFab& phi, double dt, Affine 
 }
 } // namespace
 
+void Projection::predict_centers(const amrex::MultiFab& acceleration, const LevelFields* current,
+                                 LevelFields& trial, double dt, double weight)
+{
+    if (!mesh_.metrics(0).has_nodes() || !mesh_.Geom(0).isAllPeriodic()) {
+        predict(mesh_, acceleration, current, trial, dt, weight);
+        return;
+    }
+    build_edges(mesh_, impulse_, &acceleration);
+    predict_periodic(tensor_->rows, impulse_, current, trial, dt, weight);
+}
+
 Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta, std::array<double, 3>& peak)
     : residual(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0)
 {
@@ -375,7 +431,7 @@ void Projection::Tensor::cycle(amrex::MLLinOp& op, int level, amrex::MultiFab& u
     op.smooth(0, level, update, rhs, false, 2);
 }
 
-SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab& output,
+SolveInfo Projection::Tensor::solve_tensor(Projection& projection, amrex::MultiFab& output,
                                            const amrex::MultiFab& rhs, double norm,
                                            const RunOptions& options,
                                            const amrex::Periodicity& periodicity)
@@ -387,6 +443,10 @@ SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab&
     const bool compensated = work.nComp() == 2;
     auto& pressure = compensated ? work : output;
     auto& correction = compensated ? output : work;
+    auto& solver = *projection.solver_;
+    const bool packed = projection.line_rhs_.isDefined();
+    auto& defect = packed ? projection.line_rhs_ : residual;
+    auto& update = packed ? projection.line_pressure_ : correction;
     if (compensated) {
         pressure.setVal(0.);
     }
@@ -403,22 +463,28 @@ SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab&
     // full tensor residual below controls convergence of the projection.
     inner.rtol = 0.1;
     while (result.iterations < options.max_iter) {
+        if (packed) {
+            defect.ParallelCopy(residual);
+        }
         if (use_cycle) {
 #ifdef AMREX_USE_GPU
             amrex::Gpu::SingleStreamRegion single_stream;
             amrex::Gpu::NoSyncRegion defer_sync;
 #endif
-            cycle(op, 0, correction, residual);
+            cycle(op, 0, update, defect);
             amrex::Gpu::streamSynchronize();
             ++result.iterations;
         } else {
             inner.max_iter = options.max_iter - static_cast<int>(result.iterations);
-            correction.setVal(0.0);
-            const auto step = solve(solver, correction, residual, remaining, inner);
+            update.setVal(0.0);
+            const auto step = solve(solver, update, defect, remaining, inner);
             if (step.iterations == 0) {
                 throw CollectiveError("mapped projection inner solve made no progress");
             }
             result.iterations += step.iterations;
+        }
+        if (packed) {
+            correction.ParallelCopy(update);
         }
         accumulate(pressure, correction);
         pressure.FillBoundary(periodicity);

@@ -518,6 +518,16 @@ void primary(FieldTransfer& io, hid_t file, const amrex::Geometry& geom, const C
 void FieldIO::save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in,
                           const std::string& prefix, bool checkpoint) const
 {
+    // Direct callers must also agree before choosing the datasets to write.
+    int checkpoints = checkpoint ? 1 : 0;
+    pd::ReduceIntSum(checkpoints);
+    if (checkpoints != 0 && checkpoints != pd::NProcs()) {
+        throw CollectiveError("inconsistent field output mode");
+    }
+    // The checkpoint describes the configured boundary, not a time callback.
+    if (checkpoint && state.has_boundary_callback()) {
+        throw CollectiveError("cannot checkpoint a boundary callback");
+    }
     auto clock = state.current().clock();
     std::string tmp;
     bool created = false;

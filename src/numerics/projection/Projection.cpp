@@ -1,5 +1,6 @@
 #include "numerics/projection/Projection.H"
 #include "execution/Collective.H"
+#include "numerics/operators/Divergence.H"
 #include <AMReX_Reduce.H>
 #include <algorithm>
 
@@ -13,8 +14,13 @@ using FaceFields = std::array<amrex::MultiFab, 3>;
 
 // For nodes the diagonal conductance scales as V / h_d^2. Compare the
 // three peak couplings, not the extents of a skewed bounding box.
-int configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& peak,
-                         amrex::LPInfo& info)
+struct Lines {
+    int axis;
+    bool cyclic;
+};
+
+Lines configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& peak,
+                           amrex::LPInfo& info)
 {
     const auto& metrics = mesh.metrics(0);
     std::array<double, 3> h{};
@@ -42,19 +48,23 @@ int configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& pea
     if (levels > 0) {
         info.setSemicoarsening(true).setSemicoarseningDirection(weak).setMaxSemicoarseningLevel(
             levels);
-        return d;
     }
     const double a = h[d] / h[(d + 1) % 3];
     const double b = h[d] / h[(d + 2) % 3];
     if (a * a + b * b >= 1.0) {
-        return -1;
+        return {levels > 0 ? d : -1, false};
     }
-    if (metrics.has_nodes() || mesh.Geom(0).isPeriodic(d)) {
-        // A line sweep freezes both end ghosts, even when the line closes
-        // on itself. On nodes use the same estimate for split wall lines.
+    if (mesh.Geom(0).isPeriodic(d)) {
+        // One coupling exceeds the other two combined. Coarsen whole
+        // lines even when the transverse directions also need semicoarsening.
+        // Agglomeration can cut them again on the first coarse grid.
+        info.setAgglomeration(false);
+        return {d, true};
+    }
+    if (metrics.has_nodes() && levels == 0) {
+        // Split wall lines freeze both end ghosts.
         // A coarse transverse spacing must fit twice along a strong line.
-        const double span = metrics.has_nodes() ? h[d] * mesh.Geom(0).Domain().length(d)
-                                                : metrics.axis(d).back() - metrics.axis(d).front();
+        const double span = h[d] * mesh.Geom(0).Domain().length(d);
         double spacing = h[weak];
         int depth = 0;
         while (depth < info.max_coarsening_level && 2.0 * spacing <= 0.5 * span) {
@@ -63,7 +73,29 @@ int configure_coarsening(const Hierarchy& mesh, const std::array<double, 3>& pea
         }
         info.setMaxCoarseningLevel(depth);
     }
-    return d;
+    return {d, false};
+}
+
+// Keep every periodic strong line on one rank. Split transversely to
+// retain parallelism even when the flow is stored in a single Box.
+void periodic_layout(const Hierarchy& mesh, int axis, amrex::MultiFab& rhs, amrex::MultiFab& update)
+{
+    const auto domain = mesh.Geom(0).Domain();
+    IntVect tile = domain.length();
+    for (int d = 0; d < 3; ++d) {
+        if (d != axis) {
+            tile[d] = std::min(
+                amrex::LPInfo::getDefaultAgglomerationGridSize(), std::max(4, (tile[d] + 1) / 2));
+        }
+    }
+    amrex::BoxArray boxes(domain);
+    boxes.maxSize(tile);
+    if (boxes == mesh.boxArray(0)) {
+        return;
+    }
+    const amrex::DistributionMapping owners(boxes);
+    rhs.define(boxes, owners, 1, 0);
+    update.define(boxes, owners, 1, 1);
 }
 
 #ifdef AMREX_USE_GPU
@@ -109,27 +141,27 @@ void configure_line_layout(const Hierarchy& mesh, int axis, amrex::LPInfo& info,
 }
 #endif
 
-// MLMG supplies fresh Box halos before each color. Solve along the dominant
-// axis within a Box, keeping the two end ghosts fixed. Only the smoother
-// changes on each level. MLMG supplies the operator, residual, coarse coefficients and BCs.
+// MLMG supplies fresh Box halos before each color. Only split lines
+// keep the two end ghosts fixed. A full periodic line includes the seam.
 class LineRelaxation final : public amrex::MLABecLaplacian {
 public:
-    LineRelaxation(const amrex::Geometry& geom, const amrex::MultiFab& layout, int axis,
+    LineRelaxation(const amrex::Geometry& geom, const amrex::MultiFab& layout, Lines lines,
                    const amrex::LPInfo& info)
         : amrex::MLABecLaplacian({geom}, {layout.boxArray()}, {layout.DistributionMap()}, info),
-          axis_(axis)
+          axis_(lines.axis)
     {
         for (int m = 0; m < NMGLevels(0); ++m) {
             const auto& layout = *getACoeffs(0, m);
-            upper_.emplace_back(layout.boxArray(), layout.DistributionMap(), 1, 0);
+            upper_.emplace_back(
+                layout.boxArray(), layout.DistributionMap(), lines.cyclic ? 2 : 1, 0);
 #ifdef AMREX_USE_GPU
             // Each local Box gets one rectangular launch range per color.
             // The last row can be short, and coarse Boxes need not be equal.
             amrex::Long stride = 0;
             for (int index : layout.IndexArray()) {
                 const auto size = layout.box(index).length();
-                const amrex::Long columns = size[axis == 0 ? 1 : 0];
-                const int rows = size[axis == 2 ? 1 : 2];
+                const amrex::Long columns = size[axis_ == 0 ? 1 : 0];
+                const int rows = size[axis_ == 2 ? 1 : 2];
                 stride = std::max(stride, columns * ((rows + 1) / 2));
             }
             strides_.push_back(stride);
@@ -172,6 +204,7 @@ public:
         const auto phi = sol.arrays();
         const auto f = rhs.const_arrays();
         const auto upper = upper_[m].arrays();
+        const bool cyclic = upper_[m].nComp() == 2;
 #ifdef AMREX_USE_GPU
         const auto stride = strides_[m];
         if (stride == 0) {
@@ -213,8 +246,12 @@ public:
                 }
 #endif
                 const auto& p = phi[n];
+                AMREX_ASSERT(!cyclic || hi - lo + 1 == domain.length(axis));
+                cell[axis] = lo;
+                const double seam = cyclic ? beta[axis][n](cell) * h[axis] * h[axis] : 0.;
                 double previous = 0.0;
                 double reduced = 0.0;
+                double response = 0.0;
                 for (int t = lo; t <= hi; ++t) {
                     cell[axis] = t;
                     double diagonal = 0.0;
@@ -224,7 +261,8 @@ public:
                     for (int d = 0; d < 3; ++d) {
                         const auto e = IntVect::TheDimensionVector(d);
                         // Homogeneous Neumann ends contribute neither a diagonal nor a neighbor.
-                        if (periodic[d] || cell[d] > domain.smallEnd(d)) {
+                        if (cell[d] > domain.smallEnd(d)
+                            || (periodic[d] && !(cyclic && d == axis))) {
                             const double w = beta[d][n](cell) * h[d] * h[d];
                             diagonal += w;
                             value += w * (d == axis && t > lo ? reduced : p(cell - e));
@@ -232,7 +270,7 @@ public:
                                 lower = w;
                             }
                         }
-                        if (periodic[d] || cell[d] < domain.bigEnd(d)) {
+                        if (cell[d] < domain.bigEnd(d) || (periodic[d] && !(cyclic && d == axis))) {
                             const double w = beta[d][n](cell + e) * h[d] * h[d];
                             diagonal += w;
                             if (d == axis && t < hi) {
@@ -249,11 +287,31 @@ public:
                     p(cell) = reduced;
                     previous = next / diagonal;
                     c(cell) = previous;
+                    if (cyclic) {
+                        // A = T + seam*v*v^T, v = e_lo - e_hi. Solve T
+                        // for both the physical RHS and seam*v in one pass.
+                        const double rhs_seam = t == lo ? seam : (t == hi ? -seam : 0.);
+                        response = (rhs_seam + lower * response) / diagonal;
+                        c(cell, 1) = response;
+                    }
                 }
+                const double last_value = reduced;
+                const double last_response = response;
                 for (int t = hi - 1; t >= lo; --t) {
                     cell[axis] = t;
                     reduced = p(cell) + c(cell) * reduced;
                     p(cell) = reduced;
+                    if (cyclic) {
+                        response = c(cell, 1) + c(cell) * response;
+                        c(cell, 1) = response;
+                    }
+                }
+                if (cyclic) {
+                    const double scale = (reduced - last_value) / (1. + response - last_response);
+                    for (int t = lo; t <= hi; ++t) {
+                        cell[axis] = t;
+                        p(cell) -= scale * c(cell, 1);
+                    }
                 }
             });
     }
@@ -340,7 +398,6 @@ AMREX_GPU_DEVICE inline double initial_residual(const amrex::Array4<const double
     return finite_magnitude(rhs - applied);
 }
 
-template <bool CompensateFaces = false>
 MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_field, double dt,
                                 const MaxAndSums& reduction, const FaceFields& conductance,
                                 const amrex::MultiFab* previous)
@@ -364,21 +421,7 @@ MaxAndSums::Values assemble_rhs(const FaceFields& fluxes, amrex::MultiFab& rhs_f
         }
 
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
-            double net;
-            if (CompensateFaces) {
-                CompensatedSum balance(qx(i + 1, j, k));
-                balance += -qx(i, j, k);
-                balance += qy(i, j + 1, k);
-                balance += -qy(i, j, k);
-                balance += qz(i, j, k + 1);
-                balance += -qz(i, j, k);
-                net = balance.sum + balance.correction;
-            } else {
-                const double flux_x = qx(i + 1, j, k) - qx(i, j, k);
-                const double flux_y = qy(i, j + 1, k) - qy(i, j, k);
-                const double flux_z = qz(i, j, k + 1) - qz(i, j, k);
-                net = flux_x + flux_y + flux_z;
-            }
+            const double net = net_outflow(qx, qy, qz, i, j, k);
             const double value = -net / dt;
             rhs(i, j, k) = value;
             const double residual = p ? initial_residual(p, weight, {i, j, k}, value) : 0.0;
@@ -469,15 +512,19 @@ Projection::Projection(const Hierarchy& mesh)
         coefficients(mesh, conductance_, bc, beta);
     }
 
-    const int axis = configure_coarsening(mesh, peak, info);
+    const auto lines = configure_coarsening(mesh, peak, info);
+    const int axis = lines.axis;
     if (axis >= 0) {
+        if (lines.cyclic) {
+            periodic_layout(mesh, axis, line_rhs_, line_pressure_);
+        }
 #ifdef AMREX_USE_GPU
-        if (!metrics.has_nodes()) {
+        if (!lines.cyclic && !metrics.has_nodes()) {
             configure_line_layout(mesh, axis, info, line_rhs_, line_pressure_);
         }
 #endif
         const auto& layout = line_rhs_.isDefined() ? line_rhs_ : rhs_;
-        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, axis, info);
+        op_ = std::make_unique<LineRelaxation>(mesh.Geom(0), layout, lines, info);
     } else {
         op_.reset(new amrex::MLABecLaplacian(
             {mesh.Geom(0)}, {mesh.boxArray(0)}, {mesh.DistributionMap(0)}));
@@ -531,18 +578,13 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
         // The orthogonal initial-residual screen omits the mixed derivatives.
         previous = nullptr;
     }
-    auto stats = assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
-    const auto& [rhs_norm, sum, residual] = stats;
+    const auto [rhs_norm, sum, residual] =
+        assemble_rhs(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
     if (!compatible(rhs_norm, sum, cells)) {
-        // Large face differences may cancel after subtracting the old pressure
-        // gradient. Recover low bits before division and retest the same bound.
-        stats = assemble_rhs<true>(predictor.flux, rhs_, dt, reduction_, conductance_, previous);
-        if (!compatible(rhs_norm, sum, cells)) {
-            throw CollectiveError("incompatible projection RHS");
-        }
+        throw CollectiveError("incompatible projection RHS");
     }
     const bool reuse = previous && residual < rhs_norm;
-    if (line_rhs_.isDefined() && rhs_norm > 0.0) {
+    if (!tensor_ && line_rhs_.isDefined() && rhs_norm > 0.0) {
         line_rhs_.ParallelCopy(rhs_);
         if (reuse) {
             line_pressure_.ParallelCopy(*previous);
@@ -566,8 +608,7 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
     }
 
     if (tensor_) {
-        return tensor_->solve_tensor(
-            *solver_, pressure, rhs_, rhs_norm, options, geom.periodicity());
+        return tensor_->solve_tensor(*this, pressure, rhs_, rhs_norm, options, geom.periodicity());
     }
     auto result = solve(*solver_, pressure, rhs_, rhs_norm, options);
     result.pressure_reuses = reuse;

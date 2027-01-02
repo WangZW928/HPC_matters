@@ -1,4 +1,5 @@
 #include "diagnostics/Step.H"
+#include "numerics/operators/Divergence.H"
 #include <AMReX_Print.H>
 #include <AMReX_Reduce.H>
 #include <iomanip>
@@ -12,7 +13,7 @@ Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::M
                 const MaxAndSums& reduction)
 {
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpSum> ops;
-    amrex::ReduceData<double, double, double> data(ops);
+    amrex::ReduceData<double, CompensatedSum, double> data(ops);
     using Result = decltype(data)::Type;
     for (amrex::MFIter it(velocity); it.isValid(); ++it) {
         const auto qx = fields.flux[0].const_array(it);
@@ -23,9 +24,8 @@ Balance measure(const Hierarchy& mesh, const LevelFields& fields, const amrex::M
         ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
             const amrex::IntVect p(i, j, k);
             const double v = metrics.volume(p);
-            const double net =
-                (qx(i + 1, j, k) - qx(p)) + (qy(i, j + 1, k) - qy(p)) + (qz(i, j, k + 1) - qz(p));
-            return {finite_magnitude(net / v), net, v * u(p, 2)};
+            const double net = net_outflow(qx, qy, qz, i, j, k);
+            return {finite_magnitude(net / v), CompensatedSum(net), v * u(p, 2)};
         });
     }
     const auto result = data.value(ops);

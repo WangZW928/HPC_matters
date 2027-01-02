@@ -1,5 +1,6 @@
 #include "numerics/time/Explicit.H"
 #include "execution/Collective.H"
+#include <AMReX_Reduce.H>
 
 namespace avwis {
 namespace {
@@ -25,12 +26,68 @@ bool dual_volumes(const Hierarchy& mesh, const Boundary& boundary)
     return true;
 }
 
+bool periodic_nodes(const Hierarchy& mesh)
+{
+    return mesh.metrics(0).has_nodes() && mesh.Geom(0).isAllPeriodic();
+}
+
+// Divergence does not fix the three uniform Cartesian modes on a torus.
+// Constrain them by the integrated stage impulse. A constant velocity adds
+// S_f dot delta to every face and has zero divergence by cell closure.
+void conserve_momentum(const Hierarchy& mesh, const amrex::MultiFab& initial,
+                       const amrex::MultiFab& stage, const amrex::MultiFab& acceleration,
+                       LevelFields& trial, double dt, double weight)
+{
+    using amrex::IntVect;
+    using amrex::RealVect;
+    amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum> ops;
+    amrex::ReduceData<double, double, double> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(initial); it.isValid(); ++it) {
+        const auto metrics = mesh.metrics(0).view(it);
+        const auto u = initial.const_array(it);
+        const auto v = stage.const_array(it);
+        const auto a = acceleration.const_array(it);
+        amrex::GpuArray<MetricView::Field, 3> q;
+        for (int d = 0; d < 3; ++d) {
+            q[d] = trial.flux[d].const_array(it);
+        }
+        ops.eval(it.validbox(), data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+            const IntVect c(i, j, k);
+            RealVect flux;
+            for (int d = 0; d < 3; ++d) {
+                flux[d] = 0.5 * (q[d](c) + q[d](c + IntVect::TheDimensionVector(d)));
+            }
+            const auto base = MetricView::vector(u, c);
+            const auto change = MetricView::vector(v, c) - base + dt * MetricView::vector(a, c);
+            const auto defect =
+                metrics.volume(c) * ((base - metrics.cartesian(c, flux)) + weight * change);
+            return {defect[0], defect[1], defect[2]};
+        });
+    }
+    const auto local = data.value(ops);
+    double total[]{amrex::get<0>(local), amrex::get<1>(local), amrex::get<2>(local)};
+    amrex::ParallelDescriptor::ReduceRealSum(total, 3);
+    const auto delta = RealVect(total[0], total[1], total[2]) / mesh.metrics(0).quality().volume;
+    for (int d = 0; d < 3; ++d) {
+        for (amrex::MFIter it(trial.flux[d]); it.isValid(); ++it) {
+            const auto metrics = mesh.metrics(0).view(it);
+            const auto q = trial.flux[d].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect f(i, j, k);
+                q(f) += metrics.area(d, f).dotProduct(delta);
+            });
+        }
+    }
+}
+
 } // namespace
 
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run,
                                  const Boundary& boundary)
     : mesh_(step_mesh(mesh)), stage_(run), run_(run), projection_(mesh),
-      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1), transport_(run)
+      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, periodic_nodes(mesh) ? 0 : 1),
+      transport_(run)
 {
     if (run.viscosity > 0.0 && dual_volumes(mesh, boundary)) {
         transport_.viscosity = 0.0;
@@ -60,7 +117,7 @@ void ExplicitStepper::predict_stage(const LevelFields& fields, LevelFields& tria
     if (center_.isDefined()) {
         predict_faces(mesh_, acceleration_, &fields, trial, dt, weight);
     } else {
-        predict(mesh_, acceleration_, fields, trial, dt, weight);
+        projection_.predict_centers(acceleration_, &fields, trial, dt, weight);
     }
 }
 
@@ -88,6 +145,10 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
         }
         predict_stage(fields, trial, stage_.dt);
         info.add(projection_.apply(trial, stage_, guess));
+        if (periodic_nodes(mesh_)) {
+            conserve_momentum(
+                mesh_, state.velocity(0), state.velocity(0), acceleration_, trial, stage_.dt, 1.);
+        }
         return info;
     }
 
@@ -96,17 +157,21 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
     // Midpoint goes directly from the half stage to q^n + dt F_half.
     const bool end_time = stage == 1 && run_.integrator == Integrator::rk3;
     const double time = (current.clock().step + (end_time ? 1.0 : 0.5)) * run_.dt;
-    assemble(state.trial(0), state.trial_velocity(0), current.boundary(), time, acceleration_);
+    const auto& velocity = state.trial_velocity(0);
+    assemble(state.trial(0), velocity, current.boundary(), time, acceleration_);
     auto& trial = state.edit_trial(0);
     const double weight = stages() == 2 ? 1.0 : (end_time ? 0.25 : 2.0 / 3.0);
     predict_stage(fields, trial, run_.dt, weight);
     // The projected stage entering the blend is solenoidal. Scale the
     // pressure gradient by the same weight as the new acceleration.
     stage_.dt = weight * run_.dt;
-    if (end_time) {
-        return projection_.apply(trial, stage_, guess);
+    const auto info = end_time ? projection_.apply(trial, stage_, guess)
+                               : projection_.increment(trial, stage_, fields.pressure);
+    if (periodic_nodes(mesh_)) {
+        conserve_momentum(mesh_, state.velocity(0), stages() == 2 ? state.velocity(0) : velocity,
+                          acceleration_, trial, run_.dt, weight);
     }
-    return projection_.increment(trial, stage_, fields.pressure);
+    return info;
 }
 
 } // namespace avwis

@@ -110,6 +110,25 @@ struct MetricView {
     {
         return 0.5 * (area(d, p) + area(d, p + I::TheDimensionVector(d)));
     }
+
+    // Invert the three averaged area rows on a node cell.
+    AMREX_GPU_HOST_DEVICE V cartesian(I p, V mean_flux) const noexcept
+    {
+        V rows[3];
+        for (int d = 0; d < 3; ++d) {
+            rows[d] = row(d, p);
+            const double length = norm(rows[d]);
+            rows[d] /= length;
+            mean_flux[d] /= length;
+        }
+        const auto& a = rows[0];
+        const auto& b = rows[1];
+        const auto& c = rows[2];
+        const auto b_cross_c = b.crossProduct(c);
+        return (mean_flux[0] * b_cross_c + mean_flux[1] * c.crossProduct(a)
+                + mean_flux[2] * a.crossProduct(b))
+               / a.dotProduct(b_cross_c);
+    }
 };
 
 struct MeshQuality {

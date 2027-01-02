@@ -58,6 +58,7 @@ public:
 
     const Snapshot& current() const { return *current_; }
     const Snapshot* previous() const { return previous_.get(); }
+    bool has_boundary_callback() const { return profile_ != nullptr; }
     const amrex::MultiFab& velocity(int lev) const { return velocity_.at(lev); }
 
     // All ranks enter together. Only the trial can be edited.

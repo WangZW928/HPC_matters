@@ -21,7 +21,8 @@ struct BoundarySide {
 
 using Boundary = std::array<BoundarySide, 6>; // xlo, xhi, ylo, yhi, zlo, zhi
 
-// Pure, uniform-in-space user data. Called on the IO rank for prescribed sides.
+// All ranks enable or disable sampling together. Only the IO rank calls the
+// pure, spatially uniform callback for prescribed sides.
 // The side kind and periodic topology are immutable across trials.
 using BoundaryFunction = BoundaryValue (*)(int side, const BoundarySide& base, double time,
                                            double pressure_time) noexcept;

@@ -31,6 +31,13 @@ public:
                                double(method),
                                run.max_cfl,
                                run.viscosity,
+                               run.force[0],
+                               run.force[1],
+                               run.force[2],
+                               run.rate[0],
+                               run.rate[1],
+                               run.rate[2],
+                               double(run.user_source),
                                double(run.max_iter),
                                run.rtol,
                                run.div_tol,
@@ -39,13 +46,17 @@ public:
         auto reference = local;
         amrex::ParallelDescriptor::Bcast(reference.data(), static_cast<int>(reference.size()),
                                          amrex::ParallelDescriptor::IOProcessorNumber());
-        int bad = !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
-                    && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
-                    && run.log_interval > 0 && reference == local && run.max_cfl >= 0.0
-                    && std::isfinite(run.max_cfl) && run.viscosity >= 0.0
-                    && std::isfinite(run.viscosity) && run.max_iter > 0 && run.rtol > 0.0
-                    && run.rtol < 1.0 && run.div_tol > 0.0 && std::isfinite(run.div_tol)
-                    && (method == Integrator::euler || (!state_.profile_ && fraction * dt_ > 0.0)));
+        const bool finite = std::all_of(local.begin(), local.end(), [](double x) {
+            return std::isfinite(x);
+        });
+        int bad =
+            !(finite && dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0
+              && now.step <= stop_ && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
+              && run.log_interval > 0 && reference == local && run.max_cfl >= 0.0
+              && run.viscosity >= 0.0 && run.max_iter > 0 && run.rtol > 0.0 && run.rtol < 1.0
+              && run.div_tol > 0.0 && (!state_.has_boundary_callback() || run.checkpoint.empty())
+              && (method == Integrator::euler
+                  || (!state_.has_boundary_callback() && fraction * dt_ > 0.0)));
         amrex::ParallelDescriptor::ReduceIntMax(bad);
         if (bad) {
             throw CollectiveError("invalid or inconsistent fixed schedule");

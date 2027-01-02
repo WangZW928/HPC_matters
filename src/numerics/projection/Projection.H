@@ -24,10 +24,15 @@ public:
     // increment and leave the full, mean-free pressure in the trial.
     SolveInfo increment(LevelFields& predictor, const RunOptions&, const amrex::MultiFab& base);
 
+    // Periodic node impulses use the same tensor as pressure differences.
+    void predict_centers(const amrex::MultiFab&, const LevelFields*, LevelFields&, double dt,
+                         double weight = 1.0);
+
 private:
+    amrex::MultiFab impulse_;
     struct Tensor {
         Tensor(const Hierarchy&, std::array<amrex::MultiFab, 3>& beta, std::array<double, 3>& peak);
-        SolveInfo solve_tensor(amrex::MLMG&, amrex::MultiFab&, const amrex::MultiFab&, double,
+        SolveInfo solve_tensor(Projection&, amrex::MultiFab&, const amrex::MultiFab&, double,
                                const RunOptions&, const amrex::Periodicity&);
         void correct(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;
 

@@ -2,6 +2,7 @@
 #include "execution/Launch.H"
 #include "execution/MaxAndSums.H"
 #include "numerics/operators/Momentum.H"
+#include "numerics/projection/Projection.H"
 #include <AMReX_Reduce.H>
 #include <algorithm>
 #include <iomanip>
@@ -177,6 +178,7 @@ void probe(const avwis::Inputs& in, std::ostream& out)
         throw avwis::CollectiveError("expected mapped nodes or unit affine shear");
     }
     avwis::Hierarchy mesh(in);
+    avwis::Projection projection(mesh);
     const RealVect k = tau * RealVect(1., 1. - in.shear, 1.);
     const RealVect drift(.25, -.125, .375);
     const RealVect force(.125, -.25, .0625);
@@ -198,7 +200,7 @@ void probe(const avwis::Inputs& in, std::ostream& out)
         run.viscosity = nu;
         run.force = {force[0], force[1], force[2]};
         avwis::momentum(mesh, state, total, run);
-        avwis::predict(mesh, total, state.current().level(0), predicted, dt);
+        projection.predict_centers(total, &state.current().level(0), predicted, dt);
         check_copies(predicted, mesh.Geom(0).periodicity());
         measure(mesh, state, wave, force, inviscid, total, predicted, out, uniform);
     }

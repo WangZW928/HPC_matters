@@ -62,7 +62,8 @@ double relaxation(const MultiFab& r, const MultiFab& ar, double scale)
 
 Diffusion::Diffusion(const Hierarchy& mesh, bool on_faces)
     : mesh_(mesh), on_faces_(on_faces), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0),
-      residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
+      residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3,
+                mesh.metrics(0).has_nodes() && mesh.Geom(0).isAllPeriodic() ? 0 : 1),
       image_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0)
 {
     if (!on_faces_) {
@@ -93,11 +94,13 @@ SolveInfo Diffusion::solve(const FlowState& state, MultiFab& acceleration, Level
     // solve (I - h D_face P) a = F_n in face velocity units.
     const auto apply = [&](MultiFab& v) {
         const auto periodicity = mesh_.Geom(0).periodicity();
-        v.FillBoundary(periodicity);
+        if (v.nGrow() > 0) {
+            v.FillBoundary(periodicity);
+        }
         if (on_faces_) {
             predict_faces(mesh_, v, nullptr, trial, half.dt);
         } else {
-            predict(mesh_, v, nullptr, trial, half.dt);
+            projection.predict_centers(v, nullptr, trial, half.dt);
         }
         info.add(projection.apply(trial, half));
         for (auto& q : trial.flux) {
