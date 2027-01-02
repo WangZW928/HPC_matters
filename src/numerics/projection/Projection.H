@@ -36,6 +36,16 @@ private:
         amrex::IntVect walls{0};
         amrex::MultiFab residual;
         amrex::MultiFab correction;
+
+        struct Transfer {
+            amrex::MultiFab defect;
+            amrex::MultiFab coarse_rhs;
+            amrex::MultiFab coarse_update;
+            amrex::MultiFab local_coarse;
+        };
+        amrex::Vector<Transfer> transfers;
+        void prepare_cycle(const amrex::MLABecLaplacian&);
+        void cycle(amrex::MLLinOp&, int level, amrex::MultiFab& update, const amrex::MultiFab& rhs);
     };
     std::unique_ptr<Tensor> tensor_;
     void correct_fluxes(std::array<amrex::MultiFab, 3>&, const amrex::MultiFab&, double) const;

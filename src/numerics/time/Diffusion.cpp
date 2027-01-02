@@ -60,20 +60,20 @@ double relaxation(const MultiFab& r, const MultiFab& ar, double scale)
 }
 } // namespace
 
-Diffusion::Diffusion(const Hierarchy& mesh)
-    : mesh_(mesh), velocity_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
-      rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0),
+Diffusion::Diffusion(const Hierarchy& mesh, bool on_faces)
+    : mesh_(mesh), on_faces_(on_faces), rhs_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0),
       residual_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1),
       image_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 0)
-{}
+{
+    if (!on_faces_) {
+        velocity_.define(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1);
+    }
+}
 
 SolveInfo Diffusion::solve(const FlowState& state, MultiFab& acceleration, LevelFields& trial,
                            Projection& projection, const RunOptions& half)
 {
     SolveInfo info;
-    // F_n is consumed only on valid cells. Exchange ghosts on each actual
-    // predictor input, including the final residual check below.
-    momentum(mesh_, state, rhs_, half);
     const double norm = magnitude(rhs_);
     acceleration.setVal(0.0);
     if (norm == 0) {
@@ -89,18 +89,30 @@ SolveInfo Diffusion::solve(const FlowState& state, MultiFab& acceleration, Level
     viscous.viscosity = half.viscosity;
 
     // For face interpolation T, projection P and reconstruction R solve
-    // (I - h D R P T) a = F_n, h = dt/2. The trial holds h P T a.
+    // (I - h D R P T) a = F_n, h = dt/2. With direct face diffusion,
+    // solve (I - h D_face P) a = F_n in face velocity units.
     const auto apply = [&](MultiFab& v) {
         const auto periodicity = mesh_.Geom(0).periodicity();
         v.FillBoundary(periodicity);
-        predict(mesh_, v, nullptr, trial, half.dt);
+        if (on_faces_) {
+            predict_faces(mesh_, v, nullptr, trial, half.dt);
+        } else {
+            predict(mesh_, v, nullptr, trial, half.dt);
+        }
         info.add(projection.apply(trial, half));
         for (auto& q : trial.flux) {
             q.OverrideSync(periodicity);
+            if (on_faces_) {
+                q.FillBoundary(periodicity);
+            }
         }
-        reconstruct(mesh_, 0, trial, velocity_);
-        fill_velocity(mesh_, 0, velocity_, boundary);
-        momentum(mesh_, nullptr, velocity_, boundary, 0, image_, viscous);
+        if (on_faces_) {
+            face_momentum(mesh_, trial, boundary, half.viscosity, nullptr, image_);
+        } else {
+            reconstruct(mesh_, 0, trial, velocity_);
+            fill_velocity(mesh_, 0, velocity_, boundary);
+            momentum(mesh_, nullptr, velocity_, boundary, 0, image_, viscous);
+        }
         MultiFab::LinComb(image_, 1, v, 0, -1, image_, 0, 0, 3, 0);
     };
 

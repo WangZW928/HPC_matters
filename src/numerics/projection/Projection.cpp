@@ -489,6 +489,9 @@ Projection::Projection(const Hierarchy& mesh)
     op_->setScalars(0.0, 1.0);
     op_->setBCoeffs(0, amrex::GetArrOfConstPtrs(beta));
 
+    if (tensor_) {
+        tensor_->prepare_cycle(*op_);
+    }
     solver_ = std::make_unique<amrex::MLMG>(*op_);
     solver_->setVerbose(0);
     solver_->setConvergenceNormType(amrex::MLMGNormType::bnorm);

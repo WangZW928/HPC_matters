@@ -22,6 +22,15 @@ inline void momentum(const Hierarchy& mesh, const LevelFields& fields,
     momentum(mesh, &fields, velocity, boundary, time, acceleration, run);
 }
 
+// Pack the acceleration on each low face in component d of its high cell.
+// The optional center term contains transport and forcing only. The supplied
+// flux has synchronized duplicates and one layer of same-level/periodic ghosts.
+void face_momentum(const Hierarchy&, const LevelFields&, const Boundary&, double viscosity,
+                   const amrex::MultiFab* center, amrex::MultiFab& result);
+
+void predict_faces(const Hierarchy&, const amrex::MultiFab&, const LevelFields*, LevelFields&,
+                   double dt, double weight = 1.0);
+
 // A weight below one blends the Euler update of the trial back toward the accepted flux.
 void predict(const Hierarchy&, const amrex::MultiFab&, const LevelFields*, LevelFields&, double dt,
              double weight = 1.0);

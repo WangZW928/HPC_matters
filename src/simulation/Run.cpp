@@ -6,6 +6,7 @@
 #include <AMReX_Reduce.H>
 #include <AMReX_Utility.H>
 #include <algorithm>
+#include <array>
 #include <iomanip>
 
 namespace avwis {
@@ -20,21 +21,31 @@ public:
         const auto& now = state_.current().clock();
         const auto method = run.integrator;
         const double fraction = method == Integrator::rk3 ? 0.25 : 0.5;
-        double args[]{dt_,
-                      double(stop_),
-                      double(now.step),
-                      double(run.log_interval),
-                      double(run.interval),
-                      double(method),
-                      run.max_cfl};
-        amrex::ParallelDescriptor::Bcast(args, 7, amrex::ParallelDescriptor::IOProcessorNumber());
-        int bad =
-            !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
-              && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
-              && run.log_interval > 0 && args[0] == dt_ && args[1] == stop_ && args[2] == now.step
-              && args[3] == run.log_interval && args[4] == run.interval && args[5] == double(method)
-              && args[6] == run.max_cfl && run.max_cfl >= 0.0 && std::isfinite(run.max_cfl)
-              && (method == Integrator::euler || (!state_.profile_ && fraction * dt_ > 0.0)));
+        // All ranks must enter the same solves, acceptance checks and
+        // collective writes, including direct evolve calls.
+        const std::array local{dt_,
+                               double(stop_),
+                               double(now.step),
+                               double(run.log_interval),
+                               double(run.interval),
+                               double(method),
+                               run.max_cfl,
+                               run.viscosity,
+                               double(run.max_iter),
+                               run.rtol,
+                               run.div_tol,
+                               double(!run.snapshot.empty()),
+                               double(!run.checkpoint.empty())};
+        auto reference = local;
+        amrex::ParallelDescriptor::Bcast(reference.data(), static_cast<int>(reference.size()),
+                                         amrex::ParallelDescriptor::IOProcessorNumber());
+        int bad = !(dt_ > 0.0 && std::isfinite(stop_ * dt_) && now.step >= 0 && now.step <= stop_
+                    && now.time == now.step * dt_ && (now.step == 0 || now.dt == dt_)
+                    && run.log_interval > 0 && reference == local && run.max_cfl >= 0.0
+                    && std::isfinite(run.max_cfl) && run.viscosity >= 0.0
+                    && std::isfinite(run.viscosity) && run.max_iter > 0 && run.rtol > 0.0
+                    && run.rtol < 1.0 && run.div_tol > 0.0 && std::isfinite(run.div_tol)
+                    && (method == Integrator::euler || (!state_.profile_ && fraction * dt_ > 0.0)));
         amrex::ParallelDescriptor::ReduceIntMax(bad);
         if (bad) {
             throw CollectiveError("invalid or inconsistent fixed schedule");
@@ -148,7 +159,7 @@ void evolve(const Hierarchy& mesh, FlowState& state, const Inputs& in,
         throw CollectiveError("invalid initial mass or divergence");
     }
     check_cfl(mesh, state.current().level(0), run, 0);
-    ExplicitStepper integrator(mesh, run);
+    ExplicitStepper integrator(mesh, run, state.current().boundary());
     while (!steps.done()) {
         const auto step = state.current().clock().step + 1;
         const bool report = step == run.steps || step % run.log_interval == 0;

@@ -7,12 +7,16 @@ namespace avwis {
 // Projected implicit midpoint stage. Only the trial is scratch space.
 class Diffusion {
 public:
-    explicit Diffusion(const Hierarchy&);
+    Diffusion(const Hierarchy&, bool on_faces);
+    // Assemble F_n here without a halo. The returned acceleration has
+    // valid periodic and interior halos from the final residual check.
+    amrex::MultiFab& rhs() { return rhs_; }
     SolveInfo solve(const FlowState&, amrex::MultiFab& acceleration, LevelFields& trial,
                     Projection&, const RunOptions& half);
 
 private:
     const Hierarchy& mesh_;
+    bool on_faces_;
     amrex::MultiFab velocity_;
     amrex::MultiFab rhs_;
     amrex::MultiFab residual_;

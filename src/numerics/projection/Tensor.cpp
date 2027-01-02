@@ -268,6 +268,66 @@ Projection::Tensor::Tensor(const Hierarchy& mesh, Rows& beta)
     prepare(mesh, beta, affine, rows, walls);
 }
 
+void Projection::Tensor::prepare_cycle(const amrex::MLABecLaplacian& op)
+{
+    const int bottom = op.NMGLevels(0) - 1;
+    // Only use a fixed bottom relaxation on a genuinely small domain.
+    if (bottom == 0 || op.Geom(0, bottom).Domain().longside() > 4) {
+        return;
+    }
+    transfers.resize(bottom);
+    for (int level = 0; level < bottom; ++level) {
+        auto& t = transfers[level];
+        const auto& fine = *op.getACoeffs(0, level);
+        const auto& coarse = *op.getACoeffs(0, level + 1);
+        t.defect.define(fine.boxArray(), fine.DistributionMap(), 1, 0);
+        t.coarse_rhs.define(coarse.boxArray(), coarse.DistributionMap(), 1, 0);
+        t.coarse_update.define(coarse.boxArray(), coarse.DistributionMap(), 1, 1);
+        if (!op.isMFIterSafe(0, level, level + 1)) {
+            const auto ratio =
+                op.Geom(0, level).Domain().length() / op.Geom(0, level + 1).Domain().length();
+            t.local_coarse.define(
+                amrex::coarsen(fine.boxArray(), ratio), fine.DistributionMap(), 1, 0);
+        }
+    }
+}
+
+// A single diagonal V-cycle preconditions the *full* residual. No inner
+// norms or Krylov reductions. The constant mode is never inverted: smooth
+// from zero, test the original equation and fix the gauge after convergence.
+void Projection::Tensor::cycle(amrex::MLLinOp& op, int level, amrex::MultiFab& update,
+                               const amrex::MultiFab& rhs)
+{
+    update.setVal(0.0);
+    if (level == transfers.size()) {
+        // AMReX's default bottom smoother on a small coarse domain.
+        op.smooth(0, level, update, rhs, true, 8);
+        return;
+    }
+
+    auto& t = transfers[level];
+    op.smooth(0, level, update, rhs, true, 2);
+    op.correctionResidual(0, level, t.defect, update, rhs, amrex::MLLinOp::BCMode::Homogeneous);
+    // Coarsen on the fine owners. Reuse the same staging field on the
+    // return trip so average_down needs no temporary after agglomeration.
+    if (t.local_coarse.isDefined()) {
+        op.restriction(0, level + 1, t.local_coarse, t.defect);
+        t.coarse_rhs.ParallelCopy(t.local_coarse);
+    } else {
+        op.restriction(0, level + 1, t.coarse_rhs, t.defect);
+    }
+    cycle(op, level + 1, t.coarse_update, t.coarse_rhs);
+
+    // Agglomeration can change both the Box layout and the owning ranks.
+    if (t.local_coarse.isDefined()) {
+        t.local_coarse.ParallelCopy(t.coarse_update);
+        op.interpolation(0, level, update, t.local_coarse);
+    } else {
+        op.interpolation(0, level, update, t.coarse_update);
+    }
+    op.smooth(0, level, update, rhs, false, 2);
+}
+
 SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab& pressure,
                                            const amrex::MultiFab& rhs, double norm,
                                            const RunOptions& options,
@@ -278,21 +338,39 @@ SolveInfo Projection::Tensor::solve_tensor(amrex::MLMG& solver, amrex::MultiFab&
     amrex::MultiFab::Copy(residual, rhs, 0, 0, 1, 0);
     double remaining = norm;
     SolveInfo result;
+    auto& op = solver.getLinOp();
+    bool use_cycle = !transfers.empty();
+    if (use_cycle) {
+        solver.prepareLinOp();
+    }
     RunOptions inner = options;
     // One decade of reduction suffices for the preconditioner. Only the
     // full tensor residual below controls convergence of the projection.
     inner.rtol = 0.1;
     while (result.iterations < options.max_iter) {
-        inner.max_iter = options.max_iter - static_cast<int>(result.iterations);
-        correction.setVal(0.0);
-        const auto step = solve(solver, correction, residual, remaining, inner);
-        if (step.iterations == 0) {
-            break;
+        if (use_cycle) {
+#ifdef AMREX_USE_GPU
+            amrex::Gpu::SingleStreamRegion single_stream;
+            amrex::Gpu::NoSyncRegion defer_sync;
+#endif
+            cycle(op, 0, correction, residual);
+            amrex::Gpu::streamSynchronize();
+            ++result.iterations;
+        } else {
+            inner.max_iter = options.max_iter - static_cast<int>(result.iterations);
+            correction.setVal(0.0);
+            const auto step = solve(solver, correction, residual, remaining, inner);
+            if (step.iterations == 0) {
+                break;
+            }
+            result.iterations += step.iterations;
         }
-        result.iterations += step.iterations;
         amrex::MultiFab::Add(pressure, correction, 0, 0, 1, 0);
         pressure.FillBoundary(periodicity);
+        const double before = remaining;
         remaining = residual_norm(residual, pressure, rhs, affine, rows, walls);
+        // Switch to a converged diagonal solve if a cycle fails to contract.
+        use_cycle = use_cycle && remaining < before;
         result.relative_residual = remaining / norm;
         if (!std::isfinite(result.relative_residual)) {
             break;

@@ -210,8 +210,87 @@ void momentum(const Hierarchy& mesh, const LevelFields* fields, const amrex::Mul
     }
 }
 
-void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields* current,
-             LevelFields& next, double dt, double weight)
+namespace {
+AMREX_GPU_DEVICE double face_area(const MetricView& m, int d, IntVect f) noexcept
+{
+    const auto area = m.area(d, f);
+    return area[d];
+}
+} // namespace
+
+// On the dual volume about a d-face the normal stencil spans the two
+// neighboring cells. Transverse samples lie at cell centers, so each
+// integrated flux must first be divided by its own area.
+void face_momentum(const Hierarchy& mesh, const LevelFields& fields, const Boundary& boundary,
+                   double viscosity, const amrex::MultiFab* center, amrex::MultiFab& result)
+{
+    const auto periodic = mesh.Geom(0).isPeriodicArray();
+    const auto extent = mesh.Geom(0).Domain().length();
+    for (int d = 0; d < 3; ++d) {
+        const auto normal = IntVect::TheDimensionVector(d);
+        amrex::GpuArray<double, 6> wall{};
+        for (int side = 0; side < 6; ++side) {
+            wall[side] = boundary[side].value.velocity[d];
+        }
+        for (amrex::MFIter it(result); it.isValid(); ++it) {
+            const auto m = mesh.metrics(0).view(it);
+            const auto q = fields.flux[d].const_array(it);
+            const auto a = center ? center->const_array(it) : Field{};
+            const auto out = result.array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect f(i, j, k);
+                if (!periodic[d] && f[d] == 0) {
+                    out(f, d) = 0.0;
+                    return;
+                }
+                auto lo = f - normal;
+                if (lo[d] < 0) {
+                    lo[d] = extent[d] - 1;
+                }
+                const double l = m.width(d, lo);
+                const double r = m.width(d, f);
+                const double area = face_area(m, d, f);
+                const double value = q(f) / area;
+                double lap = 2.0 * ((q(f + normal) - q(f)) / r - (q(f) - q(f - normal)) / l)
+                             / (area * (l + r));
+                for (int t = 0; t < 3; ++t) {
+                    if (t == d) {
+                        continue;
+                    }
+                    const auto e = IntVect::TheDimensionVector(t);
+                    const double h = m.width(t, f);
+                    for (int sign = -1; sign <= 1; sign += 2) {
+                        const auto neighbor = f + sign * e;
+                        auto donor = neighbor;
+                        if (neighbor[t] < 0 || neighbor[t] >= extent[t]) {
+                            if (!periodic[t]) {
+                                const auto next = f - sign * e;
+                                const double speed = wall[2 * t + (sign > 0)];
+                                const double second = q(next) / face_area(m, d, next);
+                                lap -= wall_gradient(0.5 * h, h + 0.5 * m.width(t, next),
+                                                     value - speed, second - speed)
+                                       / h;
+                                continue;
+                            }
+                            donor[t] = sign < 0 ? extent[t] - 1 : 0;
+                        }
+                        const double other = q(neighbor) / face_area(m, d, donor);
+                        lap += 2.0 * (other - value) / ((h + m.width(t, donor)) * h);
+                    }
+                }
+                const double transport = a ? (l * a(f - normal, d) + r * a(f, d)) / (l + r) : 0.0;
+                out(f, d) = transport + viscosity * lap;
+            });
+        }
+    }
+}
+
+namespace {
+// An acceleration packed on low faces already includes the impulse mapping.
+// Its high duplicate reads the adjacent cell's low-face acceleration.
+template <bool on_faces>
+void predict_impl(const Hierarchy& mesh, const amrex::MultiFab& acceleration,
+                  const LevelFields* current, LevelFields& next, double dt, double weight)
 {
     const bool mapped = mapped_grid(mesh);
     for (int d = 0; d < 3; ++d) {
@@ -236,7 +315,9 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
 
                 const auto area = metrics.area(d, face);
                 double change;
-                if (mapped) {
+                if (on_faces) {
+                    change = dt * area[d] * rhs(face, d);
+                } else if (mapped) {
                     const auto left = MetricView::vector(rhs, face - step);
                     const auto right = MetricView::vector(rhs, face);
                     // Each node cell contributes half its impulse to each adjacent
@@ -273,4 +354,17 @@ void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const L
     }
 }
 
+} // namespace
+
+void predict_faces(const Hierarchy& mesh, const amrex::MultiFab& acceleration,
+                   const LevelFields* current, LevelFields& next, double dt, double weight)
+{
+    predict_impl<true>(mesh, acceleration, current, next, dt, weight);
+}
+
+void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields* current,
+             LevelFields& next, double dt, double weight)
+{
+    predict_impl<false>(mesh, acceleration, current, next, dt, weight);
+}
 } // namespace avwis
