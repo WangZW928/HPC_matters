@@ -189,7 +189,8 @@ void run_simulation(const Inputs& in, std::ostream& report)
     }
 #endif
     Hierarchy mesh(in);
-    if (mesh.metrics(0).has_nodes() && !mesh.Geom(0).isAllPeriodic() && in.velocity != Point{}) {
+    if (run.restart.empty() && mesh.metrics(0).has_nodes() && !mesh.Geom(0).isAllPeriodic()
+        && in.velocity != Point{}) {
         auto initial = in.boundary;
         for (auto& side : initial) {
             side.value.velocity = in.velocity;

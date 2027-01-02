@@ -17,9 +17,6 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
             "run requires one orthogonal grid or node block, nx,ny,nz >= 4, zero initial pressure");
     }
     if (nodes) {
-        if (restart || !run.checkpoint.empty()) {
-            throw std::invalid_argument("node grid checkpoints require a coordinate identity");
-        }
         if (mode != "uniform" || bulk || !inlet.empty()) {
             throw std::invalid_argument("node grids require uniform initial velocity");
         }

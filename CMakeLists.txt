@@ -198,6 +198,20 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/cases/runtime" $<IF:$<BOOL:${AVWIS_HDF5}>,ON,OFF>)
         add_test(NAME runtime COMMAND ${runtime_command} 1)
         if(AVWIS_HDF5)
+            add_executable(test_restore experiments/warped_channel/Restore.cpp)
+            target_link_libraries(test_restore PRIVATE avwis_solver)
+            avwis_compile_options(test_restore)
+            set(warped "${CMAKE_CURRENT_SOURCE_DIR}/experiments/warped_channel")
+            add_test(NAME warped_channel COMMAND "${Python3_EXECUTABLE}"
+                "${warped}/audit.py" --smoke . $<TARGET_FILE:avwis>)
+            add_test(NAME node_restart COMMAND "${Python3_EXECUTABLE}"
+                "${warped}/restart.py" --probe $<TARGET_FILE:test_restore> $<TARGET_FILE:avwis>)
+            if(AMReX_MPI)
+                add_test(NAME node_restart_mpi COMMAND "${Python3_EXECUTABLE}"
+                    "${warped}/restart.py" --probe $<TARGET_FILE:test_restore> --ranks 2 $<TARGET_FILE:avwis>
+                    "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS})
+                set_tests_properties(node_restart_mpi PROPERTIES PROCESSORS 2)
+            endif()
             # Debug instruments every stencil access. Exercise the cold and
             # previous-pressure paths on all three meshes.
             add_test(NAME science COMMAND "${Python3_EXECUTABLE}"

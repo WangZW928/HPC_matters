@@ -130,6 +130,7 @@ public:
             const amrex::Geometry& geom, const amrex::Box& covered);
 
     bool valid_wall_stencil() const { return wall_stencil_; }
+    const amrex::MultiFab& nodes() const { return nodes_; }
     bool has_nodes() const { return nodes_.isDefined(); }
     bool skew() const { return nodes_.isDefined() || shear_ != 0.0; }
     double affine_shear() const { return affine_ ? shear_ : 0.0; }

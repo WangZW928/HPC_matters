@@ -116,7 +116,7 @@ std::string metadata(const Inputs& in, bool checkpoint)
         os << " udf=" << AVWIS_USER_REVISION;
     }
     if (in.grid_format == "grid" || in.grid_format == "binary") {
-        os << " grid=" << in.grid_format << " reference_length=" << in.reference_length;
+        os << " grid=nodes-v1 reference_length=" << in.reference_length;
     } else if (in.grid_format == "xyz") {
         os << " grid=xyz";
     } else if (in.origin != Point{} || in.length != Point{1, 1, 1}) {
@@ -212,11 +212,14 @@ std::uint64_t contribution(double value, std::uint64_t offset)
     return bits * (2 * offset + 1) + (bits >> 32) * (offset + 1);
 }
 
-// Each file point has one owner, including shared and periodic faces.
-amrex::Box owned_box(amrex::Box box, const amrex::Box& domain, int face, bool periodic)
+// Shared faces and nodes belong to the adjacent Box on their high side.
+// Periodic fluxes omit the last alias. Coordinates keep both physical endpoints.
+amrex::Box owned_box(amrex::Box box, const amrex::Box& domain, bool periodic)
 {
-    if (face >= 0 && (periodic || box.bigEnd(face) != domain.bigEnd(face))) {
-        box.growHi(face, -1);
+    for (int d = 0; d < 3; ++d) {
+        if (box.ixType().nodeCentered(d) && (periodic || box.bigEnd(d) != domain.bigEnd(d))) {
+            box.growHi(d, -1);
+        }
     }
     return box;
 }
@@ -237,14 +240,13 @@ public:
 #endif
     }
 
-    void select(hid_t space, const amrex::MultiFab& values, const amrex::Box& domain, int face,
-                bool periodic)
+    void select(hid_t space, const amrex::MultiFab& values, const amrex::Box& domain, bool periodic)
     {
         bool ok = H5Sselect_none(space) >= 0;
         rows_.clear();
         constexpr Shape one{1, 1, 1};
         for (amrex::MFIter it(values); it.isValid(); ++it) {
-            const auto box = owned_box(it.validbox(), domain, face, periodic);
+            const auto box = owned_box(it.validbox(), domain, periodic);
             const auto start = kji(box.smallEnd());
             const auto block = kji(box.length());
             ok = ok
@@ -285,11 +287,12 @@ public:
     }
 
     void copy(const amrex::MultiFab& values, amrex::MultiFab* dst, int component,
-              const amrex::Box& domain, int face, bool periodic)
+              const amrex::Box& domain, bool periodic, bool compare = false)
     {
         std::size_t row = 0;
+        bool match = true;
         for (amrex::MFIter it(values); it.isValid(); ++it) {
-            const auto box = owned_box(it.validbox(), domain, face, periodic);
+            const auto box = owned_box(it.validbox(), domain, periodic);
             const auto storage = it.fabbox();
 #ifdef AMREX_USE_GPU
             buffer_.resize(storage.numPts());
@@ -312,6 +315,9 @@ public:
                     auto* packed = packed_.data() + offsets_[row++];
                     if (dst) {
                         std::copy_n(packed, box.length(0), output + start);
+                    } else if (compare) {
+                        match = match
+                                && std::equal(input + start, input + start + box.length(0), packed);
                     } else {
                         std::copy_n(input + start, box.length(0), packed);
                     }
@@ -323,6 +329,9 @@ public:
                     (*dst)[it].dataPtr(component), output, buffer_.size() * sizeof(double));
             }
 #endif
+        }
+        if (compare) {
+            require_all(match, "coordinate mismatch");
         }
     }
 
@@ -373,15 +382,15 @@ std::uint64_t field(FieldTransfer& io, hid_t file, const char* name, const amrex
     Handle data(dataset(file, name, H5T_IEEE_F64LE, 3, shape.data(), writing), H5Dclose);
     Handle space(H5Dget_space(data), H5Sclose);
     require_all(space >= 0, "field space");
-    io.select(space, values, domain, face, periodic);
+    io.select(space, values, domain, periodic);
     if (writing) {
-        io.copy(values, nullptr, component, domain, face, periodic);
+        io.copy(values, nullptr, component, domain, periodic);
     }
     io.transfer(data, space, writing);
     require_all(data.close(), "field close");
     const auto sum = io.checksum();
     if (!writing) {
-        io.copy(values, dst, component, domain, face, periodic);
+        io.copy(values, dst, component, domain, periodic);
         if (face >= 0) {
             // Nonowners were zeroed. Reconstruct both interior and periodic
             // aliases from the unique valid contribution, excluding ghosts.
@@ -389,6 +398,31 @@ std::uint64_t field(FieldTransfer& io, hid_t file, const char* name, const amrex
         }
     }
     return sum;
+}
+
+void coordinates(FieldTransfer& io, hid_t file, const Hierarchy& mesh, bool writing)
+{
+    if (!mesh.metrics(0).has_nodes()) {
+        return;
+    }
+    const auto& nodes = mesh.metrics(0).nodes();
+    const auto domain = amrex::surroundingNodes(mesh.Geom(0).Domain());
+    const auto shape = kji(domain.length());
+    const char* names[]{"x_nodes", "y_nodes", "z_nodes"};
+    for (int d = 0; d < 3; ++d) {
+        Handle data(dataset(file, names[d], H5T_IEEE_F64LE, 3, shape.data(), writing), H5Dclose);
+        Handle space(H5Dget_space(data), H5Sclose);
+        require_all(space >= 0, "node space");
+        io.select(space, nodes, domain, false);
+        if (writing) {
+            io.copy(nodes, nullptr, d, domain, false);
+        }
+        io.transfer(data, space, writing);
+        if (!writing) {
+            io.copy(nodes, nullptr, d, domain, false, true);
+        }
+        require_all(data.close(), "node close");
+    }
 }
 
 void primary(FieldTransfer& io, hid_t file, const amrex::Geometry& geom, const Clock& clock,
@@ -429,6 +463,7 @@ void save_fields(const Hierarchy& mesh, const FlowState& state, const Inputs& in
     try {
         header(file, mesh, in, true, checkpoint, clock);
         FieldTransfer io;
+        coordinates(io, file, mesh, true);
         primary(io, file, mesh.Geom(0), clock, &state.current().level(0), nullptr);
         if (!checkpoint) {
             const char* names[]{"u", "v", "w"};
@@ -463,6 +498,7 @@ void load_checkpoint(const Hierarchy& mesh, LevelFields& fields, Clock& clock, c
     Handle file(open_file(in.run.restart, false), H5Fclose);
     header(file, mesh, in, false, true, clock);
     FieldTransfer io;
+    coordinates(io, file, mesh, false);
     primary(io, file, mesh.Geom(0), clock, nullptr, &fields);
     require_all(file.close(), "file close");
 }
