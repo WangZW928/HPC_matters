@@ -54,6 +54,7 @@ void log_step(const Snapshot& current, Balance balance, SolveInfo solve_info, do
                    << " divergence=" << balance.divergence << " mass=" << balance.net_flux
                    << " mean_w=" << balance.mean_w << " inflow=" << flux.inflow
                    << " outflow=" << flux.outflow << " iterations=" << solve_info.iterations
+                   << " pressure_reuses=" << solve_info.pressure_reuses
                    << " relative_residual=" << solve_info.relative_residual
                    << " diffusion_iterations=" << solve_info.diffusion_iterations
                    << " diffusion_residual=" << solve_info.diffusion_residual

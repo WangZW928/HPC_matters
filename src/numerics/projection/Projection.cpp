@@ -531,19 +531,21 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
             throw CollectiveError("incompatible projection RHS");
         }
     }
+    const bool reuse = previous && residual < rhs_norm;
     if (line_rhs_.isDefined() && rhs_norm > 0.0) {
         line_rhs_.ParallelCopy(rhs_);
-        if (previous && residual < rhs_norm) {
+        if (reuse) {
             line_pressure_.ParallelCopy(*previous);
             line_pressure_.setBndry(0.0);
         } else {
             line_pressure_.setVal(0.0);
         }
-        const auto result = solve(*solver_, line_pressure_, line_rhs_, rhs_norm, options);
+        auto result = solve(*solver_, line_pressure_, line_rhs_, rhs_norm, options);
+        result.pressure_reuses = reuse;
         pressure.ParallelCopy(line_pressure_);
         return result;
     }
-    if (previous && residual < rhs_norm) {
+    if (reuse) {
         amrex::MultiFab::Copy(pressure, *previous, 0, 0, 1, 0);
         pressure.setBndry(0.0);
     } else {
@@ -557,7 +559,9 @@ std::optional<SolveInfo> Projection::solve_pressure(LevelFields& predictor,
         return tensor_->solve_tensor(
             *solver_, pressure, rhs_, rhs_norm, options, geom.periodicity());
     }
-    return solve(*solver_, pressure, rhs_, rhs_norm, options);
+    auto result = solve(*solver_, pressure, rhs_, rhs_norm, options);
+    result.pressure_reuses = reuse;
+    return result;
 }
 
 SolveInfo Projection::apply(LevelFields& predictor, const RunOptions& options,
