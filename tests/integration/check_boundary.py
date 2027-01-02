@@ -97,8 +97,11 @@ avwis.bc.xlo=balance
             inspect(case, layout, False)
             counts["skew"] += 1
 
-    # The outlet correction nearly cancels the incoming prediction. Its
-    # residual must be measured against the original flux, even at zero target.
+    # The target can be lost when subtracting the initial prediction.
+    # Check the actual corrected flow, including the opposite orientation.
+    for speed in (2**54, 2**54 + 4, 2**40):
+        budget(run(flow, sample, "avwis.stretch=0 0 0", f"avwis.velocity={speed} 0 0"), 1.-speed)
+        budget(run(flow, reverse, f"avwis.velocity={-speed} 0 0"), 1.-speed)
     zero = run(flow, sample, "avwis.bc.xlo.velocity=0 0 0", "avwis.velocity=0.3 0 0")
     measure("balance", zero["outlet_correction"], -.3)
     for key in ("boundary_net", "inflow", "outflow"):
@@ -112,7 +115,8 @@ avwis.bc.xlo.velocity=1.000000000014552 0 0
 avwis.bc.xhi=balance
 """)
     for side, boxes in ((512, 1), (64, 64)):
-        result = run(flow, large, f"avwis.max_grid_size={side}")
+        # Bounds instrumentation can take several minutes on this grid.
+        result = run(flow, large, f"avwis.max_grid_size={side}", timeout=240)
         if int(result["boxes"]) != boxes:
             raise ValueError(f"expected {boxes} boxes for side {side}")
         for key in ("inflow", "outflow", "outlet_correction"):

@@ -37,6 +37,7 @@ class Checks(unittest.TestCase):
 <testcase status="run" name="startup_cli"/>
 <testcase status="run" name="channel"/>
 <testcase status="run" name="projection"/>
+<testcase status="run" name="anisotropy"/>
 <testcase status="run" name="mapped_pressure"/>
 <testcase status="run" name="mapped_momentum"/>
 <testcase status="run" name="mapped_nodes"/>
@@ -56,7 +57,7 @@ class Checks(unittest.TestCase):
                 + "</testsuite>")
             path.write_text(extended)
             regress.results(path, "serial", hdf5=True)
-            for required in (*hdf5, "mapped_pressure", "mapped_momentum", "mapped_nodes"):
+            for required in (*hdf5, "mapped_pressure", "mapped_momentum", "mapped_nodes", "anisotropy"):
                 path.write_text(extended.replace(f'name="{required}"', 'name="other"'))
                 with self.assertRaisesRegex(ValueError, required):
                     regress.results(path, "serial", hdf5=True)
@@ -64,7 +65,7 @@ class Checks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "projection"):
                 regress.results(path, "serial")
             mpi = ("startup_mpi", "mesh_state_mpi", "boundary_mpi", "startup_mismatch",
-                   "channel_mpi", "boundary_four", *hdf5, "runtime_mpi",
+                   "channel_mpi", "boundary_four", *hdf5, "runtime_mpi", "anisotropy_mpi",
                    "node_restart_mpi", "imex_node_restart_mpi", "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi")
             path.write_text(xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in mpi) + "</testsuite>"))
@@ -75,7 +76,8 @@ class Checks(unittest.TestCase):
                       '</system-out></testcase>')
             path.write_text(path.read_text().replace("</testsuite>", single + "</testsuite>"))
             complete = path.read_text()
-            for required in ("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi"):
+            for required in ("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi",
+                             "anisotropy", "anisotropy_mpi"):
                 path.write_text(complete.replace(f'name="{required}"', 'name="other"'))
                 with self.assertRaisesRegex(ValueError, required):
                     regress.results(path, "mpi", hdf5=True)
@@ -87,6 +89,19 @@ class Checks(unittest.TestCase):
                                '</system-out></testcase>').replace('serial_', 'cuda_1_')
             path.write_text(cuda)
             self.assertEqual(regress.results(path, "cuda")["startup"], {"cuda_checks": 24})
+            with self.assertRaisesRegex(ValueError, "anisotropy_mpi"):
+                regress.results(path, "cuda", cuda_mpi=True)
+            parallel = cuda.replace("</testsuite>", '<testcase status="run" name="anisotropy_mpi">'
+                                    '<system-out>AVWiS check app=test_anisotropy backend=cuda '
+                                    'ranks=2 precision=fp64</system-out></testcase></testsuite>')
+            path.write_text(parallel)
+            regress.results(path, "cuda", cuda_mpi=True)
+            path.write_text(parallel.replace("ranks=2", "ranks=1"))
+            with self.assertRaisesRegex(ValueError, "two CUDA ranks"):
+                regress.results(path, "cuda", cuda_mpi=True)
+            path.write_text(cuda.replace('name="anisotropy"', 'name="other"'))
+            with self.assertRaisesRegex(ValueError, "anisotropy"):
+                regress.results(path, "cuda")
             for wrong in (cuda.replace("cuda_1_", "cuda_2_"), cuda.replace("ranks=1", "ranks=2"),
                           cuda.replace("backend=cuda", "backend=serial")):
                 path.write_text(wrong)

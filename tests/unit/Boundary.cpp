@@ -328,6 +328,77 @@ void clipped_outlet(const avwis::Inputs& in, const avwis::Hierarchy& mesh, Error
         Errors::compare(errors.balance, data(p), speed * (y(p[1] + 1, 1) - y(p[1], 1)));
         require(data(p) >= 0.0);
     });
+    config.boundary[0].value.velocity[0] = 0.0;
+    avwis::FlowState closed(mesh, config);
+    seed(mesh, closed);
+    Errors::compare(errors.balance, closed.current().budget().correction, -0.75);
+    inspect(closed.current().level(0).flux[0], [&](IntVect p, auto data) {
+        if (p[0] == 8 && p[1] >= 0 && p[1] < 6) {
+            require(data(p) == 0.0);
+        }
+    });
+}
+
+void outlet_distribution(int box_size, Errors& errors)
+{
+    avwis::Inputs in;
+    in.cells = {4, 4, 4};
+    in.length = {4, 4, 4};
+    in.periodic = {0, 1, 1};
+    in.max_grid_size = box_size;
+    in.boundary[0].kind = avwis::BoundaryKind::inlet;
+    in.boundary[1].kind = avwis::BoundaryKind::balance;
+    avwis::Hierarchy mesh(in);
+    // The exact mean prediction is 2^54 + 3. Rounding that mean before
+    // clipping can shut faces that should carry a positive flux.
+    for (int split : {1, 3}) {
+        const double excess = split == 1 ? 4.0 : 12.0;
+        const double base = split == 1 ? 0.25 : 0.5;
+        in.boundary[0].value.velocity[0] = 3.0 + base;
+        avwis::FlowState state(mesh, in);
+        state.begin_trial(0.5, 0.25);
+        auto& flux = state.edit_trial(0).flux[0];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto q = flux.array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                if (i == 3) {
+                    q(i, j, k) = 0x1p54 + (j >= split ? excess : 0.0);
+                }
+            });
+        }
+        require(state.finish_trial(true));
+        inspect(state.current().level(0).flux[0], [&](IntVect p, auto data) {
+            if (p[0] == 4 && p[1] >= 0 && p[1] < 4 && p[2] >= 0 && p[2] < 4) {
+                Errors::compare(errors.balance, data(p), base + (p[1] >= split ? excess : 0.0));
+            }
+        });
+    }
+}
+
+void uniform_outlet(int box_size, Errors& errors, int rows, double area, double target)
+{
+    avwis::Inputs in;
+    in.cells = {4, rows, 4};
+    in.length = {4, rows * area, 4};
+    in.periodic = {0, 1, 1};
+    in.max_grid_size = box_size;
+    avwis::Hierarchy mesh(in);
+    for (int side : {0, 1}) {
+        const double sign = side ? 1.0 : -1.0;
+        in.velocity[0] = sign * (0x1p54 + 4.0);
+        in.boundary[side].kind = avwis::BoundaryKind::balance;
+        in.boundary[1 - side].kind = avwis::BoundaryKind::inlet;
+        in.boundary[1 - side].value.velocity[0] = sign * target;
+        avwis::FlowState state(mesh, in);
+        Errors::compare(
+            errors.balance, state.current().budget().outflow / (4 * rows * area * target), 1.0);
+        inspect(state.current().level(0).flux[0], [&](IntVect p, auto data) {
+            if (p[0] == side * 4 && p[1] >= 0 && p[1] < rows && p[2] >= 0 && p[2] < 4) {
+                Errors::compare(errors.balance, data(p) / (area * target), sign);
+            }
+        });
+        in.boundary = {};
+    }
 }
 
 void wall_band(avwis::Inputs in, Errors& errors, double length, double speed)
@@ -436,6 +507,11 @@ void check(const avwis::Inputs& in, std::ostream& out)
         Errors::compare(errors.balance, state.current().budget().inflow, 6.0);
         seed(mesh, state);
         clipped_outlet(in, mesh, errors);
+        outlet_distribution(in.max_grid_size / 2, errors);
+        // Half-area faces can all close at once. Area three also makes
+        // the velocity inferred from stored flux inexact.
+        uniform_outlet(in.max_grid_size, errors, 6, 0.5, 1.0);
+        uniform_outlet(in.max_grid_size / 2, errors, 4, 3.0, 0x1p-21 + 0x1p-54);
         wall_band(in, errors, 1.0, 1.0);
         wall_band(in, errors, 1.0e100, 1.0e20);
         corners(in, errors);

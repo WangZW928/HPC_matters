@@ -14,7 +14,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def results(xml, backend, hdf5=False):
+def results(xml, backend, hdf5=False, *, cuda_mpi=False):
     gate.require(backend in ("serial", "mpi", "cuda"), "unknown regression backend")
     cases = {}
     for case in ET.parse(xml).iter("testcase"):
@@ -23,21 +23,27 @@ def results(xml, backend, hdf5=False):
         gate.require(case.get("status") == "run" and not any(case.find(tag) is not None
                      for tag in ("skipped", "failure", "error")), f"{name}: did not pass")
         cases[name] = case.findtext("system-out") or ""
-    required = {"startup_cli", "channel", "projection", "mapped_pressure", "mapped_momentum", "mapped_nodes", *gate.LIVE}
+    required = {"startup_cli", "channel", "projection", "anisotropy", "mapped_pressure",
+                "mapped_momentum", "mapped_nodes", *gate.LIVE}
     if hdf5:
         required.update(("runtime", "science", "stability", "warped_channel",
                          "imex", "imex_channel", "node_restart"))
         if backend == "mpi":
             required.update(("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi"))
+    if backend == "cuda" and (cuda_mpi or any(name.endswith("_mpi") for name in cases)):
+        required.add("anisotropy_mpi")
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
-        required.update(("startup_mismatch", "channel_mpi", "projection_mpi",
+        required.update(("startup_mismatch", "channel_mpi", "projection_mpi", "anisotropy_mpi",
                          "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi", "boundary_four"))
     gate.require(required <= cases.keys(), f"missing CTest cases: {required-cases.keys()}")
     if backend == "mpi":
         gate.require("AVWiS check app=test_projection backend=mpi ranks=2 "
                      in cases["projection_mpi"], "projection_mpi: expected two MPI ranks")
     if backend == "cuda":
+        if "anisotropy_mpi" in cases:
+            gate.require("AVWiS check app=test_anisotropy backend=cuda ranks=2 precision=fp64"
+                         in cases["anisotropy_mpi"], "anisotropy_mpi: expected two CUDA ranks")
         gate.require("AVWiS check app=test_projection backend=cuda ranks=1 precision=fp64"
                      in cases["projection"], "projection: expected single-rank CUDA")
     runs = {}
@@ -82,7 +88,9 @@ def build_and_run(directory, prefix, backend, jobs, hdf5):
             if test.returncode:
                 print((directory/"regression.log").read_text()[-4000:], file=sys.stderr)
                 test.check_returncode()
-    return results(xml, backend, hdf5)
+    mpi = (directory / "avwis-test-mpi").read_text()
+    gate.require(mpi in ("0", "1"), "missing MPI build mode")
+    return results(xml, backend, hdf5, cuda_mpi=backend == "cuda" and mpi == "1")
 
 
 def main():

@@ -66,6 +66,16 @@ def pressure(path, ranks, cmd, sizes):
         row = dict(item.split("=", 1) for item in column.split()[2:])
         if int(row["ranks"]) != ranks or not 0 <= float(row["column"]) <= 5.e-12:
             raise ValueError((kind, row))
+    # A linear pressure cannot distinguish incorrect weights shared with
+    # geometry. Keep the center lines straight to isolate spacing changes.
+    inputs = setup(path, 4, 2, True)
+    for nodes in ((0, 1, 2, 7, 8), (0, 1, 7, 8, 9)):
+        small_grid(path, lambda i, j, k: (i+.125*nodes[j], nodes[j], k))
+        lines = execute([*cmd, "--check", inputs])
+        line, = [s for s in lines if s.startswith("AVWiS check ")]
+        row = dict(item.split("=", 1) for item in line.split()[2:])
+        if int(row["ranks"]) != ranks or not 0 <= float(row["quadratic"]) <= 5.e-12:
+            raise ValueError(row)
     for walls in (False, True):
         previous = None
         for n in sizes:
@@ -128,6 +138,37 @@ def shear_step(path, cmd):
                     raise ValueError(("interior viscous flux", kind, w, expected))
 
 
+def stretched_walls(path, cmd, hdf5):
+    # At the lower wall the first two center distances have ratio 1:3.
+    # Mirror the stretch and pass through the zero of the uniform stencil.
+    for case, nodes in enumerate(((0, 1, 2, 7, 8), (0, 1, 7, 8, 9))):
+        inputs = setup(path, 4, 2, True)
+        small_grid(path, lambda i, j, k: (i, nodes[j], k))
+        for kind, grid in formats(path, range(5), nodes, range(5)):
+            static_column(path, cmd, inputs, kind, grid, nodes, f"wall-{case}-{kind}", hdf5)
+        # The transverse term on a tilted x-face is nonzero even for p=y.
+        small_grid(path, lambda i, j, k: (i+.125*nodes[j], nodes[j], k))
+        static_column(path, cmd, inputs, "binary", path/"nodes.dat", nodes, f"tilt-{case}", hdf5)
+
+
+def static_column(path, cmd, inputs, kind, grid, nodes, label, hdf5):
+    prefix = path/label
+    options = ["avwis.run.snapshot="+str(prefix)] if hdf5 else []
+    execute([*cmd, "--run", inputs, "avwis.grid_format="+kind, "avwis.grid_file="+str(grid),
+             "avwis.run.force=0 1 0", "avwis.run.dt=0.01", "avwis.run.nu=0",
+             "avwis.run.steps=1", *options])
+    if hdf5:
+        import h5py
+        import numpy as np
+        centers = .5*(np.array(nodes[:-1])+nodes[1:])
+        with h5py.File(f"{prefix}.1.h5") as f:
+            error = np.max(abs(f["pressure"][:] - (centers-centers.mean())[None, :, None]))
+            flux = np.max([np.max(abs(f[q][:])) for q in ("qx", "qy", "qz")])
+            if not (error < 5.e-11 and flux < 5.e-12):
+                raise ValueError((label, error, flux))
+            print("stretched wall", label, error, flux, flush=True)
+
+
 def periodic_impulse(path, cmd):
     import h5py
     import numpy as np
@@ -174,6 +215,7 @@ def periodic_impulse(path, cmd):
 
 
 def advance(path, ranks, cmd, hdf5, custom_udf=False):
+    stretched_walls(path, cmd, hdf5)
     n = 12
     dt = .00025
     nu = .01

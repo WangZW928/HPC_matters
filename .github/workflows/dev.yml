@@ -65,6 +65,14 @@ jobs:
       - name: Build the two CPU dependencies
         if: steps.amrex.outputs.cache-hit != 'true'
         run: bash tools/build_amrex.sh build/amrex-src
+      - name: Check that the host build rejects fast math
+        run: |
+          if cmake -S . -B build/fast-math -DCMAKE_PREFIX_PATH="$PWD/build/prefix/serial" \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-ffast-math > build/fast-math.log 2>&1; then
+            echo "Unexpectedly accepted -ffast-math"
+            exit 1
+          fi
+          grep -F "AVWiS requires precise host math" build/fast-math.log
       - name: Build and verify serial and MPI runs
         run: /usr/bin/python3 tools/regress.py --hdf5 --serial build/prefix/serial --mpi build/prefix/mpi
       - name: Check C++ declarations and naming
