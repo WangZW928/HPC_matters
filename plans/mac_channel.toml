@@ -1,14 +1,14 @@
 stage = "research"
 question = "在拉伸的正交通道上，能否从旧版 MAC 面速度启动，在每个中点阶段保持体积流量，并独立重算壁面摩擦与二阶统计量？"
-scope = "单层 xyz，x、z 周期，y 两壁静止，恒流量 Ub=1，目标 Reτ=180。只在独立实验入口读取面速度。"
+scope = "单层 xyz，x、z 周期，y 两壁静止，恒流量 Ub=1，目标 Reτ=180。实验入口可选定系数 Smagorinsky 及光滑壁面应力。"
 baseline = "解析抛物线给出恒流量所需的加速度。旧版 full512 第 192000 步只提供初场。Lee 与 Moser 的 Reτ≈180 均值和脉动数据用于对照。"
 reuse = "沿用公共状态、显式中点、投影、诊断和快照。控制器只给所有 x 面加相同速度。"
-non_goals = "不转移旧版 SGS、外力和统计历史，不支持检查点续算，不以短时样本验收 DNS 或 LES。"
-budget = "FP64，层流 16×16×8，粗网格 128×48×72 至 512 步，原网格 512×96×288 取 32 步，单卡、双卡和四卡。"
+non_goals = "不转移旧版 SGS、外力和统计历史。统计从连续编号的快照重算，不以短时样本验收 DNS 或 LES。"
+budget = "FP64，层流 16×16×8，粗网格 128×48×72 至 8192 步，原网格 512×96×288 至 2048 步，单卡、双卡和四卡。"
 promote_if = "完成统计平稳性、独立样本量、网格与时间加密、换分区续算及目标规模扩展复核。"
 stop_if = "初场轴或尺寸不符、非有限值、穿壁、局部连续性或流量超限，停止推进。"
-review_at = "改变驱动、接入亚格子及壁面模型或保留跨次统计前。"
-decision = "实验快照只供后处理，保留统计偏差，不注册公共选项。"
+review_at = "改变匹配点、驱动或闭合模型，保存统计历史或按统计平稳性裁决前。"
+decision = "三种推进方式用独立检查点标识，快照只供后处理。不注册公共配置或支持承诺。"
 inputs = [
     "@core",
     "src/conditions/Initial.H",
@@ -31,7 +31,9 @@ inputs = [
     "src/numerics/time/Explicit.cpp",
     "src/numerics/time/Diffusion.H",
     "src/numerics/time/Diffusion.cpp",
+    "experiments/field_checks.py",
     "experiments/mac_channel/Channel.cpp",
+    "experiments/mac_channel/Stress.H",
     "experiments/mac_channel/prepare.py",
     "experiments/mac_channel/profiles.py",
     "experiments/mac_channel/check.py",

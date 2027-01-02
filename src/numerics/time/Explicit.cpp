@@ -1,6 +1,7 @@
 #include "numerics/time/Explicit.H"
 #include "execution/Collective.H"
 #include <AMReX_Reduce.H>
+#include <utility>
 
 namespace avwis {
 namespace {
@@ -91,13 +92,20 @@ void conserve_momentum(const Hierarchy& mesh, const amrex::MultiFab& initial,
 } // namespace
 
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run,
-                                 const Boundary& boundary)
+                                 const Boundary& boundary, FaceForce force)
     : mesh_(step_mesh(mesh, run.integrator)), stage_(run), run_(run), projection_(mesh, boundary),
-      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1), transport_(run)
+      acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1), transport_(run),
+      force_(std::move(force))
 {
     if (run.viscosity > 0.0 && dual_volumes(mesh, boundary)) {
         transport_.viscosity = 0.0;
         center_.define(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1);
+    }
+    int forces[]{int(bool(force_)),
+                 int(force_ && (!center_.isDefined() || run_.integrator == Integrator::imex))};
+    amrex::ParallelDescriptor::ReduceIntSum(forces, 2);
+    if (forces[1] || (forces[0] && forces[0] != amrex::ParallelDescriptor::NProcs())) {
+        throw CollectiveError("face force requires explicit dual volumes on all ranks");
     }
     if (run_.integrator == Integrator::imex && run_.viscosity > 0) {
         diffusion_.emplace(mesh_, center_.isDefined());
@@ -111,6 +119,9 @@ void ExplicitStepper::assemble(const LevelFields& fields, const amrex::MultiFab&
     momentum(mesh_, fields, velocity, boundary, time, center, transport_);
     if (center_.isDefined()) {
         face_momentum(mesh_, fields, boundary, run_.viscosity, &center_, rhs);
+        if (force_) {
+            force_(fields, rhs);
+        }
         if (rhs.nGrow() > 0) {
             rhs.FillBoundary(mesh_.Geom(0).periodicity());
         }

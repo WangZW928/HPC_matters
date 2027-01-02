@@ -143,7 +143,14 @@ std::string signature(Integrator method, bool checkpoint)
            + (checkpoint ? "checkpoint " : "snapshot ");
 }
 
-std::string metadata(const Inputs& in)
+// Continuation compares space-separated tokens. Do not let an experiment
+// introduce a second token that the provenance filter could discard.
+bool valid_experiment(const std::string& name)
+{
+    return name.find_first_of(" \t\r\n\v\f") == std::string::npos;
+}
+
+std::string metadata(const Inputs& in, const std::string& experiment)
 {
     const auto& run = in.run;
     std::ostringstream os;
@@ -179,6 +186,9 @@ std::string metadata(const Inputs& in)
             os << " u=" << u;
         }
     }
+    if (!experiment.empty()) {
+        os << " experiment=" << experiment;
+    }
     return os.str();
 }
 
@@ -200,7 +210,7 @@ std::string continuation(const std::string& metadata, bool user_source)
 }
 
 void header(hid_t file, const Hierarchy& mesh, const Inputs& in, bool writing, Clock& clock,
-            std::string& actual)
+            std::string& actual, const std::string& experiment)
 {
     if (!writing) {
         Handle data(H5Dopen2(file, "metadata", H5P_DEFAULT), H5Dclose);
@@ -219,12 +229,12 @@ void header(hid_t file, const Hierarchy& mesh, const Inputs& in, bool writing, C
     if (!writing) {
         prepare_all("metadata mismatch", [&] {
             const auto prefix = signature(in.run.integrator, true);
-            if (actual.rfind(prefix, 0) != 0) {
+            if (!valid_experiment(experiment) || actual.rfind(prefix, 0) != 0) {
                 return false;
             }
             actual.erase(0, prefix.size());
             return continuation(actual, in.run.user_source)
-                   == continuation(metadata(in), in.run.user_source);
+                   == continuation(metadata(in, experiment), in.run.user_source);
         });
     }
     if (in.grid_format == "xyz") {
@@ -535,20 +545,26 @@ void FieldIO::save_fields(const Hierarchy& mesh, const FlowState& state, const I
     bool created = false;
     try {
         std::string actual;
+        std::string agreed;
         std::string path;
         prepare_all("output metadata or path allocation", [&] {
             actual = signature(in.run.integrator, checkpoint)
-                     + (provenance_.empty() ? metadata(in) : provenance_);
+                     + (provenance_.empty() ? metadata(in, experiment_) : provenance_);
+            agreed = actual;
             path = prefix + "." + std::to_string(clock.step) + ".h5";
             if (pd::IOProcessor()) {
                 tmp = path + ".partial." + amrex::UniqueString();
             }
             return true;
         });
+        require_all(
+            valid_experiment(experiment_) && actual.size() <= 16384, "invalid field metadata");
+        amrex::BroadcastString(agreed, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
+        require_all(agreed == actual, "inconsistent field metadata");
         amrex::BroadcastString(tmp, pd::MyProc(), pd::IOProcessorNumber(), pd::Communicator());
         Handle file(open_file(tmp, true), H5Fclose);
         created = true;
-        header(file, mesh, in, true, clock, actual);
+        header(file, mesh, in, true, clock, actual, experiment_);
         FieldTransfer io;
         coordinates(io, file, mesh, true);
         primary(io, file, mesh.Geom(0), clock, &state.current().level(0), nullptr);
@@ -589,7 +605,7 @@ void FieldIO::load_checkpoint(const Hierarchy& mesh, LevelFields& fields, Clock&
     try {
         Handle file(open_file(in.run.restart, false), H5Fclose);
         std::string actual;
-        header(file, mesh, in, false, clock, actual);
+        header(file, mesh, in, false, clock, actual, experiment_);
         FieldTransfer io;
         coordinates(io, file, mesh, false);
         primary(io, file, mesh.Geom(0), clock, nullptr, &fields);

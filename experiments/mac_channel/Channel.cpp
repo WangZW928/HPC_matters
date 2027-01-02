@@ -3,6 +3,8 @@
 #include "execution/Launch.H"
 #include "io/Fields.H"
 #include "numerics/time/Explicit.H"
+#include "Stress.H"
+#include <string_view>
 #include <AMReX_Print.H>
 #include <AMReX_Reduce.H>
 #include <AMReX_Utility.H>
@@ -106,7 +108,53 @@ double drive(const avwis::Hierarchy& mesh, avwis::LevelFields& fields)
     return delta;
 }
 
-void channel(const avwis::Inputs& in, std::ostream& report)
+enum class Model { molecular, les, wall };
+
+// FlowState will impose the wall condition after initialization. Reject
+// a penetrating restart before that overwrite can hide a bad input.
+void check_walls(const amrex::MultiFab& flux, int ny)
+{
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<int> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        const auto q = flux.const_array(it);
+        for (int wall : {0, ny}) {
+            auto slab = it.validbox();
+            if (slab.smallEnd(1) > wall || slab.bigEnd(1) < wall) {
+                continue;
+            }
+            slab.setSmall(1, wall).setBig(1, wall);
+            ops.eval(slab, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                return {int(q(i, j, k) != 0.)};
+            });
+        }
+    }
+    avwis::reject_if_any(amrex::get<0>(data.value(ops)) > 0 ? "nonzero channel wall flux" : "");
+}
+
+// The edge interpolation assumes uniform periodic axes. Statistics also
+// fold the two half channels about the plane y=1.
+void check_axes(const avwis::Hierarchy& mesh)
+{
+    constexpr double pi = 3.14159265358979323846;
+    const auto& m = mesh.metrics(0);
+    const auto& y = m.axis(1);
+    bool bad = y.size() < 5 || y.size() % 2 == 0 || y[0] != 0.;
+    for (int j = 0; j < y.size(); ++j) {
+        bad |= std::abs(y[j] + y[y.size() - 1 - j] - 2.) > 1.e-14;
+    }
+    for (int d : {0, 2}) {
+        const auto& x = m.axis(d);
+        const double dx = (d == 0 ? 8. : 3.) * pi / (x.size() - 1);
+        for (int i = 0; i < x.size(); ++i) {
+            bad |= std::abs(x[i] - i * dx) > 1.e-14;
+        }
+    }
+    avwis::reject_if_any(bad ? "invalid channel axes" : "");
+}
+
+template <Model model> void channel(const avwis::Inputs& in, std::ostream& report)
 {
     const auto& r = in.run;
     if (in.grid_format != "xyz" || in.periodic != avwis::Index{1, 0, 1}
@@ -115,18 +163,35 @@ void channel(const avwis::Inputs& in, std::ostream& report)
         || r.integrator != avwis::Integrator::midpoint || r.dt != 1. / 256 || r.viscosity != .00035
         || r.user_source || r.initial != avwis::Initial::uniform || in.velocity != avwis::Point{}
         || r.force != avwis::Point{} || r.rate != avwis::Point{} || r.max_cfl != 0.
-        || !r.restart.empty() || !r.checkpoint.empty() || r.interval < 1 || r.snapshot.empty()) {
+        || r.interval < 1 || (r.snapshot.empty() && r.checkpoint.empty())) {
         throw avwis::CollectiveError("expected channel180 midpoint experiment");
     }
     avwis::Hierarchy mesh(in);
+    check_axes(mesh);
+    constexpr const char* tag = model == Model::molecular ? "channel180-bulk1-v1"
+                                : model == Model::les     ? "channel180-cs01-v1"
+                                                          : "channel180-cs01-wall-v1";
+    avwis::FieldIO io(tag);
     const auto initialize = [&](const avwis::Hierarchy& grid, int, avwis::LevelFields& fields,
-                                avwis::Clock&) {
-        seed(grid, fields, in.grid_file + ".seed");
+                                avwis::Clock& clock) {
+        if (r.restart.empty()) {
+            seed(grid, fields, in.grid_file + ".seed");
+        } else {
+            io.load_checkpoint(grid, fields, clock, in);
+            check_walls(fields.flux[1], in.cells[1]);
+        }
     };
     avwis::FlowState state(mesh, {}, 0., 1, in.boundary, nullptr, initialize);
-    avwis::ExplicitStepper stepper(mesh, r, in.boundary);
+    amrex::MultiFab eddy;
+    avwis::ExplicitStepper::FaceForce stress;
+    if constexpr (model != Model::molecular) {
+        eddy.define(mesh.boxArray(0), mesh.DistributionMap(0), 1, 1);
+        stress = [&](const avwis::LevelFields& fields, amrex::MultiFab& rhs) {
+            channel180::add_stress(mesh, fields, eddy, rhs, r.viscosity, model == Model::wall);
+        };
+    }
+    avwis::ExplicitStepper stepper(mesh, r, in.boundary, stress);
     const avwis::MaxAndSums reduction;
-    const avwis::FieldIO io{};
     const auto check = [&](const avwis::LevelFields& fields, const amrex::MultiFab& velocity) {
         const auto b = avwis::measure(mesh, fields, velocity, reduction);
         if (!(b.divergence <= r.div_tol
@@ -137,7 +202,8 @@ void channel(const avwis::Inputs& in, std::ostream& report)
         return b;
     };
     check(state.current().level(0), state.velocity(0));
-    for (amrex::Long s = 1; s <= r.steps; ++s) {
+    const auto first = state.current().clock().step;
+    for (amrex::Long s = first + 1; s <= r.steps; ++s) {
         const double start = amrex::second();
         state.begin_trial(r.dt, (s - .5) * r.dt, avwis::TrialStart::overwrite);
         avwis::SolveInfo info;
@@ -160,7 +226,12 @@ void channel(const avwis::Inputs& in, std::ostream& report)
             throw avwis::CollectiveError("channel step rejected");
         }
         if (s % r.interval == 0 || s == r.steps) {
-            io.save_fields(mesh, state, in, r.snapshot, false);
+            if (!r.snapshot.empty()) {
+                io.save_fields(mesh, state, in, r.snapshot, false);
+            }
+            if (!r.checkpoint.empty()) {
+                io.save_fields(mesh, state, in, r.checkpoint, true);
+            }
         }
         if (s % r.log_interval == 0 || s == r.steps) {
             amrex::Gpu::streamSynchronizeAll();
@@ -172,8 +243,11 @@ void channel(const avwis::Inputs& in, std::ostream& report)
     report << " steps=" << state.current().clock().step << " bulk=" << std::setprecision(17)
            << 1. + bulk_error(mesh, state.current().level(0)) << " interval=" << r.interval
            << " box=" << in.max_grid_size << " rtol=" << r.rtol << " div_tol=" << r.div_tol
-           << " max_iter=" << r.max_iter << " control=constant_bulk seed=mac_low_faces"
-           << " nx=" << in.cells[0] << " ny=" << in.cells[1] << " nz=" << in.cells[2];
+           << " max_iter=" << r.max_iter << " snapshot=" << !r.snapshot.empty()
+           << " checkpoint=" << !r.checkpoint.empty()
+           << " control=constant_bulk seed=" << (r.restart.empty() ? "mac_low_faces" : "checkpoint")
+           << " start_step=" << first << " nx=" << in.cells[0] << " ny=" << in.cells[1]
+           << " nz=" << in.cells[2] << " experiment=" << tag;
 }
 void reject_check(const avwis::Inputs&, std::ostream&)
 {
@@ -183,5 +257,13 @@ void reject_check(const avwis::Inputs&, std::ostream&)
 
 int main(int argc, char** argv)
 {
-    return avwis::launch(argc, argv, "channel180", reject_check, channel);
+    if (argc > 1 && std::string_view(argv[1]) == "--les") {
+        return avwis::launch(
+            argc - 1, argv + 1, "channel180_les", reject_check, channel<Model::les>);
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--wall") {
+        return avwis::launch(
+            argc - 1, argv + 1, "channel180_wall", reject_check, channel<Model::wall>);
+    }
+    return avwis::launch(argc, argv, "channel180", reject_check, channel<Model::molecular>);
 }

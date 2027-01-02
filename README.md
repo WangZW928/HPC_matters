@@ -23,7 +23,7 @@ ctest --test-dir build/check -V -R '^channel$'
 
 ## 运行流场
 
-[恒流量通道实验](experiments/mac_channel/README.md)可从旧版 512×96×288 面速度启动，逐阶段检查流量，并从快照复算速度统计和壁面摩擦。当前仅有短时间样本。
+[恒流量通道实验](experiments/mac_channel/README.md)可从旧版 512×96×288 面速度启动，逐阶段检查流量。分子黏性、定系数 LES、LES 加光滑壁模型均可换分区续算。原分辨率的 2048 步分段统计仍有漂移。
 
 曲线节点网格另有[开口通道和凸起通道](experiments/warped_channel/open.md)的研究算例。可选均匀或抛物线入口、流量平衡或定压出口。[整步精度与并行测量](experiments/warped_channel/measurements.md)给出网格加密、动量和动能收支、跨节点耗时及显存记录。
 

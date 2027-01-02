@@ -20,6 +20,10 @@ def report(path, ranks):
         raise ValueError(("unexpected snapshot schedule", path, snapshots))
     text = (path/"run.log").read_text()
     run, = records(text, "AVWiS run ")
+    if "experiment" in run and (run["experiment"] != "channel180-bulk1-v1"
+                               or run["snapshot"] != "1" or run["checkpoint"] != "0"
+                               or run["start_step"] != "0"):
+        raise ValueError(("unexpected model, restart or output schedule", run))
     if (run["app"] != "channel180" or run["backend"] != "cuda" or run["precision"] != "fp64"
             or int(run["ranks"]) != ranks or int(run["steps"]) != 32
             or not abs(float(run["bulk"])-1.) < 1e-11):
@@ -28,6 +32,10 @@ def report(path, ranks):
     with h5py.File(path/"run/s.32.h5") as last:
         if shape != (288, 96, 512) or last["u"].shape != shape:
             raise ValueError("wrong grid in timing report")
+        meta = [token.decode("ascii") for token in bytes(last["metadata"][:]).split()]
+        tags = [t for t in meta if t.startswith("experiment=")]
+        if tags != (["experiment="+run["experiment"]] if "experiment" in run else []):
+            raise ValueError("wrong model in timing report")
     if (int(run["interval"]) != 8 or int(run["box"]) != 64 or float(run["rtol"]) != 1e-12
             or float(run["div_tol"]) != 5e-11 or int(run["max_iter"]) != 200
             or run["control"] != "constant_bulk" or run["seed"] != "mac_low_faces"):
