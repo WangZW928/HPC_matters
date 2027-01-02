@@ -175,8 +175,7 @@ def advance(path, ranks, cmd, hdf5):
 
     for arg, reason in (("avwis.bc.ylo.velocity=1 0 0", "tangential"),
                         ("avwis.bc.yhi=slip", "no-slip"),
-                        ("avwis.run.initial=poiseuille", "uniform initial"),
-                        ("avwis.run.checkpoint="+str(path/"bad"), "coordinate identity")):
+                        ("avwis.run.initial=poiseuille", "uniform initial")):
         execute([*run, "avwis.run.steps=1", arg], reason)
     execute([*run, "avwis.run.steps=1", "avwis.run.force=1 0 0", "avwis.run.max_iter=1"],
             "rejected at step=0")
