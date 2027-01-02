@@ -25,9 +25,10 @@ def results(xml, backend, hdf5=False):
         cases[name] = case.findtext("system-out") or ""
     required = {"startup_cli", "channel", "projection", "mapped_pressure", "mapped_momentum", "mapped_nodes", *gate.LIVE}
     if hdf5:
-        required.update(("runtime", "science", "stability"))
+        required.update(("runtime", "science", "stability", "warped_channel",
+                         "imex", "imex_channel", "node_restart"))
         if backend == "mpi":
-            required.add("runtime_mpi")
+            required.update(("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi"))
     if backend == "mpi":
         required.update(name+"_mpi" for name in gate.LIVE)
         required.update(("startup_mismatch", "channel_mpi", "projection_mpi",

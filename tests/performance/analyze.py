@@ -23,12 +23,19 @@ def validate_log(text, case, backend, ranks):
     report, = records(text, "AVWiS run ")
     check((report["app"], report["backend"], report["precision"], int(report["ranks"]))
           == ("avwis", backend, "fp64", ranks), report)
+    check(report.get("integrator", "euler") == "euler", report)
     for key, value in dict(steps=case.steps, time=case.steps*case.dt, dt=case.dt,
                            nu=.01, rtol=1e-12, div_tol=5e-11, max_iter=200).items():
         check(float(report[key]) == value, (key, report))
     rows = [{k: float(v) for k, v in row.items()} for row in records(text, "AVWiS step ")]
     check(len(rows) == case.steps, f"expected {case.steps} accepted steps, got {len(rows)}")
+    has_reuses = "pressure_reuses" in rows[0]
     for i, row in enumerate(rows, 1):
+        check(("pressure_reuses" in row) == has_reuses, row)
+        if has_reuses:
+            # These benchmarks use Euler, without restarts.
+            check(row["pressure_reuses"] == 0 or (row["pressure_reuses"] == 1
+                  and i > 1 and case.field == "vortex"), row)
         check(all(math.isfinite(x) for x in row.values()), row)
         check(row["step"] == i and row["ranks"] == ranks and row["dt"] == case.dt
               and row["time"] == i*case.dt and row["pressure_time"] == (i-.5)*case.dt, row)
@@ -70,7 +77,10 @@ def timing(n, runs):
     times = sorted(r["seconds"] for r in samples)
     steps = median(means)
     it = [int(r["iterations"]) for r in samples]
-    return {"run_means_ms": [t * 1e3 for t in means], "ms": steps * 1e3,
+    # Historical logs did not record the initial guess. Keep this distinct from zero.
+    reuses = [sum(int(r["pressure_reuses"]) for r in w) if "pressure_reuses" in w[0] else None
+              for w in windows]
+    return {"pressure_reuses": reuses, "run_means_ms": [t * 1e3 for t in means], "ms": steps * 1e3,
             "step_p95_ms": 1e3 * times[math.ceil(.95*len(times))-1],
             "million_cells_per_s": n**3 / (steps * 1e6),
             "wall_s": median(job["wall_seconds"] for job, _ in runs),

@@ -12,13 +12,12 @@ app, pilot, cases, io, ranks, *launcher = sys.argv[1:]
 def run(case, *args, fail=None, single=False, accepted=0):
     options = [a if a.startswith("avwis.") else "avwis.run." + a for a in args]
     command = [app, "--run", str(Path(cases) / case), *options]
-    result = run_checked(command if single else [*launcher, *command], timeout=120)
+    result = run_checked(command if single else [*launcher, *command], timeout=120, rejection=fail)
     text = result.stdout
     rows = [dict(field.split("=", 1) for field in line.split()[2:])
             for line in text.splitlines() if line.startswith("AVWiS step ")]
     if fail:
-        if (result.returncode != 2 or "AVWiS error" not in text or fail not in text
-                or [int(r["step"]) for r in rows] != list(range(1, accepted+1))):
+        if [int(r["step"]) for r in rows] != list(range(1, accepted+1)):
             raise ValueError(text)
         return
     if result.returncode or not rows or text.count("AVWiS run ") != 1:
@@ -138,8 +137,13 @@ def restart(directory):
     compare(base+".4.h5", resumed+".4.h5")
     # Restart reads the full state, independent of the seed used on step zero.
     changed = str(directory / "changed")
-    run("vortex", "restart="+src, "initial=uniform", "avwis.velocity=1 2 3", "snapshot="+changed)
+    run("vortex", "restart="+src, "initial=uniform", "avwis.velocity=1 2 3", "snapshot="+changed,
+        "checkpoint="+changed+"-chk", "interval=1")
     compare(base+".4.h5", changed+".4.h5")
+    with h5py.File(src) as origin, h5py.File(base+".4.h5") as direct:
+        with h5py.File(changed+"-chk.3.h5") as checkpoint, h5py.File(changed+".4.h5") as snapshot:
+            check(bytes(checkpoint["metadata"][:]) == bytes(origin["metadata"][:]), changed)
+            check(bytes(snapshot["metadata"][:]) == bytes(direct["metadata"][:]), changed)
     # One Box leaves an empty rank. A size of six creates 27 Boxes with
     # uneven ownership. Both layouts must reconstruct shared and periodic faces.
     one = str(directory / "one")
@@ -262,13 +266,13 @@ for speed in ("-1", "0"):
 
 if not launcher:
     for key in ("nu=0", "steps=11", "dt=0.01", "force=0 0 1", "max_cfl=1e-8"):
-        result = run_checked([pilot, "--check", str(Path(cases).parent/"laminar_channel"/"periodic"),
-                              "avwis.run."+key], timeout=45)
-        check(result.returncode == 2 and "unsupported research fixture" in result.stdout, result.stdout)
+        run_checked([pilot, "--check", str(Path(cases).parent/"laminar_channel"/"periodic"),
+                     "avwis.run."+key], timeout=45, rejection="unsupported research fixture")
 
 rows = run("vortex")
 check([int(d["step"]) for d in rows] == [1, 2, 3, 4], rows)
 check(int(rows[0]["iterations"]) > 0, rows)
+check([int(d["pressure_reuses"]) for d in rows] == [0, 1, 1, 1], rows)
 run("vortex", "integrator=unknown", fail="run.integrator")
 for method in ("midpoint", "rk3", "imex"):
     for row in run("vortex", "integrator="+method, "max_cfl=.05"):

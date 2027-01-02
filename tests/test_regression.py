@@ -50,10 +50,13 @@ class Checks(unittest.TestCase):
             self.assertEqual(regress.results(path,"serial")["startup"]["serial_checks"],24)
             with self.assertRaisesRegex(ValueError, "runtime"):
                 regress.results(path, "serial", hdf5=True)
+            hdf5 = ("science", "stability", "runtime", "warped_channel", "imex_channel", "imex", "node_restart")
             extended = xml.replace("</testsuite>", "".join(
-                f'<testcase status="run" name="{name}"/>' for name in ("science", "stability", "runtime"))
+                f'<testcase status="run" name="{name}"/>' for name in hdf5)
                 + "</testsuite>")
-            for required in ("science", "stability", "mapped_pressure", "mapped_momentum", "mapped_nodes"):
+            path.write_text(extended)
+            regress.results(path, "serial", hdf5=True)
+            for required in (*hdf5, "mapped_pressure", "mapped_momentum", "mapped_nodes"):
                 path.write_text(extended.replace(f'name="{required}"', 'name="other"'))
                 with self.assertRaisesRegex(ValueError, required):
                     regress.results(path, "serial", hdf5=True)
@@ -61,8 +64,8 @@ class Checks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "projection"):
                 regress.results(path, "serial")
             mpi = ("startup_mpi", "mesh_state_mpi", "boundary_mpi", "startup_mismatch",
-                   "channel_mpi", "boundary_four", "runtime", "runtime_mpi",
-                   "science", "stability", "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi")
+                   "channel_mpi", "boundary_four", *hdf5, "runtime_mpi",
+                   "node_restart_mpi", "imex_node_restart_mpi", "mapped_pressure_mpi", "mapped_momentum_mpi", "mapped_nodes_mpi")
             path.write_text(xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in mpi) + "</testsuite>"))
             with self.assertRaisesRegex(ValueError, "projection_mpi"):
@@ -71,6 +74,12 @@ class Checks(unittest.TestCase):
                       'AVWiS check app=test_projection backend=mpi ranks=1 precision=fp64'
                       '</system-out></testcase>')
             path.write_text(path.read_text().replace("</testsuite>", single + "</testsuite>"))
+            complete = path.read_text()
+            for required in ("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi"):
+                path.write_text(complete.replace(f'name="{required}"', 'name="other"'))
+                with self.assertRaisesRegex(ValueError, required):
+                    regress.results(path, "mpi", hdf5=True)
+            path.write_text(complete)
             with self.assertRaisesRegex(ValueError, "expected two MPI ranks"):
                 regress.results(path, "mpi", hdf5=True)
             cuda = xml.replace('name="projection"/>', 'name="projection"><system-out>'
@@ -97,7 +106,16 @@ class Checks(unittest.TestCase):
     def test_sanitizer_is_not_a_rejection(self):
         program = 'print("AVWiS error: bad input");print("AddressSanitizer");exit(2)'
         with self.assertRaisesRegex(RuntimeError, "sanitizer failure"):
-            run_checked([sys.executable,"-c",program],timeout=5)
+            run_checked([sys.executable, "-c", program], timeout=5, rejection="bad input")
+
+    def test_normal_rejection_requires_the_solver_exit_code_and_reason(self):
+        for status, line in ((1, "AVWiS error: bad input"), (0, "AVWiS error: bad input"),
+                             (2, "bad input"), (2, "AVWiS error: another error"),
+                             (2, "AVWiS error: unrelated\nbad input"),
+                             (2, "AVWiS error: bad input\nAVWiS fatal on rank 1: injected")):
+            program = f"print({line!r});exit({status})"
+            with self.subTest(status=status, line=line), self.assertRaises(ValueError):
+                run_checked([sys.executable, "-c", program], timeout=5, rejection="bad input")
 
     def test_source_diagnostics(self):
         path = "src/numerics/projection/Solve.cpp"

@@ -34,11 +34,23 @@ class Analysis(unittest.TestCase):
     def test_incomplete_or_invalid_run(self):
         for text in (LOG.splitlines()[1], LOG.splitlines()[0] + "\n" + LOG,
                      LOG.replace("serial", "cuda"), LOG.replace("mass=0", "mass=nan"),
+                     LOG.replace("steps=1", "integrator=rk3 steps=1"),
+                     LOG.replace("iterations=0", "iterations=0 pressure_reuses=1"),
                      LOG.replace("seconds=.25", "seconds=0"), LOG.replace(".0005", ".001")):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 validate_log(text, CASE, "serial", 1)
         with self.assertRaises(ValueError):
             validate_log(LOG, Case("vortex", "vortex", 16, 1, .001), "serial", 1)
+
+    def test_zero_rhs_has_no_pressure_guess(self):
+        first, report = LOG.replace("iterations=0", "iterations=0 pressure_reuses=0").splitlines()
+        second = first.replace("step=1", "step=2").replace("time=.001", "time=.002")
+        second = second.replace("pressure_time=.0005", "pressure_time=.0015").replace(".00025", ".000502")
+        report = report.replace("steps=1 time=.001", "steps=2 time=.002")
+        case = Case("shear", "shear", 16, 2, .001)
+        validate_log("\n".join((first, second, report)), case, "serial", 1)
+        with self.assertRaises(ValueError):
+            validate_log("\n".join((first, second.replace("reuses=0", "reuses=1"), report)), case, "serial", 1)
 
     def test_timing_uses_median_of_run_means(self):
         row, = validate_log(LOG, CASE, "serial", 1)
@@ -48,6 +60,11 @@ class Analysis(unittest.TestCase):
             run = {"wall_seconds": 301., "start": str(index), "sha256": {"raw.log": str(index)}}
             runs.append((run, [dict(row, seconds=t) for t in times]))
         result = timing(16, runs)
+        self.assertEqual(result["pressure_reuses"], [None]*3)
+        for _, rows in runs:
+            for i, r in enumerate(rows):
+                r["pressure_reuses"] = int(i > 0)
+        self.assertEqual(timing(16, runs)["pressure_reuses"], [3]*3)
         self.assertAlmostEqual(result["ms"], 80.)
         self.assertAlmostEqual(result["step_p95_ms"], 360.)
         with self.assertRaisesRegex(ValueError, "duplicate"):

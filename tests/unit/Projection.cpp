@@ -130,7 +130,8 @@ void check_guess(int axis, int n = 8)
         amrex::MultiFab::Saxpy(trial.pressure, -amplitude, previous, 0, 0, 1, 0);
         const double error = trial.pressure.norm0();
         const double flux = trial.flux[axis].norm0();
-        if ((info.iterations == 0) != (amplitude == 1.0) || !(error <= 5.e-12 && flux <= 5.e-12)) {
+        if (info.pressure_reuses != 0 || (info.iterations == 0) != (amplitude == 1.0)
+            || !(error <= 5.e-12 && flux <= 5.e-12)) {
             throw avwis::CollectiveError("incremental projection lost the pressure reference");
         }
     }
@@ -158,16 +159,18 @@ void check_guess(int axis, int n = 8)
             throw avwis::CollectiveError("lost the internal flux perturbation");
         }
     }
-    const auto project = [&](double amplitude, const amrex::MultiFab* guess) {
+    const auto project = [&](double amplitude, const amrex::MultiFab* guess, int reuses = 0) {
         gradient(amplitude);
         const auto result = projection.apply(trial, in.run, guess);
         const double error = trial.flux[axis].norm0();
-        if (!(error <= 1.e-11 * amplitude)) {
+        if (result.pressure_reuses != reuses || !(error <= 1.e-11 * std::abs(amplitude))) {
             throw avwis::CollectiveError("gradient recovery with pressure guess");
         }
         return result.iterations;
     };
-    const auto exact = project(1.0, &previous);
+    const auto exact = project(1.0, &previous, 1);
+    project(0.0, &previous);
+    project(-1.0, &previous);
     const auto cold = project(1.e-8, nullptr);
     const auto fallback = project(1.e-8, &previous);
     previous.setVal(std::numeric_limits<double>::quiet_NaN());

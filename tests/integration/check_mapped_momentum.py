@@ -3,9 +3,12 @@ from array import array
 import math
 from pathlib import Path
 import struct
-import subprocess
 import sys
 import tempfile
+
+from process_check import run_checked
+
+REJECTION = "mapped momentum requires one periodic level"
 
 
 def warp(file, n):
@@ -36,12 +39,9 @@ def check(cmd, path, ranks, n, box, shear, reject=False):
                       f"avwis.max_grid_size = {box}\n"
                       f"avwis.periodic = 1 {int(not reject)} 1\n"
                       f"avwis.grid_format = {mode}\n{geometry}\n")
-    p = subprocess.run([*cmd, "--check", str(inputs)], text=True, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=240)
+    p = run_checked([*cmd, "--check", str(inputs)], timeout=240, rejection=REJECTION if reject else None)
     print(p.stdout, flush=True)
     if reject:
-        if p.returncode == 0 or "mapped momentum requires one periodic level" not in p.stdout:
-            raise ValueError("missing rejection of a nonperiodic mapped domain")
         return
     p.check_returncode()
     line, = [s for s in p.stdout.splitlines() if s.startswith("AVWiS check ")]
@@ -81,10 +81,7 @@ def study(cmd, ranks, path, debug=False):
         invalid = path/"invalid"
         invalid.write_text(f"avwis.n_cell={shape}\navwis.max_grid_size=4\n"
                            "avwis.periodic=1 1 1\navwis.shear=0.2\n"+extra)
-        result = subprocess.run([*cmd, "--check", str(invalid)], text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=60)
-        if result.returncode == 0 or "mapped momentum requires one periodic level" not in result.stdout:
-            raise ValueError(result.stdout)
+        run_checked([*cmd, "--check", str(invalid)], timeout=60, rejection=REJECTION)
 
 
 if __name__ == "__main__":

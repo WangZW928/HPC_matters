@@ -13,8 +13,8 @@ def reject(cmd, file, checkpoint, reason, *options):
     bad = file.parent/"rejected"
     args = [*cmd, "--run", str(file), f"avwis.run.restart={checkpoint}",
             f"avwis.run.snapshot={bad}", f"avwis.run.checkpoint={bad}-chk", *options]
-    result = run_checked(args, timeout=180)
-    if not result.returncode or reason not in result.stdout or list(file.parent.glob("rejected*")):
+    result = run_checked(args, timeout=180, rejection=reason)
+    if list(file.parent.glob("rejected*")):
         raise ValueError((args, result.stdout[-1200:]))
 
 

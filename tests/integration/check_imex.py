@@ -36,10 +36,10 @@ avwis.bc.yhi.velocity = 1 0 0
         args.append("avwis.run.force=1e-200 0 0")
     if fail:
         args.extend(["avwis.run.max_iter=1", f"avwis.run.checkpoint={root/'bad-state'}"])
-    result = run_checked(args, timeout=240)
+    reason = "rejected at step=0 implicit diffusion did not converge" if fail else None
+    result = run_checked(args, timeout=240, rejection=reason)
     if fail:
-        check(result.returncode and "rejected at step=0 implicit diffusion did not converge"
-              in result.stdout and not list(root.glob("bad*")), result.stdout[-1600:])
+        check(not list(root.glob("bad*")), result.stdout[-1600:])
         return
     check(result.returncode == 0, result.stdout[-1600:])
     rows = [dict(s.split("=", 1) for s in line.split()[2:])

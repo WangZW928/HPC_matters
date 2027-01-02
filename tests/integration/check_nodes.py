@@ -3,10 +3,10 @@ from array import array
 import math
 from pathlib import Path
 import struct
-import subprocess
 import tempfile
 
 from check_mapped_momentum import warp
+from process_check import run_checked
 
 
 def channel(file, n):
@@ -38,24 +38,34 @@ def setup(path, n, box, walls):
 
 
 def execute(cmd, failure=None):
-    p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
+    p = run_checked(cmd, timeout=240, rejection=failure)
     print(p.stdout, flush=True)
-    if failure:
-        if not p.returncode or failure not in p.stdout:
-            raise ValueError(f"missing rejection: {failure}")
-    else:
+    if failure is None:
         p.check_returncode()
     return p.stdout.splitlines()
 
 
+def formats(path, *coordinates):
+    axes = path/"xyz"
+    with axes.open("w") as f:
+        print(5, 5, 5, file=f)
+        for d, points in enumerate(coordinates):
+            for x in points:
+                print(*(x if a == d else 0 for a in range(3)), file=f)
+    return (("xyz", axes), ("binary", path/"nodes.dat"))
+
+
 def pressure(path, ranks, cmd, sizes):
     inputs = setup(path, 4, 2, False)
-    small_grid(path, lambda i, j, k: (i, j, (0, 1, 2, 4, 6)[k]))
-    lines = execute([*cmd, "--check", inputs])
-    column, = [s for s in lines if s.startswith("AVWiS check ")]
-    row = dict(item.split("=", 1) for item in column.split()[2:])
-    if int(row["ranks"]) != ranks or not 0 <= float(row["column"]) <= 5.e-12:
-        raise ValueError(row)
+    # Identical control volumes and zero net impulse across a periodic width jump.
+    z = (0, 1, 2, 4, 6)
+    small_grid(path, lambda i, j, k: (i, j, z[k]))
+    for kind, grid in formats(path, range(5), range(5), z):
+        lines = execute([*cmd, "--check", inputs, "avwis.grid_format="+kind, "avwis.grid_file="+str(grid)])
+        column, = [s for s in lines if s.startswith("AVWiS check ")]
+        row = dict(item.split("=", 1) for item in column.split()[2:])
+        if int(row["ranks"]) != ranks or not 0 <= float(row["column"]) <= 5.e-12:
+            raise ValueError((kind, row))
     for walls in (False, True):
         previous = None
         for n in sizes:
@@ -105,13 +115,7 @@ def shear_step(path, cmd):
     y = (0, 1, 3, 5, 6)
     inputs = setup(path, 4, 2, True)
     small_grid(path, lambda i, j, k: (i, y[j], k))
-    axes = path/"xyz"
-    with axes.open("w") as f:
-        print(5, 5, 5, file=f)
-        for d, points in enumerate((range(5), y, range(5))):
-            for x in points:
-                print(*(x if a == d else 0 for a in range(3)), file=f)
-    for kind, grid in (("xyz", axes), ("binary", path/"nodes.dat")):
+    for kind, grid in formats(path, range(5), y, range(5)):
         prefix = path/("shear-"+kind)
         execute([*cmd, "--run", inputs, "avwis.grid_format="+kind, "avwis.grid_file="+str(grid),
                  "avwis.bc.ylo.velocity=0 0 1", "avwis.run.dt=0.1", "avwis.run.nu=1",
@@ -138,7 +142,7 @@ def advance(path, ranks, cmd, hdf5):
         if len(rows) != count:
             raise ValueError(lines)
         for i, r in enumerate(rows, 1):
-            if (int(r["ranks"]) != ranks or int(r["step"]) != i
+            if (int(r["ranks"]) != ranks or int(r["step"]) != i or int(r["pressure_reuses"]) != 0
                     or float(r["time"]) != i*dt or float(r["pressure_time"]) != (i-.5)*dt
                     or not 0 <= float(r["divergence"]) <= 5.e-11
                     or not abs(float(r["mass"])) <= 5.e-11
