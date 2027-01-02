@@ -51,7 +51,8 @@ class Checks(unittest.TestCase):
             self.assertEqual(regress.results(path,"serial")["startup"]["serial_checks"],24)
             with self.assertRaisesRegex(ValueError, "runtime"):
                 regress.results(path, "serial", hdf5=True)
-            hdf5 = ("science", "stability", "runtime", "warped_channel", "imex_channel", "imex", "node_restart")
+            hdf5 = ("science", "stability", "runtime", "warped_channel", "imex_channel",
+                    "imex", "node_restart", "channel180")
             extended = xml.replace("</testsuite>", "".join(
                 f'<testcase status="run" name="{name}"/>' for name in hdf5)
                 + "</testsuite>")

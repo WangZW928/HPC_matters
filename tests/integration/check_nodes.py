@@ -318,14 +318,14 @@ def advance(path, ranks, cmd, hdf5, custom_udf=False):
     inputs = setup(path, n, 4, True)
     run = [*cmd, "--run", inputs, f"avwis.run.dt={dt}", f"avwis.run.nu={nu}"]
 
-    def steps(count, *args):
+    def steps(count, *args, reuses=0):
         lines = execute([*run, f"avwis.run.steps={count}", *args])
         rows = [dict(item.split("=", 1) for item in s.split()[2:])
                 for s in lines if s.startswith("AVWiS step ")]
         if len(rows) != count:
             raise ValueError(lines)
         for i, r in enumerate(rows, 1):
-            if (int(r["ranks"]) != ranks or int(r["step"]) != i or int(r["pressure_reuses"]) != 0
+            if (int(r["ranks"]) != ranks or int(r["step"]) != i or int(r["pressure_reuses"]) != reuses
                     or float(r["time"]) != i*dt or float(r["pressure_time"]) != (i-.5)*dt
                     or not 0 <= float(r["divergence"]) <= 5.e-11
                     or not abs(float(r["mass"])) <= 5.e-11
@@ -397,8 +397,10 @@ def advance(path, ranks, cmd, hdf5, custom_udf=False):
         z = (k+.5)/m
         for method in ("midpoint", "rk3", "imex"):
             prefix = path/("rate-"+method)
+            # Only the IMEX half step has an inner pressure for this full predictor.
             steps(2, "avwis.run.integrator="+method, "avwis.run.force=1 -0.5 0.25",
-                  "avwis.run.rate=2 1 -3", "avwis.run.snapshot="+str(prefix), "avwis.run.interval=1")
+                  "avwis.run.rate=2 1 -3", "avwis.run.snapshot="+str(prefix),
+                  "avwis.run.interval=1", reuses=int(method == "imex"))
             for step in (1, 2):
                 t = (step-.5)*dt
                 exact = (1+2*t)*x + (-.5+t)*y + (.25-3*t)*z

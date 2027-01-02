@@ -27,7 +27,7 @@ def results(xml, backend, hdf5=False, *, cuda_mpi=False):
                 "mapped_momentum", "mapped_nodes", *gate.LIVE}
     if hdf5:
         required.update(("runtime", "science", "stability", "warped_channel",
-                         "imex", "imex_channel", "node_restart"))
+                         "imex", "imex_channel", "node_restart", "channel180"))
         if backend == "mpi":
             required.update(("runtime_mpi", "node_restart_mpi", "imex_node_restart_mpi"))
     if backend == "cuda" and (cuda_mpi or any(name.endswith("_mpi") for name in cases)):

@@ -2,6 +2,8 @@
 #include "execution/Launch.H"
 #include "numerics/projection/Projection.H"
 #include "numerics/operators/Momentum.H"
+#include "numerics/time/Explicit.H"
+#include "diagnostics/Step.H"
 #include <AMReX_Reduce.H>
 #include <iomanip>
 
@@ -146,6 +148,73 @@ void check_quadratic(const avwis::Hierarchy& mesh, avwis::Projection& projection
     out << " quadratic=" << std::setprecision(17) << face_error(mesh, fields, dt);
 }
 
+void check_half_step(const avwis::Hierarchy& mesh, avwis::Projection& projection)
+{
+    // Seed a compatible alternating flux below div_tol. Its reconstructed
+    // velocity vanishes. Uniform forcing alone has zero projection RHS.
+    const auto seed = [](const avwis::Hierarchy&, int, avwis::LevelFields& fields, avwis::Clock&) {
+        for (amrex::MFIter it(fields.flux[0]); it.isValid(); ++it) {
+            const auto q = fields.flux[0].array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                q(i, j, k) = i % 2 ? 0x1p-36 : -0x1p-36;
+            });
+        }
+    };
+    avwis::RunOptions run;
+    run.integrator = avwis::Integrator::imex;
+    run.dt = 1. / 64;
+    run.viscosity = .01;
+    run.force[0] = 1.;
+    avwis::FlowState state(mesh, {}, 0., 1, {}, nullptr, seed);
+    avwis::ExplicitStepper stepper(mesh, run, {});
+    const avwis::MaxAndSums reduction;
+    const auto initial =
+        avwis::measure(mesh, state.current().level(0), state.velocity(0), reduction);
+    state.begin_trial(run.dt, .5 * run.dt);
+    const auto info = stepper.project_stage(state, 0);
+    if (!(initial.divergence > 1.e-11 && initial.divergence < run.div_tol
+          && info.diffusion_iterations > 0 && state.refresh_trial())) {
+        throw avwis::CollectiveError("invalid half-step test");
+    }
+    const auto b = avwis::measure(mesh, state.trial(0), state.trial_velocity(0), reduction);
+    state.finish_trial(false);
+    if (!(b.divergence < 1.e-15)) {
+        throw avwis::CollectiveError("unprojected accepted flux at IMEX half step");
+    }
+    // Half of a converged solution must reduce the residual. Either rank,
+    // even one with no boxes, can veto its use on the whole communicator.
+    const int ranks = amrex::ParallelDescriptor::NProcs();
+    if (ranks > 1) {
+        amrex::MultiFab half(mesh.boxArray(0), mesh.DistributionMap(0), 1, 1);
+        state.begin_trial(run.dt, .5 * run.dt);
+        projection.apply(state.edit_trial(0), run);
+        amrex::MultiFab::Copy(half, state.trial(0).pressure, 0, 0, 1, 1);
+        half.mult(.5, 0, 1, 1);
+        state.finish_trial(false);
+        for (int mode = 0; mode < 5; ++mode) {
+            state.begin_trial(run.dt, .5 * run.dt);
+            auto& trial = state.edit_trial(0);
+            amrex::MultiFab::Copy(trial.pressure, half, 0, 0, 1, 1);
+            const auto* guess = &trial.pressure;
+            auto options = run;
+            const int veto = mode == 0 ? -1 : (mode <= 2 ? 0 : ranks - 1);
+            if (amrex::ParallelDescriptor::MyProc() == veto) {
+                if (mode % 2) {
+                    guess = &half;
+                } else {
+                    options.integrator = avwis::Integrator::midpoint;
+                }
+            }
+            const auto solved = projection.apply(trial, options, guess);
+            if (solved.pressure_reuses != (mode == 0) || !solved.iterations
+                || !state.refresh_trial()) {
+                throw avwis::CollectiveError("inconsistent pressure guess selection");
+            }
+            state.finish_trial(false);
+        }
+    }
+}
+
 void probe(const avwis::Inputs& in, std::ostream& out)
 {
     avwis::Hierarchy mesh(in);
@@ -153,6 +222,9 @@ void probe(const avwis::Inputs& in, std::ostream& out)
     avwis::LevelFields fields(mesh.boxArray(0), mesh.DistributionMap(0), 1);
     if (in.cells == avwis::Index{4, 4, 4} && mesh.Geom(0).isAllPeriodic()) {
         check_column(mesh, projection, fields, out);
+        if (mesh.metrics(0).has_nodes()) {
+            check_half_step(mesh, projection);
+        }
         return;
     }
     if (!mesh.metrics(0).has_nodes()) {
