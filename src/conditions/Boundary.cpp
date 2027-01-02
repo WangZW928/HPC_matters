@@ -4,6 +4,7 @@
 
 #include <AMReX_Reduce.H>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace avwis {
@@ -159,10 +160,42 @@ Totals measure(const Hierarchy& mesh, const LevelFields* fields, const Boundary&
     return {sums[0], sums[1], sums[2], sums[3], sums[4], sums[5]};
 }
 
-void correct(const Hierarchy& mesh, LevelFields& fields, int side, double correction)
+// Return the shift that closes the last face. Use the original donor
+// even when a previous correction has already clipped the whole outlet.
+double close_outlet(const Hierarchy& mesh, LevelFields& fields, int side)
+{
+    const int dir = side / 2;
+    const int sign = side % 2 ? 1 : -1;
+    const auto step = IntVect::TheDimensionVector(dir) * sign;
+    const int end = side % 2 ? mesh.Geom(0).Domain().length(dir) : 0;
+    auto& flux = fields.flux[dir];
+    amrex::ReduceOps<amrex::ReduceOpMax> ops;
+    amrex::ReduceData<double> data(ops);
+    using Result = decltype(data)::Type;
+    for (amrex::MFIter it(flux); it.isValid(); ++it) {
+        const auto box = strip(it.validbox(), dir, end);
+        if (box.ok()) {
+            const auto q = flux.array(it);
+            const auto metrics = mesh.metrics(0).view(it);
+            ops.eval(box, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Result {
+                const IntVect f(i, j, k);
+                const double predicted = amrex::max(0.0, sign * q(f - step));
+                const double speed = predicted / MetricView::norm(metrics.area(dir, f));
+                q(f) = 0.;
+                return {speed};
+            });
+        }
+    }
+    double peak = amrex::get<0>(data.value(ops));
+    amrex::ParallelDescriptor::ReduceRealMax(peak);
+    return -peak;
+}
+
+void correct(const Hierarchy& mesh, LevelFields& fields, int side, double shift, Integral offset)
 {
     const int dir = side / 2;
     const int outward_sign = side % 2 ? 1 : -1;
+    const auto step = IntVect::TheDimensionVector(dir) * outward_sign;
     auto& flux = fields.flux[dir];
     const int boundary_index = side % 2 ? mesh.Geom(0).Domain().length(dir) : 0;
 
@@ -174,10 +207,14 @@ void correct(const Hierarchy& mesh, LevelFields& fields, int side, double correc
         const auto q = flux.array(it);
         const auto metrics = mesh.metrics(0).view(it);
         amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            const double trial =
-                outward_sign * q(i, j, k)
-                + correction * MetricView::norm(metrics.area(dir, IntVect(i, j, k)));
-            q(i, j, k) = outward_sign * (trial < 0.0 ? 0.0 : trial);
+            const IntVect face(i, j, k);
+            // Re-evaluate the original prediction. An upward refinement
+            // can reopen a face clipped by a rounded global sum.
+            const double predicted = amrex::max(0.0, outward_sign * q(face - step));
+            const double area = MetricView::norm(metrics.area(dir, face));
+            const double shifted = std::fma(shift, area, predicted);
+            const double trial = std::fma(offset.sum, area, shifted) + offset.remainder * area;
+            q(face) = outward_sign * (trial < 0.0 ? 0.0 : trial);
         });
     }
 }
@@ -234,10 +271,7 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
     }
 
     auto totals = measure(mesh, &fields, bc);
-    // When the requested flow vanishes, the post-correction budget may
-    // consist solely of cancellation noise. Keep the scale of the operands.
-    const double scale = totals.incoming + totals.outgoing;
-    if (!std::isfinite(scale)) {
+    if (!std::isfinite(totals.incoming + totals.outgoing)) {
         return "nonfinite uncorrected boundary flux";
     }
     if (totals.invalid) {
@@ -254,23 +288,65 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
             > 1.0e-12 * (totals.fixed_outflow + totals.incoming)) {
             return "negative balance target";
         }
+        if (totals.incoming <= totals.fixed_outflow) {
+            budget.inflow = totals.incoming;
+            budget.outflow = totals.fixed_outflow;
+            budget.correction = close_outlet(mesh, fields, outlet);
+            return std::isfinite(budget.correction) ? nullptr : "nonfinite balance correction";
+        }
 
-        // Solve sum max(0, q_extrapolated + A*c) = target. After clipping,
-        // only faces still flowing out may absorb a further reduction.
+        // Newton slope for sum max(0, q_extrapolated + A*c) is the active area.
         double area = totals.total_area;
+        double shift = 0.0;
+        Integral offset;
+        bool restarted = false;
+        int refinements = 0;
         while (true) {
             const double delta = (totals.incoming - totals.outgoing) / area;
-            if (!std::isfinite(delta) || !std::isfinite(budget.correction + delta)) {
+            // The target can be smaller than one ulp of the prediction.
+            // Recover the remaining flow before applying the shift to each face.
+            const double low = (totals.incoming - std::fma(delta, area, totals.outgoing)) / area;
+            // Keep subsequent refinements below the spacing of the offset.
+            // Even the first low part can dwarf the target when q/A rounds.
+            Integral update(shift);
+            update += Integral(delta);
+            shift = update.sum;
+            offset += Integral(update.remainder);
+            offset += Integral(low);
+            budget.correction = shift + double(offset);
+            if (!std::isfinite(budget.correction)) {
                 return "nonfinite balance correction";
             }
-            budget.correction += delta;
-            correct(mesh, fields, outlet, delta);
+            correct(mesh, fields, outlet, shift, offset);
             totals = measure(mesh, &fields, bc);
-            if (totals.invalid) {
+            if (totals.invalid || !std::isfinite(totals.incoming + totals.outgoing)) {
                 return "invalid corrected outlet";
             }
-            if (totals.outgoing - totals.incoming <= 1.0e-12 * scale
-                || !(totals.active_area > 0.0 && totals.active_area < area)) {
+            if (std::abs(totals.outgoing - totals.incoming)
+                <= 1.0e-12 * (totals.incoming + totals.outgoing)) {
+                break;
+            }
+            if (!(totals.active_area > 0.0)) {
+                if (restarted) {
+                    break;
+                }
+                // The rounded integral may overshoot every donor speed.
+                // Restart just inside the open interval, then add the
+                // target flow per unit area in the compensated shift.
+                const double limit = close_outlet(mesh, fields, outlet);
+                if (!std::isfinite(limit)) {
+                    return "nonfinite balance correction";
+                }
+                shift = std::nextafter(limit, 0.0);
+                offset = {};
+                area = totals.total_area;
+                refinements = 0;
+                restarted = true;
+                continue;
+            }
+            // Except for roundoff recovery the active set must shrink.
+            // Allow one reopening and one final refinement, then fail closed.
+            if (totals.active_area >= area && ++refinements > 2) {
                 break;
             }
             area = totals.active_area;
@@ -283,8 +359,7 @@ const char* impose(const Hierarchy& mesh, LevelFields& fields, const Boundary& b
         return "nonfinite boundary flux";
     }
     if (!has_free_boundary
-        && std::abs(budget.inflow - budget.outflow)
-               > 1.0e-12 * std::max(budget.inflow + budget.outflow, scale)) {
+        && std::abs(budget.inflow - budget.outflow) > 1.0e-12 * (budget.inflow + budget.outflow)) {
         return "incompatible prescribed boundary flux";
     }
     return nullptr;

@@ -36,13 +36,27 @@ Affine affine_weights(const Hierarchy& mesh)
 
 // Derivative in logical cell units. A wall prescribes the normal *flux*,
 // not the logical pressure difference. Stay inside on transverse stencils.
-AMREX_GPU_DEVICE double derivative(Field p, IntVect c, int t, int end) noexcept
+AMREX_GPU_DEVICE bool at_wall(IntVect c, int t, int end) noexcept
+{
+    return end && (c[t] == 0 || c[t] == end - 1);
+}
+
+// Extra row components follow the nonperiodic transverse axes in index order.
+AMREX_GPU_DEVICE int wall_slot(int d, int t, IntVect walls) noexcept
+{
+    const int other = 3 - d - t;
+    return 3 + int(other < t && walls[other] != 0);
+}
+
+AMREX_GPU_DEVICE double derivative(Field p, IntVect c, int t, int end, double weight) noexcept
 {
     const auto e = IntVect::TheDimensionVector(t);
-    if (end && (c[t] == 0 || c[t] == end - 1)) {
+    if (at_wall(c, t, end)) {
         const int sign = c[t] == 0 ? 1 : -1;
         const auto next = c + sign * e;
-        return 0.5 * sign * (4.0 * (p(next) - p(c)) - (p(next + sign * e) - p(c)));
+        const double first = p(next) - p(c);
+        const double second = p(next + sign * e) - p(next);
+        return sign * (first - weight * second);
     }
     return 0.5 * (p(c + e) - p(c - e));
 }
@@ -75,9 +89,12 @@ struct Stencil {
         }
         double flux = row[d](face, d) * (p(face) - p(lo));
         for (int t = 0; t < 3; ++t) {
-            if (d != t) {
+            if (d != t && row[d](face, t) != 0.) {
+                const double weight =
+                    at_wall(face, t, walls[t]) ? row[d](face, wall_slot(d, t, walls)) : 0.;
                 flux += row[d](face, t) * 0.5
-                        * (derivative(p, face, t, walls[t]) + derivative(p, lo, t, walls[t]));
+                        * (derivative(p, face, t, walls[t], weight)
+                           + derivative(p, lo, t, walls[t], weight));
             }
         }
         return flux;
@@ -207,16 +224,29 @@ AMREX_GPU_DEVICE Vec edge(Field edges, IntVect c, int d) noexcept
 // Apply the pressure difference to the position vector. A cell center
 // lies halfway between its two face centers, so a center-to-center
 // displacement uses half of each incident edge.
-AMREX_GPU_DEVICE Vec tangent(Field edges, IntVect c, int t, int end) noexcept
+AMREX_GPU_DEVICE Vec tangent(Field edges, IntVect l, IntVect f, int t, int end,
+                             double& weight) noexcept
 {
     const auto e = IntVect::TheDimensionVector(t);
-    if (end && (c[t] == 0 || c[t] == end - 1)) {
-        const auto next = (c[t] == 0 ? 1 : -1) * e;
-        return 0.25
-               * (3.0 * edge(edges, c, t) + 2.0 * edge(edges, c + next, t)
-                  - edge(edges, c + 2 * next, t));
+    const auto average = [=] AMREX_GPU_DEVICE(IntVect offset) noexcept {
+        return 0.5 * (edge(edges, l + offset, t) + edge(edges, f + offset, t));
+    };
+    if (at_wall(f, t, end)) {
+        const auto next = (f[t] == 0 ? 1 : -1) * e;
+        const auto center = average(IntVect(0));
+        const auto middle = average(next);
+        const auto first = 0.5 * (center + middle);
+        const auto second = 0.5 * (middle + average(2 * next));
+        // The one-sided quadratic derivative has coefficients proportional
+        // to 1 and -a²/(b(2a+b)). Its scale cancels against the metric.
+        const double ratio = MetricView::norm(first) / MetricView::norm(second);
+        weight = ratio * (ratio / (1.0 + 2.0 * ratio));
+        return first - weight * second;
     }
-    return 0.25 * (edge(edges, c - e, t) + 2.0 * edge(edges, c, t) + edge(edges, c + e, t));
+    const auto centered = [=] AMREX_GPU_DEVICE(IntVect c) noexcept {
+        return 0.25 * (edge(edges, c - e, t) + 2.0 * edge(edges, c, t) + edge(edges, c + e, t));
+    };
+    return 0.5 * (centered(l) + centered(f));
 }
 
 using Peaks = amrex::GpuTuple<double, double, double>;
@@ -256,7 +286,8 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
             continue;
         }
         const int end = walls[d];
-        rows[d].define(layout, mesh.DistributionMap(0), 3, 0);
+        const int extra = int(walls[(d + 1) % 3] != 0) + int(walls[(d + 2) % 3] != 0);
+        rows[d].define(layout, mesh.DistributionMap(0), 3 + extra, 0);
         for (amrex::MFIter it(beta[d]); it.isValid(); ++it) {
             const auto m = metrics.view(it);
             const auto w = rows[d].array(it);
@@ -279,10 +310,15 @@ void prepare(const Hierarchy& mesh, Rows& beta, Affine& affine, Rows& rows, IntV
                     const auto l = f - e;
                     Vec basis[3];
                     for (int t = 0; t < 3; ++t) {
-                        basis[t] = t == d ? 0.5 * (edge(lengths, l, t) + edge(lengths, f, t))
-                                          : 0.5
-                                                * (tangent(lengths, l, t, walls[t])
-                                                   + tangent(lengths, f, t, walls[t]));
+                        if (t == d) {
+                            basis[t] = 0.5 * (edge(lengths, l, t) + edge(lengths, f, t));
+                        } else {
+                            double weight = 0.;
+                            basis[t] = tangent(lengths, l, f, t, walls[t], weight);
+                            if (at_wall(f, t, walls[t])) {
+                                w(f, wall_slot(d, t, walls)) = weight;
+                            }
+                        }
                     }
                     const double det = basis[0].dotProduct(basis[1].crossProduct(basis[2]));
                     if (!(det > 0 && amrex::Math::isfinite(det))) {

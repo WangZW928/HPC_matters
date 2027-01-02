@@ -1,5 +1,11 @@
 #pragma once
 
+// Imported targets and toolchains can add options after CMake configuration.
+#if defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__) || defined(_M_FP_FAST)                 \
+    || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+#error "AVWiS requires precise math for finite-value checks and compensated summation"
+#endif
+
 #include "config/RunOptions.H"
 #include <array>
 #include <string>

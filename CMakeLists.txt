@@ -3,6 +3,16 @@ project(AVWiS LANGUAGES C CXX)
 
 include(CTest)
 find_package(AMReX CONFIG REQUIRED COMPONENTS 3D DOUBLE)
+# Finite-value checks and compensated sums require IEEE arithmetic. Check
+# configured flags here and effective compiler macros in Inputs.H.
+set(host_options "${CMAKE_CXX_FLAGS};${CMAKE_EXE_LINKER_FLAGS}")
+foreach(config IN ITEMS "${CMAKE_BUILD_TYPE}" ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER "${config}" upper)
+    list(APPEND host_options "${CMAKE_CXX_FLAGS_${upper}}" "${CMAKE_EXE_LINKER_FLAGS_${upper}}")
+endforeach()
+if("${host_options}" MATCHES "(^|[ \t;,=])(-Ofast|-ffast-math|-ffinite-math-only|-funsafe-math-optimizations|-fassociative-math|-ffp-model=fast|/fp:fast)([ \t;,]|$)")
+    message(FATAL_ERROR "AVWiS requires precise host math. Remove fast-math flags from the C++ and linker options.")
+endif()
 if(AMReX_CUDA)
     enable_language(CUDA)
     include(AMReXTargetHelpers)
@@ -116,9 +126,9 @@ if(AVWIS_RUN)
 endif()
 # Test probes can enter the solver even in a build without --run.
 if(TARGET avwis_solver)
-    set(run_profile "projected-v10-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "projected-v11-run=$<BOOL:${AVWIS_RUN}>-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
-    set(run_profile "check-only-v2")
+    set(run_profile "check-only-v3")
 endif()
 # Source-specific definitions still invalidate the target-wide flags.make.
 # Keep the changing digest on the four translation units that consume it.
@@ -171,6 +181,9 @@ if(BUILD_TESTING)
     target_link_libraries(test_anisotropy PRIVATE avwis_solver)
     avwis_compile_options(test_anisotropy)
     set(anisotropy_command "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_anisotropy.py")
+    # CUDA can be built with or without MPI. The expected test set cannot
+    # be inferred from a potentially incomplete JUnit report.
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/avwis-test-mpi" CONTENT "$<BOOL:${AMReX_MPI}>")
     add_test(NAME anisotropy COMMAND ${anisotropy_command} 1 $<TARGET_FILE:test_anisotropy>)
     if(AMReX_MPI)
         add_test(NAME anisotropy_mpi COMMAND ${anisotropy_command} 2

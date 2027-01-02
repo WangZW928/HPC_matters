@@ -102,6 +102,50 @@ void check_column(const avwis::Hierarchy& mesh, avwis::Projection& projection,
     out << " column=" << residual;
 }
 
+// p=y²/2 on a sheared, stretched channel. At both walls use the analytic
+// transverse derivative y. All two-point secants are the arithmetic mean
+// of the two sampled heights, including across a jump in grid spacing.
+void check_quadratic(const avwis::Hierarchy& mesh, avwis::Projection& projection,
+                     avwis::LevelFields& fields, std::ostream& out)
+{
+    auto& height = fields.pressure;
+    for (amrex::MFIter it(height); it.isValid(); ++it) {
+        const auto m = mesh.metrics(0).view(it);
+        const auto y = height.array(it);
+        amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const auto center = m.center(IntVect(i, j, k));
+            y(i, j, k) = center[1];
+        });
+    }
+    height.FillBoundary(mesh.Geom(0).periodicity());
+    avwis::RunOptions run;
+    run.dt = 0.001;
+    const double dt = run.dt;
+    const int end = mesh.Geom(0).Domain().length(1);
+    for (int d = 0; d < 3; ++d) {
+        auto& flux = fields.flux[d];
+        for (amrex::MFIter it(flux); it.isValid(); ++it) {
+            const auto m = mesh.metrics(0).view(it);
+            const auto y = height.const_array(it);
+            const auto q = flux.array(it);
+            amrex::ParallelFor(it.validbox(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const IntVect f(i, j, k);
+                const auto area = m.area(d, f);
+                double slope = 0.0;
+                if (d == 0) {
+                    slope = j == 0 || j == end - 1 ? y(f) : 0.5 * (y(i, j - 1, k) + y(i, j + 1, k));
+                } else if (d == 1 && j != 0 && j != end) {
+                    slope = 0.5 * (y(f) + y(i, j - 1, k));
+                }
+                q(f) = dt * slope * area[1];
+            });
+        }
+    }
+    height.setVal(0.0);
+    projection.apply(fields, run);
+    out << " quadratic=" << std::setprecision(17) << face_error(mesh, fields, dt);
+}
+
 void probe(const avwis::Inputs& in, std::ostream& out)
 {
     avwis::Hierarchy mesh(in);
@@ -113,6 +157,10 @@ void probe(const avwis::Inputs& in, std::ostream& out)
     }
     if (!mesh.metrics(0).has_nodes()) {
         throw avwis::CollectiveError("expected node grid");
+    }
+    if (in.cells == avwis::Index{4, 4, 4} && in.periodic == avwis::Index{1, 0, 1}) {
+        check_quadratic(mesh, projection, fields, out);
+        return;
     }
     amrex::MultiFab exact(mesh.boxArray(0), mesh.DistributionMap(0), 1, 0);
     for (amrex::MFIter it(exact); it.isValid(); ++it) {
