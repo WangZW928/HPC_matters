@@ -5,7 +5,7 @@
 
 namespace avwis {
 
-enum class Integrator { euler, midpoint, rk3 };
+enum class Integrator { euler, midpoint, rk3, imex };
 
 constexpr const char* integrator_name(Integrator method)
 {
@@ -14,6 +14,8 @@ constexpr const char* integrator_name(Integrator method)
         return "euler";
     case Integrator::midpoint:
         return "midpoint";
+    case Integrator::imex:
+        return "imex";
     case Integrator::rk3:
         return "rk3";
     }

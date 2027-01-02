@@ -27,6 +27,8 @@ inputs = [
     "experiments/warped_channel/channel.py",
     "experiments/warped_channel/audit.py",
     "experiments/warped_channel/restart.py",
+    "src/numerics/time/Diffusion.H",
+    "src/numerics/time/Diffusion.cpp",
     "src/numerics/time/Explicit.H",
     "src/numerics/time/Explicit.cpp",
     "src/simulation/Run.H",

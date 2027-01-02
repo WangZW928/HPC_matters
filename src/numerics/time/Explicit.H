@@ -1,6 +1,6 @@
 #pragma once
 #include "numerics/operators/Momentum.H"
-#include "numerics/projection/Projection.H"
+#include "numerics/time/Diffusion.H"
 
 namespace avwis {
 
@@ -18,6 +18,7 @@ private:
     const RunOptions& run_;
     Projection projection_;
     amrex::MultiFab acceleration_;
+    std::optional<Diffusion> diffusion_;
 };
 
 } // namespace avwis

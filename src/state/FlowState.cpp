@@ -83,6 +83,8 @@ void initialize(const Hierarchy& mesh, int lev, LevelFields& fields, RealVect u,
     }
 }
 
+} // namespace
+
 void reconstruct(const Hierarchy& mesh, int level, const LevelFields& fields, Field& velocity)
 {
     const auto& metrics = mesh.metrics(level);
@@ -161,6 +163,7 @@ void reconstruct(const Hierarchy& mesh, int level, const LevelFields& fields, Fi
     }
 }
 
+namespace {
 bool finite_state(int finest, const Snapshot& state, const std::vector<Field>* velocity = nullptr)
 {
     // One device reduction over all local levels. Visit each face at its low

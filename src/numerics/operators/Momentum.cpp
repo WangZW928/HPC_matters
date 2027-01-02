@@ -198,7 +198,11 @@ void momentum(const Hierarchy& mesh, const LevelFields& fields, const amrex::Mul
             }
         });
     }
-    acceleration.FillBoundary(mesh.Geom(0).periodicity());
+    // A predictor needs neighboring accelerations. The implicit matrix
+    // image is consumed on valid cells only and has no ghosts.
+    if (acceleration.nGrow() > 0) {
+        acceleration.FillBoundary(mesh.Geom(0).periodicity());
+    }
 }
 
 void predict(const Hierarchy& mesh, const amrex::MultiFab& acceleration, const LevelFields& current,

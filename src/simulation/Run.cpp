@@ -122,9 +122,7 @@ void advance(const Hierarchy& mesh, FlowState& state, ExplicitStepper& integrato
     try {
         for (int stage = 0; stage < integrator.stages(); ++stage) {
             const auto last = integrator.project_stage(state, stage);
-            solve_info.iterations += last.iterations;
-            solve_info.relative_residual =
-                std::max(solve_info.relative_residual, last.relative_residual);
+            solve_info.add(last);
             balance = check_stage(mesh, state, run, reduction);
             check_cfl(mesh, state.trial(0), run, stage + 1);
         }

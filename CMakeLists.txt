@@ -76,6 +76,7 @@ if(AVWIS_RUN OR BUILD_TESTING)
         src/conditions/Initial.cpp
         src/numerics/operators/Momentum.cpp
         src/numerics/time/Explicit.cpp
+        src/numerics/time/Diffusion.cpp
         src/numerics/linear/Solve.cpp
         src/numerics/projection/Projection.cpp
         src/numerics/projection/Tensor.cpp
@@ -112,7 +113,7 @@ if(AVWIS_RUN)
     target_compile_definitions(avwis PRIVATE AVWIS_RUN)
     target_link_libraries(avwis PRIVATE avwis_solver)
     install(DIRECTORY cases/runtime cases/laminar_channel DESTINATION share/avwis/cases)
-    set(run_profile "explicit-v2-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
+    set(run_profile "projected-v3-hdf5=$<BOOL:${AVWIS_HDF5}>-udf=${user_revision}")
 else()
     set(run_profile "check-only")
 endif()
@@ -204,6 +205,14 @@ if(BUILD_TESTING)
             set(warped "${CMAKE_CURRENT_SOURCE_DIR}/experiments/warped_channel")
             add_test(NAME warped_channel COMMAND "${Python3_EXECUTABLE}"
                 "${warped}/audit.py" --smoke . $<TARGET_FILE:avwis>)
+            add_test(NAME imex_channel COMMAND "${Python3_EXECUTABLE}"
+                "${warped}/audit.py" --smoke --method imex . $<TARGET_FILE:avwis>)
+            set(imex_command "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_imex.py")
+            if(NOT AVWIS_USER_FUNCTIONS STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/src/conditions/UserFunctions.H")
+                list(APPEND imex_command --custom-udf)
+            endif()
+            add_test(NAME imex COMMAND ${imex_command} $<TARGET_FILE:avwis>)
             add_test(NAME node_restart COMMAND "${Python3_EXECUTABLE}"
                 "${warped}/restart.py" --probe $<TARGET_FILE:test_restore> $<TARGET_FILE:avwis>)
             if(AMReX_MPI)

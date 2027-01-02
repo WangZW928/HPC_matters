@@ -16,6 +16,9 @@ void configure_conditions(Inputs& in, std::string_view mode, std::optional<doubl
         throw std::invalid_argument(
             "run requires one orthogonal grid or node block, nx,ny,nz >= 4, zero initial pressure");
     }
+    if (run.integrator == Integrator::imex && !nodes && !in.periodic[2]) {
+        throw std::invalid_argument("imex requires periodic directions or no-slip walls");
+    }
     if (nodes) {
         if (mode != "uniform" || bulk || !inlet.empty()) {
             throw std::invalid_argument("node grids require uniform initial velocity");

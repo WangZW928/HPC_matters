@@ -4,6 +4,9 @@
 
 namespace avwis {
 
+// At level zero the synchronized valid faces suffice. Fill velocity halos separately.
+void reconstruct(const Hierarchy&, int, const LevelFields&, amrex::MultiFab&);
+
 // Same-level and periodic donors must already be available.
 void fill_physical(const Hierarchy&, int, LevelFields&, const Boundary&, const amrex::MultiFab&,
                    SlipData&);

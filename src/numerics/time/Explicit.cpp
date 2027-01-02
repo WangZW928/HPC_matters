@@ -17,14 +17,18 @@ const Hierarchy& step_mesh(const Hierarchy& mesh)
 ExplicitStepper::ExplicitStepper(const Hierarchy& mesh, const RunOptions& run)
     : mesh_(step_mesh(mesh)), stage_(run), run_(run), projection_(mesh),
       acceleration_(mesh.boxArray(0), mesh.DistributionMap(0), 3, 1)
-{}
+{
+    if (run_.integrator == Integrator::imex && run_.viscosity > 0) {
+        diffusion_.emplace(mesh_);
+    }
+}
 
 int ExplicitStepper::stages() const
 {
     if (run_.integrator == Integrator::rk3) {
         return 3;
     }
-    return run_.integrator == Integrator::midpoint ? 2 : 1;
+    return run_.integrator == Integrator::euler ? 1 : 2;
 }
 
 SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
@@ -33,11 +37,16 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
     const auto& fields = current.level(0);
     const auto* guess = current.clock().step > 0 ? &fields.pressure : nullptr;
     if (stage == 0) {
-        stage_.dt = run_.integrator == Integrator::midpoint ? 0.5 * run_.dt : run_.dt;
+        stage_.dt = stages() == 2 ? 0.5 * run_.dt : run_.dt;
         momentum(mesh_, state, acceleration_, run_);
         auto& trial = state.edit_trial(0);
+        SolveInfo info;
+        if (diffusion_) {
+            info = diffusion_->solve(acceleration_, trial, projection_, stage_, current.boundary());
+        }
         predict(mesh_, acceleration_, fields, trial, stage_.dt);
-        return projection_.apply(trial, stage_, guess);
+        info.add(projection_.apply(trial, stage_, guess));
+        return info;
     }
 
     // SSPRK(3,3) evaluates F at t, t+dt and t+dt/2. Its second stage is
@@ -48,8 +57,7 @@ SolveInfo ExplicitStepper::project_stage(FlowState& state, int stage)
     momentum(mesh_, state.trial(0), state.trial_velocity(0), current.boundary(), time,
              acceleration_, run_);
     auto& trial = state.edit_trial(0);
-    const double weight =
-        run_.integrator == Integrator::midpoint ? 1.0 : (end_time ? 0.25 : 2.0 / 3.0);
+    const double weight = stages() == 2 ? 1.0 : (end_time ? 0.25 : 2.0 / 3.0);
     predict(mesh_, acceleration_, fields, trial, run_.dt, weight);
     // The projected stage entering the blend is solenoidal. Scale the
     // pressure gradient by the same weight as the new acceleration.

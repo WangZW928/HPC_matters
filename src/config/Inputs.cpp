@@ -117,10 +117,12 @@ void read_run(const amrex::ParmParse& pp, Inputs& in)
     scalar(pp, "run.integrator", integrator);
     if (integrator == "midpoint") {
         run.integrator = Integrator::midpoint;
+    } else if (integrator == "imex") {
+        run.integrator = Integrator::imex;
     } else if (integrator == "rk3") {
         run.integrator = Integrator::rk3;
     } else if (integrator != "euler") {
-        throw std::invalid_argument("run.integrator must be euler, midpoint or rk3");
+        throw std::invalid_argument("run.integrator must be euler, midpoint, rk3 or imex");
     }
     scalar(pp, "run.dt", run.dt, true);
     if (pp.contains("run.max_cfl")) {

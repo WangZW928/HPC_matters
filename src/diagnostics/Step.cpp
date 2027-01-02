@@ -55,6 +55,8 @@ void log_step(const Snapshot& current, Balance balance, SolveInfo solve_info, do
                    << " mean_w=" << balance.mean_w << " inflow=" << flux.inflow
                    << " outflow=" << flux.outflow << " iterations=" << solve_info.iterations
                    << " relative_residual=" << solve_info.relative_residual
+                   << " diffusion_iterations=" << solve_info.diffusion_iterations
+                   << " diffusion_residual=" << solve_info.diffusion_residual
                    << " seconds=" << elapsed << " peak_fab_bytes=" << peaks[0]
                    << " peak_rss_bytes=" << peaks[1] << '\n';
 }
